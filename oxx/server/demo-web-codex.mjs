@@ -9,15 +9,22 @@ import { fileURLToPath } from 'node:url';
 import { demarrerPontLoopback } from './pont-loopback.mjs';
 import { chargerRessourcesWeb } from './ressources-web.mjs';
 import { ouvrirRegistreIntentions } from './registre-intentions.mjs';
+import { creerAuthentification } from './authentification.mjs';
 
 const [binaire, dossier, variante, ...extra] = process.argv.slice(2);
 const sondePanne = variante === '--sonde-panne';
 const sondeRegistre = variante === '--sonde-registre';
+const laboAuthentifie = variante === '--labo-authentifie';
 const perteDemarrage = /^--sonde-demarrage=(perte|retard|inconnu)$/u.exec(variante ?? '')?.[1];
-if (extra.length || (variante && !sondePanne && !sondeRegistre && !perteDemarrage)
+if (extra.length || (variante && !sondePanne && !sondeRegistre && !laboAuthentifie && !perteDemarrage)
     || !isAbsolute(binaire ?? '') || !isAbsolute(dossier ?? '')) {
   throw new Error('Indiquer un binaire Codex et un dossier d’artefacts existant par leurs chemins absolus.');
 }
+const authentification = laboAuthentifie ? await creerAuthentification({
+  comptes: [{ identifiant: process.env.OXX_IDENTIFIANT, secret: process.env.OXX_SECRET, projets: ['catalogue'] }],
+  dureeAccesMs: process.env.OXX_DUREE_ACCES_MS === undefined ? undefined : Number(process.env.OXX_DUREE_ACCES_MS),
+}) : undefined;
+if (laboAuthentifie) delete process.env.OXX_SECRET;
 const depot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
 const parent = await realpath(dossier);
 const chemin = relative(depot, parent);
@@ -331,14 +338,11 @@ try {
     if (!thread?.id) throw new Error('Création de session refusée.');
     sessions.push({ projet, titre, session: thread.id });
   }
-  const sessionJeton = randomUUID();
-  const ressourcesDemo = await chargerRessourcesWeb({ sessions, sessionJeton, tours: true });
+  const sessionJeton = laboAuthentifie ? undefined : randomUUID();
+  const ressourcesDemo = await chargerRessourcesWeb(laboAuthentifie ? undefined : { sessions, sessionJeton, tours: true });
   registre = ouvrirRegistreIntentions(fichierRegistre, cleRegistre);
   let reouverture = false;
-  const configurationPont = { ressourcesDemo, envoyer: async (_, trame) => {
-    await envoyer(trame);
-    mesures.remisesJsonRpc++;
-  }, tours: {
+  const tours = {
     async demarrer({ session, autorise }, { texte, clientId }) {
       if (moteurArrete || ferme) return reponse(503, 'moteur_arrete');
       if (reouverture) return reponse(503, 'pont_indisponible');
@@ -389,11 +393,18 @@ try {
         return reponse(502, 'envoi_incertain');
       }
     },
-  } };
+  };
   async function ouvrirPont() {
-    pont = await demarrerPontLoopback(configurationPont);
+    pont = await demarrerPontLoopback({
+      ressourcesDemo, authentification, tours,
+      origineHttps: laboAuthentifie ? process.env.OXX_ORIGINE_HTTPS : undefined,
+      envoyer: async (_, trame) => {
+        await envoyer(trame);
+        mesures.remisesJsonRpc++;
+      },
+    });
     for (const session of sessions) {
-      pont.autoriser({ jeton: sessionJeton, projet: session.projet });
+      if (sessionJeton) pont.autoriser({ jeton: sessionJeton, projet: session.projet });
       const journal = pont.ouvrirSession({ ...session, epoque: ep });
       if (moteurArrete) journal.clore({ moteurArrete: true });
       journaux.set(session.session, journal);

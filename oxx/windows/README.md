@@ -22,7 +22,7 @@ Pour déplacer le client, garder `OXX.exe`, `Microsoft.Web.WebView2.Core.dll`, `
 
 Le client accepte HTTP vers `127.0.0.1` pour le démonstrateur et HTTPS vers l’instance désignée. L’adresse initiale se limite à l’origine et à un chemin éventuel. Le client ne sauvegarde ni adresse ni jeton dans un fichier de configuration. WebView2 utilise une session InPrivate et un dossier temporaire propre à chaque ouverture, nettoyé après une fermeture normale lorsque le système libère les fichiers.
 
-La fenêtre bloque les navigations et ressources WebView2 vers une autre origine, les fenêtres surgissantes, les téléchargements, les autorisations du navigateur et les protocoles externes. L’application Web doit donc fonctionner sur une seule origine. Les certificats HTTPS suivent la validation WebView2. Les preuves locales ci-dessous couvrent le démonstrateur synthétique. Le raccord à une instance HTTPS authentifiée reste à qualifier.
+La fenêtre bloque les navigations et ressources WebView2 vers une autre origine, les fenêtres surgissantes, les téléchargements, les autorisations du navigateur et les protocoles externes. L’application Web doit donc fonctionner sur une seule origine. Les certificats HTTPS suivent la validation WebView2. Les épreuves ci-dessous couvrent le démonstrateur synthétique sur la boucle IPv4, avec et sans authentification. Le raccord à une instance HTTPS reste à qualifier.
 
 ## Tests
 
@@ -31,8 +31,11 @@ Avec Node.js 24 et une session Windows interactive, lancer depuis la racine du d
 ```powershell
 ./oxx/windows/Test-OxxWindows.ps1
 node oxx/windows/eprouver-client-windows.mjs (Get-Command codex).Source $env:TEMP
+node oxx/windows/eprouver-client-windows.mjs (Get-Command codex).Source $env:TEMP --labo-authentifie
 ```
 
 Le premier test vérifie l’exécutable GUI, sa fenêtre native et le rendu JavaScript sur une origine locale. Il tente une navigation, une iframe, une ouverture surgissante et une requête vers une seconde origine locale, qui ne doit recevoir aucune requête.
 
-Le second test ouvre le démonstrateur avec Codex 0.174.0 et un moteur simulé. Il observe les deux sessions dans la fenêtre avec Windows UI Automation, envoie un tour depuis la CLI, puis vérifie que le message et la réponse sont affichés dans cette même fenêtre. Chaque test écrit un bilan JSON dans un dossier temporaire.
+L’épreuve JavaScript utilise Codex 0.174.0 et un moteur simulé. En mode démonstration, elle observe les deux sessions avec Windows UI Automation et vérifie l’affichage d’un tour envoyé depuis la CLI. Avec `--labo-authentifie`, elle remplit le formulaire de connexion dans la fenêtre native et vérifie que le compte voit uniquement le projet catalogue. Elle attend l’expiration de l’accès, puis vérifie que la même fenêtre affiche encore le tour initial et affiche également le tour suivant envoyé depuis la CLI. Chaque épreuve écrit un bilan JSON dans un dossier temporaire.
+
+La variante authentifiée peut rejoindre un laboratoire synthétique existant sur `127.0.0.1`. Fournir `OXX_URL`, `OXX_IDENTIFIANT`, `OXX_SECRET`, `OXX_DUREE_ACCES_MS` et `OXX_TEXTE_ATTENDU` dans l’environnement de l’épreuve. Le texte attendu doit correspondre à un tour déjà terminé dans la session catalogue, avec la réponse standard du simulateur.

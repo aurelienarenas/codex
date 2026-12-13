@@ -5,6 +5,7 @@ import { creerJournalConversation } from './journal-conversation.mjs';
 const hote = '127.0.0.1';
 const tailleMaximale = 16_384;
 const routesDemo = new Set(['/', '/app.mjs', '/style.css', '/configuration']);
+const routesAuth = new Set(['/auth/connexion', '/auth/renouveler', '/auth/deconnexion']);
 const statutConfirmation = {
   envoyee: 200,
   contexte_invalide: 409,
@@ -13,10 +14,11 @@ const statutConfirmation = {
   envoi_incertain: 502,
 };
 
-function terminer(reponse, statut, corps) {
+function terminer(reponse, statut, corps, cookie) {
   reponse.writeHead(statut, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...(cookie ? { 'Set-Cookie': cookie } : {}),
   });
   reponse.end(JSON.stringify(corps));
 }
@@ -57,23 +59,30 @@ function cleSession(projet, session) {
 
 export async function demarrerPontLoopback({
   envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
+  authentification, origineHttps,
 } = {}) {
   if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
+  const externe = origineHttps && new URL(origineHttps);
+  if (externe && (!authentification || externe.protocol !== 'https:' || externe.origin !== origineHttps)) {
+    throw new TypeError('Origine HTTPS authentifiée requise.');
+  }
   const droits = new Map();
   const sessions = new Map();
   let fermeture;
 
-  function autoriser({ jeton, projet, dureeMs }) {
+  function autoriser({ jeton, projet, dureeMs, expiration }) {
     if (fermeture) throw new Error('Pont fermé.');
     if (typeof jeton !== 'string' || !/^[A-Za-z0-9._~-]+$/.test(jeton) || typeof projet !== 'string' || !projet) {
       throw new TypeError('Jeton et projet requis.');
     }
-    if (dureeMs !== undefined && (!Number.isSafeInteger(dureeMs) || dureeMs <= 0)) {
+    if (dureeMs !== undefined && (expiration !== undefined || !Number.isSafeInteger(dureeMs) || dureeMs <= 0)) {
       throw new TypeError('Durée du droit invalide.');
     }
+    if (expiration !== undefined && !Number.isFinite(expiration)) throw new TypeError('Expiration du droit invalide.');
     if (!droits.has(jeton)) droits.set(jeton, new Map());
     const projets = droits.get(jeton);
-    if (!projets.has(projet)) projets.set(projet, { expiration: dureeMs === undefined ? Infinity : maintenant() + dureeMs });
+    const echeance = expiration ?? (dureeMs === undefined ? Infinity : maintenant() + dureeMs);
+    if (!projets.has(projet)) projets.set(projet, { expiration: echeance });
   }
 
   function revoquer({ jeton, projet }) {
@@ -125,9 +134,12 @@ export async function demarrerPontLoopback({
 
   async function traiter(requete, reponse) {
     const autorite = `${hote}:${serveur.address().port}`;
-    const origine = `http://${autorite}`;
-    if (requete.headers.host !== autorite ||
-        (requete.headers.origin !== undefined && requete.headers.origin !== origine)) {
+    const origineLocale = `http://${autorite}`;
+    const { host: autoriteRecue, origin: origineRecue } = requete.headers;
+    const hoteExterne = Boolean(externe && autoriteRecue === externe.host);
+    const origine = hoteExterne ? externe.origin : origineLocale;
+    if ((autoriteRecue !== autorite && !hoteExterne) ||
+        (origineRecue !== undefined && origineRecue !== origine && origineRecue !== externe?.origin)) {
       return refuser(reponse, 403, 'origine_interdite');
     }
     if (!requete.url.startsWith('/') || requete.url.startsWith('//')) {
@@ -135,6 +147,23 @@ export async function demarrerPontLoopback({
     }
     const cible = new URL(requete.url, origine);
     if (cible.origin !== origine) return refuser(reponse, 400, 'cible_invalide');
+    if (authentification && requete.method === 'GET' && cible.pathname === '/configuration') {
+      return terminer(reponse, 200, { authentification: true, tours: Boolean(tours) });
+    }
+    if (authentification && requete.method === 'POST' && routesAuth.has(cible.pathname)) {
+      if (origineRecue === undefined ||
+          (requete.headers['sec-fetch-site'] !== undefined && requete.headers['sec-fetch-site'] !== 'same-origin')) {
+        return refuser(reponse, 403, 'origine_interdite');
+      }
+      if (requete.headers.expect?.toLowerCase() === '100-continue') reponse.writeContinue();
+      const corps = await lireJson(requete, reponse);
+      if (!corps) return;
+      if (cible.pathname !== '/auth/connexion' && Object.keys(corps).length !== 0) {
+        return refuser(reponse, 400, 'corps_invalide');
+      }
+      const resultat = await authentification.traiter(cible.pathname, corps, requete.headers.cookie);
+      return terminer(reponse, resultat.statut ?? 200, resultat.corps, resultat.cookie);
+    }
     const ressource = requete.method === 'GET' && routesDemo.has(cible.pathname) && ressourcesDemo.get(cible.pathname);
     if (ressource) {
       reponse.writeHead(200, {
@@ -225,11 +254,13 @@ export async function demarrerPontLoopback({
   }
   const serveur = createServer(traiterHttp);
   serveur.on('checkContinue', traiterHttp);
+  authentification?.lier({ autoriser, revoquer });
   serveur.listen({ host: hote, port: 0 });
   await once(serveur, 'listening');
 
   function fermer() {
     if (fermeture) return fermeture;
+    authentification?.fermer();
     droits.clear();
     for (const { journal } of sessions.values()) journal.clore();
     fermeture = new Promise((resolve, reject) => {

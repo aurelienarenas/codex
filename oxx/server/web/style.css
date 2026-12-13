@@ -63,7 +63,7 @@ button:disabled { cursor: default; }
 .brand-mark span { color: #d3dd9f; }
 .brand-name { font-size: 16px; font-weight: 700; line-height: 1.08; }
 .brand-name small { display: block; color: #cacfc0; font-size: 11px; font-weight: 500; margin-top: 3px; }
-.network { justify-content: flex-end; color: #e5e9dd; }
+.network { justify-content: flex-end; flex-wrap: wrap; color: #e5e9dd; }
 .network-state {
   display: flex;
   align-items: center;
@@ -92,6 +92,29 @@ button:disabled { cursor: default; }
 }
 .retry:hover { background: #364438; }
 .retry:focus-visible { outline-color: #e9c779; }
+
+.auth {
+  width: min(420px, calc(100% - 34px));
+  margin: clamp(24px, 8vh, 85px) auto;
+  padding: clamp(18px, 5vw, 32px);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--paper);
+}
+.auth h1 { margin: 0 0 20px; font-size: clamp(24px, 6vw, 30px); }
+.auth-form { display: grid; gap: 8px; }
+.auth-form label { font-size: 15px; font-weight: 700; }
+.auth-form input {
+  min-width: 0;
+  min-height: 44px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: 1px solid #aeb4a8;
+  border-radius: 5px;
+  background: var(--paper);
+  color: var(--ink);
+}
+.auth-form button { min-height: 44px; margin-top: 4px; }
 
 .workspace { display: grid; grid-template-columns: minmax(190px, 250px) minmax(0, 1fr); min-height: calc(100vh - 67px); }
 .sidebar { padding: 35px 20px; border-right: 1px solid var(--line); background: var(--sidebar); }

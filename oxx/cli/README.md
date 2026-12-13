@@ -8,14 +8,37 @@ node oxx/cli/oxx.mjs --aide
 
 ## Accès authentifié
 
-Renseigner `OXX_URL` avec l’origine du pont. La CLI ajoute les chemins d’API. Charger le jeton depuis le mécanisme de secrets de la session dans `OXX_TOKEN`. En PowerShell interactif, `Read-Host -MaskInput` permet de le saisir sans le placer dans l’historique.
+Renseigner `OXX_URL` avec l’origine du pont ou fournir `--url`. La session authentifiée exige HTTPS avec un certificat valide. Pour un pont de laboratoire, `session --loopback` autorise HTTP vers l’adresse littérale `127.0.0.1`. La CLI bloque les redirections.
+
+Charger l’identifiant et le secret dans les variables d’environnement de la session. En PowerShell interactif, `Read-Host -MaskInput` permet de saisir le secret sans le placer dans l’historique.
+
+```powershell
+$env:OXX_IDENTIFIANT = Read-Host 'Identifiant OXX'
+$env:OXX_SECRET = Read-Host -MaskInput 'Secret OXX'
+node oxx/cli/oxx.mjs session
+```
+
+Saisir une commande par ligne. Reprendre le projet et la session renvoyés par `sessions` pour ouvrir le journal. Garder les mêmes identifiants après le renouvellement.
+
+```jsonl
+["connexion"]
+["sessions"]
+["journal","--projet","atelier","--session","fil-1"]
+["renouveler"]
+["journal","--projet","atelier","--session","fil-1"]
+["deconnexion"]
+```
+
+Chaque réponse tient sur une ligne JSON. Une erreur contient `code` et `erreur`. La session traite les lignes suivantes et quitte avec le code de sa dernière erreur à la fin de l’entrée. Pour renouveler à partir d’un cookie préalablement fourni par un canal de secrets, charger sa valeur seule dans `OXX_RENOUVELLEMENT` et commencer par `["renouveler"]`. La CLI conserve ses jetons en mémoire, les remplace au besoin à chaque renouvellement et masque leurs valeurs dans les résultats. Après un refus d’authentification, demander explicitement un renouvellement ou une nouvelle connexion. Consulter le journal avant de renvoyer une action incertaine.
+
+Les commandes directes continuent d’accepter un jeton fourni par le mécanisme de secrets de la session dans `OXX_TOKEN`.
 
 ```powershell
 $env:OXX_TOKEN = Read-Host -MaskInput 'Jeton du pont OXX'
 node oxx/cli/oxx.mjs sessions
 ```
 
-Le jeton passe dans l’en-tête `Authorization`. Un pont distant exige HTTPS avec un certificat valide. Le client accepte aussi HTTP vers l’adresse IPv4 `127.0.0.1` et bloque les redirections. On peut fournir l’origine avec `--url` à la place de `OXX_URL`.
+Le jeton d’accès passe dans l’en-tête `Authorization`. Le cookie reste réservé aux appels d’authentification. Les commandes directes acceptent HTTP vers l’adresse littérale `127.0.0.1`.
 
 ## Démonstration locale
 
@@ -44,7 +67,7 @@ Pour une confirmation, reprendre l’ID JSON exact, le tour, l’époque et les 
 node oxx/cli/oxx.mjs confirmer --projet $projet --session $session --epoque $epoque --tour $tour --id-json $idJson --choix-fichier choix.json
 ```
 
-Le code de sortie `0` indique un résultat JSON sur la sortie standard. Le code `1` indique un refus du pont ou un échec technique. Le code `2` indique des arguments ou des réglages invalides. Le code `3` indique un état incertain après tentative d’action. Après un code `3`, consulter le journal avant toute nouvelle action. La CLI émet une seule requête POST par invocation.
+Le code `0` indique un résultat JSON sur la sortie standard. Le code `1` indique un refus du pont ou un échec technique. Le code `2` indique des arguments ou des réglages invalides. Le code `3` indique un état incertain après tentative d’action. Après un code `3`, consulter le journal avant toute nouvelle action. Chaque commande d’action émet une seule requête POST.
 
 `demarrer` génère un UUID de départ ou utilise celui fourni avec `--client-id`. En cas de réponse incertaine, le diagnostic fournit cet identifiant pour retrouver le message utilisateur dans le journal. Le délai par requête vaut 15 secondes et peut être réglé avec `--delai-ms`.
 

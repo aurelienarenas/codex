@@ -19,9 +19,20 @@
     <div class="network">
       <p class="network-state" data-testid="connexion" role="status" id="connexion" data-state="loading">Connexion au banc…</p>
       <button class="retry" id="retry" type="button" hidden>Réessayer</button>
+      <button class="retry" id="auth-deconnexion" type="button" hidden>Déconnexion</button>
     </div>
   </header>
-  <div class="workspace">
+  <main class="auth" id="auth" hidden>
+    <h1>Connexion à OXX</h1>
+    <form class="auth-form" id="auth-form" autocomplete="off">
+      <label for="auth-identifiant">Identifiant</label>
+      <input id="auth-identifiant" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+      <label for="auth-secret">Secret</label>
+      <input id="auth-secret" type="password" autocomplete="off" required>
+      <button class="send" id="auth-envoyer" type="submit">Se connecter</button>
+    </form>
+  </main>
+  <div class="workspace" id="workspace">
     <aside class="sidebar">
       <nav aria-labelledby="sessions-title">
         <h2 id="sessions-title" class="eyebrow">Sessions</h2>

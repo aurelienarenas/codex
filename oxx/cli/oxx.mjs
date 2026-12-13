@@ -3,11 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { createInterface } from 'node:readline';
 import { debuglog, parseArgs } from 'node:util';
 
 const aide = `OXX · CLI Node.js 24+
 
 Usage
+  node oxx.mjs session [--loopback]
   node oxx.mjs sessions [options]
   node oxx.mjs journal --projet PROJET --session SESSION [--epoque EPOQUE --apres CURSEUR]
   node oxx.mjs demarrer --projet PROJET --session SESSION --epoque EPOQUE --texte TEXTE [--client-id UUID]
@@ -23,6 +25,10 @@ Options communes
 
 En accès authentifié, fournir le jeton via OXX_TOKEN.
 Les résultats sont écrits en JSON sur la sortie standard.
+La commande session lit une commande par ligne JSON. Utiliser ["connexion"],
+["renouveler"] ou ["deconnexion"], puis les arguments des commandes ci-dessus.
+La connexion lit OXX_IDENTIFIANT et OXX_SECRET. --loopback autorise HTTP
+sur 127.0.0.1 pour la session authentifiée locale.
 `;
 
 const routes = {
@@ -40,12 +46,19 @@ const options = Object.fromEntries([...new Set(Object.values(routes).flatMap(({ 
   .concat(['url', 'delai-ms']).map((nom) => [nom, { type: 'string' }]));
 options.demo = { type: 'boolean' };
 options.aide = { type: 'boolean', short: 'h' };
+options.loopback = { type: 'boolean' };
 
 const formatJeton = /^[A-Za-z0-9._~-]+$/u;
 const formatUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 const limiteCorps = 16_384;
 const limiteReponse = 16 * 1024 * 1024;
 const delaiParDefaut = 15_000;
+const nomCookie = 'oxx_renouvellement';
+const routesAuth = {
+  connexion: '/auth/connexion',
+  renouveler: '/auth/renouveler',
+  deconnexion: '/auth/deconnexion',
+};
 
 class ErreurCLI extends Error {
   constructor(message, code = 2) {
@@ -54,20 +67,22 @@ class ErreurCLI extends Error {
   }
 }
 
-function lireOptions() {
+function lireOptions(args, session = false) {
   let analyse;
   try {
-    analyse = parseArgs({ options, allowPositionals: true, tokens: true });
+    analyse = parseArgs({ args, options, allowPositionals: true, tokens: true });
   } catch {
     throw new ErreurCLI('Arguments invalides. Voir --aide.');
   }
   const { values, positionals, tokens } = analyse;
-  if (values.aide || process.argv.length === 2) return {};
+  if (!session && (values.aide || !args.length)) return {};
   const [commande] = positionals;
-  if (positionals.length !== 1 || !Object.hasOwn(routes, commande)) {
+  const ouvrirSession = !session && commande === 'session';
+  if (positionals.length !== 1 || (!ouvrirSession && !Object.hasOwn(routes, commande))) {
     throw new ErreurCLI('Commande invalide. Voir --aide.');
   }
-  const permis = new Set([...communes, ...routes[commande].options]);
+  const permis = new Set(ouvrirSession ? ['url', 'delai-ms', 'loopback']
+    : session ? routes[commande].options : [...communes, ...routes[commande].options]);
   for (const token of tokens) {
     if (token.kind === 'option' && !permis.delete(token.name)) {
       throw new ErreurCLI('Option répétée ou indisponible pour cette commande. Voir --aide.');
@@ -111,10 +126,13 @@ function origine(raw, demo) {
   return url.origin;
 }
 
-async function preparer(commande, values) {
-  const cible = new URL(routes[commande].chemin, origine(values.url ?? process.env.OXX_URL, values.demo));
-  const delai = values['delai-ms'] === undefined ? delaiParDefaut
+function delaiRequete(values) {
+  return values['delai-ms'] === undefined ? delaiParDefaut
     : entier(values['delai-ms'], 'delai-ms', 1, 300_000);
+}
+
+async function preparer(commande, values, pont, delai) {
+  const cible = new URL(routes[commande].chemin, pont);
   if (commande === 'sessions') return { cible, delai };
   for (const nom of ['projet', 'session']) cible.searchParams.set(nom, requis(values, nom));
   if (commande === 'journal') {
@@ -176,36 +194,45 @@ function listes(resultat) {
     ({ projet, session, ...(typeof titre === 'string' && { titre }) })) };
 }
 
-function nettoyer(texte, jeton) {
-  if (!jeton) return texte;
-  return texte.replace(/"(?:[^"\\]|\\.)*"/gu, (chaine) => chaine.replaceAll(jeton, '[jeton masqué]'));
+function afficher(resultat, secrets, indent) {
+  const valeurs = [...secrets].filter(Boolean).sort((a, b) => b.length - a.length);
+  let sortie = JSON.stringify(resultat, null, indent);
+  if (valeurs.length) {
+    const motif = new RegExp(valeurs.map((valeur) => RegExp.escape(valeur)).join('|'), 'gu');
+    sortie = sortie.replace(/"(?:[^"\\]|\\.)*"/gu,
+      (chaine) => JSON.stringify(JSON.parse(chaine).replace(motif, '[secret masqué]')));
+  }
+  console.log(sortie);
 }
 
-function afficher(resultat, jeton) {
-  console.log(nettoyer(JSON.stringify(resultat, null, 2), jeton));
-}
-
-async function appeler({ cible, jeton, corps, delai, clientId, succes }) {
+async function appeler({ cible, jeton, renouvellement, corps, delai, clientId, succes, auth }) {
   const headers = { Accept: 'application/json' };
   if (corps !== undefined) {
     headers['Content-Type'] = 'application/json';
     headers['Content-Length'] = Buffer.byteLength(corps);
   }
+  if (auth) headers.Origin = cible.origin;
+  if (renouvellement) headers.Cookie = nomCookie + '=' + renouvellement;
   const envoyer = cible.protocol === 'https:' ? httpsRequest : httpRequest;
   function incertain() {
-    const ref = clientId && clientId !== jeton ? ` Identifiant de départ ${clientId}.` : '';
+    const ref = clientId && (!jeton || !clientId.includes(jeton)) ? ` Identifiant de départ ${clientId}.` : '';
     return new ErreurCLI('État de l’action incertain. Consultez le journal avant toute nouvelle action.' + ref, 3);
   }
 
-  let statut;
-  let resultat;
+  let retour;
   try {
-    const retour = await new Promise((resolve, reject) => {
+    retour = await new Promise((resolve, reject) => {
       const requete = envoyer(cible, {
         method: corps === undefined ? 'GET' : 'POST',
         headers, agent: false, rejectUnauthorized: true, signal: AbortSignal.timeout(delai),
       }, async (reponse) => {
         try {
+          const statut = reponse.statusCode;
+          if (auth && (statut < 200 || statut >= 300)) {
+            reponse.destroy();
+            resolve({ statut });
+            return;
+          }
           if (reponse.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
             reponse.destroy();
             throw new Error();
@@ -219,17 +246,22 @@ async function appeler({ cible, jeton, corps, delai, clientId, succes }) {
           }
           const resultat = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(morceaux)));
           if (!objet(resultat)) throw new Error();
-          resolve({ statut: reponse.statusCode, resultat });
+          resolve({ statut, resultat, cookies: reponse.headers['set-cookie'] });
         } catch { reject(); }
       });
       if (jeton) requete.setHeader('Authorization', 'Bearer ' + jeton);
       requete.once('error', reject);
       requete.end(corps);
     });
-    ({ statut, resultat } = retour);
   } catch {
-    if (corps !== undefined) throw incertain();
+    if (corps !== undefined && !auth) throw incertain();
     throw new ErreurCLI('Le pont ne répond pas avec un objet JSON exploitable.', 1);
+  }
+  const { statut, resultat, cookies } = retour;
+  if (auth) {
+    if (statut === 401) throw new ErreurCLI('Connexion requise. Utilisez ["connexion"].', 1);
+    if (statut < 200 || statut >= 300) throw new ErreurCLI(`Authentification refusée par le pont OXX · HTTP ${statut}.`, 1);
+    return { resultat, cookies };
   }
   if (statut >= 200 && statut < 300) {
     if (succes && resultat.verdict !== succes) throw incertain();
@@ -244,16 +276,97 @@ async function appeler({ cible, jeton, corps, delai, clientId, succes }) {
   throw new ErreurCLI(`Requête refusée par le pont OXX · HTTP ${statut}${verdict}.`, 1);
 }
 
+function lireRenouvellement(cookies = []) {
+  const correspondances = cookies.map((cookie) => cookie.split(';', 1)[0].trim())
+    .filter((cookie) => cookie.startsWith(nomCookie + '='));
+  if (!correspondances.length) return undefined;
+  if (correspondances.length !== 1) return null;
+  const renouvellement = correspondances[0].slice(nomCookie.length + 1);
+  return formatJeton.test(renouvellement) ? renouvellement : null;
+}
+
+async function tenirSession(pont, delai) {
+  const { OXX_IDENTIFIANT: identifiant, OXX_SECRET: secret } = process.env;
+  let renouvellementInitial = process.env.OXX_RENOUVELLEMENT;
+  const secrets = new Set([secret, renouvellementInitial]);
+  let jeton;
+  let renouvellement;
+  const lignes = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const ligne of lignes) {
+    if (!ligne.trim()) continue;
+    try {
+      const args = json(ligne, 'Commande JSON invalide.');
+      if (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
+        throw new ErreurCLI('Fournir un tableau JSON d’arguments.');
+      }
+      const [action] = args;
+      if (args.length === 1 && Object.hasOwn(routesAuth, action)) {
+        let donnees = {};
+        let cookie = renouvellement;
+        if (action === 'connexion') {
+          if (!identifiant?.trim() || !secret) throw new ErreurCLI('Renseigner OXX_IDENTIFIANT et OXX_SECRET.');
+          donnees = { identifiant, secret };
+        } else {
+          cookie ??= renouvellementInitial;
+          if (!cookie || !formatJeton.test(cookie)) throw new ErreurCLI('Connexion requise. Utilisez ["connexion"].', 1);
+        }
+        const corps = JSON.stringify(donnees);
+        if (Buffer.byteLength(corps) > limiteCorps) throw new ErreurCLI('Le formulaire dépasse la limite du pont.');
+        jeton = undefined;
+        renouvellement = undefined;
+        renouvellementInitial = undefined;
+        const cible = new URL(routesAuth[action], pont);
+        const { resultat, cookies } = await appeler({ cible, delai, corps, renouvellement: cookie, auth: action });
+        if (action === 'deconnexion') {
+          if (resultat.verdict !== 'deconnecte') {
+            throw new ErreurCLI('Le pont n’a pas confirmé la déconnexion.', 1);
+          }
+        } else {
+          const recu = lireRenouvellement(cookies);
+          const suivant = recu === undefined && action === 'renouveler' ? cookie : recu;
+          if (typeof resultat.jeton !== 'string' || !formatJeton.test(resultat.jeton) || !suivant) {
+            throw new ErreurCLI('Le pont n’a pas fourni une session exploitable. Utilisez ["connexion"].', 1);
+          }
+          jeton = resultat.jeton;
+          renouvellement = suivant;
+          secrets.add(jeton);
+          secrets.add(renouvellement);
+        }
+        afficher({ verdict: action }, secrets);
+        continue;
+      }
+      const { commande, values } = lireOptions(args, true);
+      const requete = await preparer(commande, values, pont, delai);
+      if (!jeton) throw new ErreurCLI('Connexion requise. Utilisez ["connexion"] ou ["renouveler"].', 1);
+      const resultat = await appeler({ ...requete, jeton });
+      afficher(commande === 'sessions' ? listes(resultat) : resultat, secrets);
+    } catch (erreur) {
+      const code = erreur instanceof ErreurCLI ? erreur.code : 1;
+      afficher({ code, erreur: erreur instanceof ErreurCLI ? erreur.message : 'Erreur CLI OXX.' }, secrets);
+      process.exitCode = code;
+    }
+  }
+}
+
 async function main() {
-  const { commande, values } = lireOptions();
+  const { commande, values } = lireOptions(process.argv.slice(2));
   if (!commande) {
     console.log(aide);
     return;
   }
-  const requete = await preparer(commande, values);
+  const pont = origine(values.url ?? process.env.OXX_URL, values.demo);
+  const delai = delaiRequete(values);
   if (['http', 'https', 'net', 'tls'].some((section) => debuglog(section).enabled)) {
     throw new ErreurCLI('Désactiver les traces NODE_DEBUG du transport avant de lancer OXX.');
   }
+  if (commande === 'session') {
+    if (pont.startsWith('http:') && !values.loopback) {
+      throw new ErreurCLI('La session authentifiée exige HTTPS. Utiliser --loopback pour un pont local en HTTP.');
+    }
+    await tenirSession(pont, delai);
+    return;
+  }
+  const requete = await preparer(commande, values, pont, delai);
   let jeton;
   if (values.demo) {
     const cible = new URL('/configuration', requete.cible);
@@ -263,7 +376,7 @@ async function main() {
       throw new ErreurCLI('Jeton de démonstration indisponible.', 1);
     }
     if (commande === 'sessions') {
-      afficher(listes(configuration), jeton);
+      afficher(listes(configuration), [jeton], 2);
       return;
     }
   } else {
@@ -271,7 +384,7 @@ async function main() {
     if (!jeton || !formatJeton.test(jeton)) throw new ErreurCLI('Renseigner OXX_TOKEN avant tout accès authentifié.');
   }
   const resultat = await appeler({ ...requete, jeton });
-  afficher(commande === 'sessions' ? listes(resultat) : resultat, jeton);
+  afficher(commande === 'sessions' ? listes(resultat) : resultat, [jeton], 2);
 }
 
 try {

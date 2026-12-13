@@ -13,6 +13,14 @@ const envoyerTour = document.querySelector('#tour-envoyer');
 const arreterTour = document.querySelector('#tour-arreter');
 const statutTour = document.querySelector('#tour-statut');
 const retourTour = document.querySelector('#tour-retour');
+const workspace = document.querySelector('#workspace');
+const lienJournal = document.querySelector('.skip');
+const panneauConnexion = document.querySelector('#auth');
+const formulaireConnexion = document.querySelector('#auth-form');
+const champIdentifiant = document.querySelector('#auth-identifiant');
+const champSecret = document.querySelector('#auth-secret');
+const boutonConnexion = document.querySelector('#auth-envoyer');
+const boutonDeconnexion = document.querySelector('#auth-deconnexion');
 
 const libellesTypes = {
   userMessage: 'Utilisateur', agentMessage: 'Agent',
@@ -44,6 +52,10 @@ const dateLocale = new Intl.DateTimeFormat('fr-FR', { dateStyle: 'full', timeSty
 let autorite;
 let accesExpire = false;
 let modeTours = false;
+let modeAuthentifie = false;
+let identite;
+let operationAuth = false;
+let deconnexionEnAttente;
 let sessionActive;
 let amorcage = false;
 let minuterie;
@@ -74,6 +86,168 @@ function signalRequete(...signaux) {
   return AbortSignal.any([...signaux, AbortSignal.timeout(6000)]);
 }
 
+function afficherEspace(visible) {
+  workspace.hidden = lienJournal.hidden = !visible;
+  moteur.hidden = !visible || !modeTours;
+}
+
+function posterAuth(action, corps, jeton) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (jeton) headers.Authorization = `Bearer ${jeton}`;
+  return fetch(`/auth/${action}`, {
+    method: 'POST', headers, body: JSON.stringify(corps),
+    credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: signalRequete(),
+  });
+}
+
+function demanderConnexion(texte, action = false) {
+  panneauConnexion.hidden = false;
+  champSecret.value = '';
+  afficherConnexion('offline', texte, action);
+}
+
+function verrouillerAcces() {
+  const precedente = autorite;
+  autorite = undefined;
+  precedente?.controle.abort();
+  suspendreAffichage();
+  afficherEspace(false);
+  boutonDeconnexion.hidden = true;
+}
+
+function effacerCatalogue() {
+  sessionActive = undefined;
+  for (const session of listeSessions) effacerSession(session);
+  listeSessions.length = 0;
+  sessions.replaceChildren();
+}
+
+function cleSession({ projet, session }) {
+  return JSON.stringify([projet, session]);
+}
+
+function afficherCatalogue(descriptions) {
+  if (!Array.isArray(descriptions) || descriptions.some((description) =>
+    typeof description?.projet !== 'string' || typeof description.session !== 'string')) {
+    throw new Error('Liste de sessions invalide');
+  }
+  const precedentes = new Map(listeSessions.map((session) => [cleSession(session), session]));
+  const selection = sessionActive?.session;
+  listeSessions.length = 0;
+  for (const description of descriptions) {
+    const cle = cleSession(description);
+    const session = precedentes.get(cle) ?? creerSession(description);
+    precedentes.delete(cle);
+    session.titre = description.titre;
+    afficherNomSession(session);
+    listeSessions.push(session);
+  }
+  for (const session of precedentes.values()) effacerSession(session);
+  sessions.replaceChildren(...listeSessions.map((session) => session.bouton));
+  afficherEspace(true);
+  const cible = listeSessions.includes(selection) ? selection : listeSessions[0];
+  if (cible) ouvrir(cible, true);
+  else {
+    sessionActive?.controle.abort();
+    clearTimeout(minuterie);
+    sessionActive = undefined;
+    masquerJournal(modeAuthentifie ? 'Sessions OXX' : 'Sessions du banc',
+      'Aucune session disponible dans' + (modeAuthentifie ? ' votre compte.' : ' le banc.'));
+    afficherConnexion('online', 'Connecté');
+  }
+}
+
+function creerSession(description) {
+  const session = {
+    projet: description.projet, session: description.session,
+    elements: new Map(), transmissions: new Map(), selection: new Map(),
+    echecs: 0, versionAcces: 0, brouillon: '', envoisIncertains: new Map(), mutationTour: 0,
+  };
+  const bouton = noeud('button', undefined, 'session');
+  bouton.type = 'button';
+  bouton.dataset.testid = 'session';
+  bouton.addEventListener('click', () => ouvrir(session));
+  session.bouton = bouton;
+  return session;
+}
+
+async function authentifier(action, corps = {}) {
+  if (operationAuth || deconnexionEnAttente) return;
+  operationAuth = true;
+  boutonConnexion.disabled = true;
+  afficherConnexion('loading', action === 'connexion' ? 'Connexion…' : 'Vérification de la connexion…');
+  try {
+    const reponse = await posterAuth(action, corps);
+    if (reponse.status === 401) {
+      demanderConnexion(action === 'connexion' ? 'Identifiant ou secret incorrect' : 'Connexion requise');
+      return;
+    }
+    if (reponse.status === 400 && action === 'connexion') {
+      demanderConnexion('Vérifiez votre identifiant et votre secret');
+      return;
+    }
+    if (reponse.status === 403 && (await reponse.json()).verdict === 'aucun_projet') {
+      effacerCatalogue();
+      demanderConnexion('Aucun projet autorisé');
+      return;
+    }
+    if (reponse.status === 429) {
+      demanderConnexion('Trop de tentatives. Réessayez dans quelques instants.');
+      return;
+    }
+    if (!reponse.ok) throw new Error('Connexion indisponible');
+    const { jeton, identifiant } = await reponse.json();
+    if (typeof jeton !== 'string' || !jeton || typeof identifiant !== 'string' || !identifiant) {
+      throw new Error('Authentification invalide');
+    }
+    if (identite !== undefined && identite !== identifiant) effacerCatalogue();
+    identite = identifiant;
+    champIdentifiant.value = identifiant;
+    const catalogue = await fetch('/sessions', {
+      headers: { Authorization: `Bearer ${jeton}` },
+      cache: 'no-store', redirect: 'error', signal: signalRequete(),
+    });
+    if (catalogue.status === 401) {
+      demanderConnexion('Connexion requise');
+      return;
+    }
+    if (!catalogue.ok) throw new Error('Sessions indisponibles');
+    const resultat = await catalogue.json();
+    autorite = { jeton, controle: new AbortController() };
+    afficherCatalogue(resultat.sessions);
+    panneauConnexion.hidden = true;
+    boutonDeconnexion.hidden = false;
+  } catch {
+    verrouillerAcces();
+    demanderConnexion(navigator.onLine ? 'Connexion indisponible' : 'Hors ligne', true);
+  } finally {
+    boutonConnexion.disabled = false;
+    operationAuth = false;
+  }
+}
+
+async function deconnecter() {
+  if (operationAuth) return;
+  operationAuth = true;
+  deconnexionEnAttente ??= { jeton: autorite?.jeton };
+  verrouillerAcces();
+  effacerCatalogue();
+  panneauConnexion.hidden = true;
+  champIdentifiant.value = '';
+  identite = undefined;
+  afficherConnexion('loading', 'Déconnexion…');
+  try {
+    const reponse = await posterAuth('deconnexion', {}, deconnexionEnAttente.jeton);
+    if (!reponse.ok) throw new Error('Déconnexion indisponible');
+    deconnexionEnAttente = undefined;
+    demanderConnexion('Déconnecté');
+  } catch {
+    afficherConnexion('offline', 'Déconnexion à confirmer', true);
+  } finally {
+    operationAuth = false;
+  }
+}
+
 async function initialiser() {
   if (amorcage || autorite || accesExpire) return;
   if (!navigator.onLine) {
@@ -88,32 +262,17 @@ async function initialiser() {
     });
     if (!reponse.ok) throw new Error('Configuration indisponible');
     const configuration = await reponse.json();
-    autorite = { jeton: configuration.sessionJeton, controle: new AbortController() };
     modeTours = configuration.tours === true;
-    moteur.hidden = !modeTours;
-    let premiere;
-    for (const description of configuration.sessions) {
-      const session = {
-        ...description, elements: new Map(), transmissions: new Map(),
-        selection: new Map(), echecs: 0, versionAcces: 0,
-        brouillon: '', envoisIncertains: new Map(), mutationTour: 0,
-      };
-      const bouton = noeud('button', undefined, 'session');
-      bouton.type = 'button';
-      bouton.dataset.testid = 'session';
-      bouton.addEventListener('click', () => ouvrir(session));
-      session.bouton = bouton;
-      afficherNomSession(session);
-      listeSessions.push(session);
-      sessions.append(bouton);
-      premiere ??= session;
+    modeAuthentifie = configuration.authentification === true;
+    if (modeAuthentifie) {
+      afficherEspace(false);
+      await authentifier('renouveler');
+      return;
     }
-    if (premiere) ouvrir(premiere);
-    else {
-      afficherConnexion('online', 'Connecté');
-      attente.textContent = 'Aucune session disponible dans le banc.';
-    }
+    autorite = { jeton: configuration.sessionJeton, controle: new AbortController() };
+    afficherCatalogue(configuration.sessions);
   } catch {
+    autorite = undefined;
     afficherConnexion('offline', 'Connexion indisponible', true);
     attente.textContent = 'Les sessions du banc sont indisponibles.';
   } finally {
@@ -170,6 +329,10 @@ function effacerSession(session) {
 }
 
 function effacerProjet(projetRefuse) {
+  if (modeAuthentifie) {
+    afficherCatalogue(listeSessions.filter((session) => session.projet !== projetRefuse));
+    return;
+  }
   for (const session of listeSessions) {
     if (session.projet === projetRefuse) effacerSession(session);
   }
@@ -184,16 +347,17 @@ function effacerProjet(projetRefuse) {
 }
 
 function invaliderJeton() {
+  if (modeAuthentifie) {
+    verrouillerAcces();
+    void authentifier('renouveler');
+    return;
+  }
   accesExpire = true;
-  const precedente = autorite;
+  autorite.controle.abort();
   autorite = undefined;
-  precedente.controle.abort();
   clearTimeout(minuterie);
   sessionActive?.controle.abort();
-  sessionActive = undefined;
-  for (const session of listeSessions) effacerSession(session);
-  listeSessions.length = 0;
-  sessions.replaceChildren();
+  effacerCatalogue();
   moteur.hidden = true;
   masquerJournal('Accès expiré', 'Rouvrez le démonstrateur pour ouvrir une nouvelle session.');
   afficherConnexion('offline', 'Accès expiré');
@@ -435,9 +599,17 @@ async function modifierTour(contexte, type, corps) {
       body: JSON.stringify({ epoque, ...corps }),
       signal: signalRequete(autoriteRequete.controle.signal),
     });
-    if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) return;
+    if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) {
+      if (modeAuthentifie && reponse.status === 401) {
+        action.message = demarrage ? 'Message refusé. Votre brouillon est conservé.' : 'La demande d’arrêt a été refusée.';
+      } else if (modeAuthentifie && autoriteRequete !== autorite) {
+        throw new Error('Résultat du tour indisponible');
+      }
+      return;
+    }
     const { verdict } = await reponse.json();
-    if (autoriteRequete !== autorite || versionAcces !== session.versionAcces) return;
+    if (versionAcces !== session.versionAcces) return;
+    if (autoriteRequete !== autorite) throw new Error('Résultat du tour indisponible');
     if (verdict === 'moteur_arrete') {
       session.moteurArrete = true;
       action.message = 'Moteur arrêté.';
@@ -461,7 +633,7 @@ async function modifierTour(contexte, type, corps) {
       throw new Error('Verdict du tour inattendu');
     }
   } catch {
-    if (autoriteRequete !== autorite || versionAcces !== session.versionAcces) return;
+    if (versionAcces !== session.versionAcces) return;
     if (demarrage) {
       action.message = 'L’envoi du message reste à vérifier dans le journal.';
       session.envoisIncertains.set(corps.clientId, action);
@@ -472,7 +644,7 @@ async function modifierTour(contexte, type, corps) {
     }
   } finally {
     action.encours = false;
-    if (autoriteRequete === autorite && versionAcces === session.versionAcces) {
+    if (versionAcces === session.versionAcces) {
       session.mutationTour++;
       session.attenteTour = true;
       if (sessionActive?.session === session) {
@@ -590,7 +762,7 @@ function creerConfirmation(contexte, ligne) {
   function actualiser(connecte) {
     const transmission = session.transmissions.get(ligne.cle);
     const demandeOuverte = ligne.etat === 'attente';
-    const occupe = transmission?.encours || transmission?.verdict === 'envoyee';
+    const occupe = transmission?.encours || transmission?.verdict === 'envoyee' || transmission?.incertaine;
     for (const groupe of groupes) groupe.disabled = !demandeOuverte || !connecte || occupe;
     envoyer.hidden = !demandeOuverte;
     envoyer.disabled = !connecte || occupe || choix.size < groupes.length;
@@ -625,19 +797,28 @@ async function confirmer(contexte, ligne, epoqueDemande, choix) {
       body: JSON.stringify({ epoque: epoqueDemande, tour: ligne.tour, id: ligne.id, choix }),
       signal: signalRequete(autoriteRequete.controle.signal),
     });
-    if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) return;
+    if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) {
+      if (modeAuthentifie && reponse.status === 401) {
+        transmission.message = 'La réponse a été refusée.';
+      } else if (modeAuthentifie && autoriteRequete !== autorite) {
+        throw new Error('Résultat de la réponse indisponible');
+      }
+      return;
+    }
     const resultat = await reponse.json();
-    if (autoriteRequete !== autorite || versionAcces !== session.versionAcces) return;
+    if (versionAcces !== session.versionAcces) return;
+    if (autoriteRequete !== autorite) throw new Error('Résultat de la réponse indisponible');
     transmission.verdict = resultat.verdict;
     transmission.message = libellesVerdicts[resultat.verdict] ?? 'La réponse a été refusée.';
   } catch {
-    if (autoriteRequete === autorite && versionAcces === session.versionAcces) {
+    if (versionAcces === session.versionAcces) {
       transmission.message = 'Impossible de vérifier l’envoi de la réponse.';
+      transmission.incertaine = modeAuthentifie;
     }
   } finally {
     transmission.encours = false;
     const actif = sessionActive;
-    if (actif?.session === session && autoriteRequete === autorite && versionAcces === session.versionAcces) {
+    if (actif?.session === session && versionAcces === session.versionAcces && autorite) {
       actif.connecte = false;
       afficherJournal(actif);
       if (actif.lecture) actif.relire = true;
@@ -668,11 +849,29 @@ function synchroniser() {
 }
 
 function revalider() {
-  if (!autorite) void initialiser();
-  else if (sessionActive) ouvrir(sessionActive.session, true);
+  if (autorite) {
+    if (sessionActive) ouvrir(sessionActive.session, true);
+  } else if (deconnexionEnAttente) {
+    if (navigator.onLine) void deconnecter();
+  } else if (modeAuthentifie) {
+    if (panneauConnexion.hidden && navigator.onLine) void authentifier('renouveler');
+  } else {
+    void initialiser();
+  }
 }
 
-reessayer.addEventListener('click', revalider);
+formulaireConnexion.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (operationAuth || !navigator.onLine) return;
+  const corps = { identifiant: champIdentifiant.value, secret: champSecret.value };
+  champSecret.value = '';
+  void authentifier('connexion', corps);
+});
+boutonDeconnexion.addEventListener('click', () => void deconnecter());
+reessayer.addEventListener('click', () => {
+  if (modeAuthentifie && !autorite && !deconnexionEnAttente && navigator.onLine) void authentifier('renouveler');
+  else revalider();
+});
 window.addEventListener('offline', horsLigne);
 window.addEventListener('online', revalider);
 window.addEventListener('pagehide', suspendreAffichage);
