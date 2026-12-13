@@ -105,14 +105,14 @@ export async function demarrerPontLoopback({
     return projets;
   }
 
-  function ouvrirSession({ projet, session, titre, epoque, profondeur }) {
+  function ouvrirSession({ projet, session, titre, epoque, profondeur, fichierEcrivable }) {
     if (fermeture) throw new Error('Pont fermé.');
     if (typeof projet !== 'string' || !projet) throw new TypeError('Projet requis.');
     const cle = cleSession(projet, session);
     const ancienne = sessions.get(cle);
     const epoques = ancienne?.epoques ?? new Set();
     if (epoques.has(epoque)) throw new Error('Époque déjà utilisée pour cette session.');
-    const journal = creerJournalConversation(session, epoque, profondeur, { attesterFinalesLocales });
+    const journal = creerJournalConversation(session, epoque, profondeur, { attesterFinalesLocales, fichierEcrivable });
     ancienne?.journal.clore();
     epoques.add(epoque);
     sessions.set(cle, { projet, session, titre, journal, epoques, epoque });

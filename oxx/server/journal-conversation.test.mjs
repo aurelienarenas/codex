@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { dirname, resolve } from 'node:path';
 import { test } from 'node:test';
 import { creerJournalConversation } from './journal-conversation.mjs';
 
@@ -289,4 +290,41 @@ test('une résolution anticipée, un ID conflictuel ou une époque fermée n’a
   journal.clore();
   assert.equal(journal.lire({ session }).elements[1].etat, 'expiree');
   assert.equal((await journal.repondre({ ...choix, id: 2 }, assert.fail)).verdict, 'contexte_invalide');
+});
+
+test('la confirmation d’écriture transmet une seule décision limitée au fichier et au tour', async () => {
+  const fichierEcrivable = resolve('copie-synthetique', 'temoin.txt');
+  const permission = { network: null, fileSystem: { read: null, write: [fichierEcrivable],
+    entries: [{ path: { type: 'path', path: fichierEcrivable }, access: 'write' }] } };
+  for (const choixEcriture of ['Autoriser', 'Refuser']) {
+    const journal = creerJournalConversation(session, epoque, undefined, { fichierEcrivable });
+    emettre(journal, 'turn/started', {});
+    emettre(journal, 'item/permissions/requestApproval', { cwd: dirname(fichierEcrivable), permissions: permission }, { id: 0 });
+    const [ligne] = journal.lire({ session }).elements;
+    assert.equal(ligne.permission, 'ecriture');
+    assert.ok(ligne.questions[0].question.includes('temoin.txt'));
+    assert.ok(!JSON.stringify(ligne).includes(dirname(fichierEcrivable)));
+    const reponse = { ...choix, choix: { ecriture: choixEcriture } };
+    const envois = [];
+    assert.deepEqual(await journal.repondre(reponse, (trame) => envois.push(trame)), { verdict: 'envoyee' });
+    assert.deepEqual(await journal.repondre(reponse, assert.fail), { verdict: 'demande_indisponible' });
+    assert.deepEqual(envois, [{ id: 0, result: { scope: 'turn',
+      permissions: choixEcriture === 'Autoriser' ? permission : {} } }]);
+  }
+});
+
+test('une demande d’écriture hors du périmètre est refusée avant publication', async () => {
+  const fichierEcrivable = resolve('copie-synthetique', 'temoin.txt');
+  const journal = creerJournalConversation(session, epoque, undefined, { fichierEcrivable });
+  emettre(journal, 'turn/started', {});
+  const voisin = resolve('copie-synthetique', 'voisin.txt');
+  const params = { threadId: session, turnId: tour, cwd: dirname(fichierEcrivable), permissions: {
+    network: null, fileSystem: { read: null, write: [fichierEcrivable, voisin],
+      entries: [fichierEcrivable, voisin].map((path) => ({ path: { type: 'path', path }, access: 'write' })) },
+  } };
+  assert.deepEqual(journal.recevoir({ method: 'item/permissions/requestApproval', id: 0, params }, epoque),
+    { verdict: 'permission_refusee' });
+  assert.deepEqual(journal.lire({ session }).elements, []);
+  assert.deepEqual(await journal.repondre({ ...choix, choix: { ecriture: 'Autoriser' } }, assert.fail),
+    { verdict: 'demande_indisponible' });
 });
