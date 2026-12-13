@@ -4,6 +4,8 @@ import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import { createConnection } from 'node:net';
 import { test } from 'node:test';
+import { creerAuthentification } from '../server/authentification.mjs';
+import { demarrerPontLoopback } from '../server/pont-loopback.mjs';
 import { creerPasserelle } from './passerelle.mjs';
 
 const origineHttps = 'https://oxx.exemple.invalid';
@@ -32,6 +34,10 @@ async function ecouter(contexte, serveur) {
 
 async function monter(contexte, traiter, options) {
   const portAmont = await ecouter(contexte, createServer(traiter));
+  return monterSurPort(contexte, portAmont, options);
+}
+
+async function monterSurPort(contexte, portAmont, options) {
   const passerelle = creerPasserelle({
     origineHttps, emetteur, audience,
     appelerAmont(options, recevoir) {
@@ -64,6 +70,81 @@ async function lire(reponse) {
   for await (const morceau of reponse) morceaux.push(morceau);
   return Buffer.concat(morceaux).toString('utf8');
 }
+
+test('Access et OXX authentifient le même fil à travers la passerelle, jusqu’à la déconnexion',
+  { timeout: 10_000 }, async (t) => {
+    let instant = 100;
+    const maintenant = () => instant;
+    const dureeAccesMs = 20;
+    const compte = { identifiant: 'compte-synthetique', secret: 'secret-de-test-synthetique' };
+    const fil = { projet: 'projet-synthetique', session: 'fil-synthetique', epoque: 'epoque-synthetique' };
+    const authentification = await creerAuthentification({
+      comptes: [{ ...compte, projets: [fil.projet] }], dureeAccesMs, maintenant,
+    });
+    const pont = await demarrerPontLoopback({ authentification, origineHttps, maintenant, envoyer: assert.fail, port: 0 });
+    t.after(() => pont.fermer());
+    const texte = 'Message du fil synthétique';
+    pont.ouvrirSession(fil).recevoir({
+      method: 'item/completed',
+      params: { threadId: fil.session, turnId: 'tour-synthetique', item: { id: 'message', type: 'agentMessage', text: texte } },
+    }, fil.epoque);
+
+    const adressePont = new URL(pont.url);
+    assert.equal(adressePont.hostname, '127.0.0.1');
+    const { appeler: appelerPasserelle } = await monterSurPort(t, Number(adressePont.port), { delaiMs: 5_000 });
+    const cible = '/journal?' + new URLSearchParams({ projet: fil.projet, session: fil.session });
+    const acces = jeton();
+    const accesExpire = jeton({ exp: 1 });
+
+    async function appeler(route, statut, { corps, bearer, cookie, access = acces } = {}) {
+      const headers = {
+        host: new URL(origineHttps).host,
+        origin: origineHttps,
+        'sec-fetch-site': 'same-origin',
+        cookie: ['CF_Authorization=' + access, cookie].filter(Boolean).join('; '),
+      };
+      if (bearer) headers.authorization = 'Bearer ' + bearer;
+      if (corps) headers['content-type'] = 'application/json';
+      const reponse = await appelerPasserelle(route, corps ? 'POST' : 'GET', headers, corps && JSON.stringify(corps));
+      const resultat = JSON.parse(await lire(reponse));
+      assert.equal(reponse.statusCode, statut, `${route} (HTTP ${statut} attendu)`);
+      return { resultat, cookies: reponse.headers['set-cookie'] };
+    }
+
+    assert.deepEqual((await appeler(cible, 401)).resultat, { verdict: 'authentification_requise' });
+    const connexion = await appeler('/auth/connexion', 200, { corps: compte });
+    const { jeton: premierJeton, identifiant } = connexion.resultat;
+    assert.equal(identifiant, compte.identifiant);
+    assert.match(premierJeton, /^[\w-]{43}$/u);
+    assert.equal(connexion.cookies?.length, 1);
+    const [setCookie] = connexion.cookies;
+    assert.match(setCookie, /^oxx_renouvellement=[\w-]{43}; Path=\/auth; HttpOnly; Secure; SameSite=Strict; Max-Age=\d+$/u);
+    const cookie = setCookie.split(';')[0];
+
+    const avant = (await appeler(cible, 200, { bearer: premierJeton })).resultat;
+    assert.equal(avant.verdict, 'instantane');
+    assert.equal(avant.epoque, fil.epoque);
+    assert.deepEqual(avant.elements.map(({ texte }) => texte), [texte]);
+    instant += dureeAccesMs;
+    assert.deepEqual((await appeler(cible, 401, { bearer: premierJeton })).resultat,
+      { verdict: 'authentification_requise' });
+    const renouvellement = await appeler('/auth/renouveler', 200, { corps: {}, cookie });
+    const { jeton: secondJeton } = renouvellement.resultat;
+    assert.equal(renouvellement.resultat.identifiant, compte.identifiant);
+    assert.match(secondJeton, /^[\w-]{43}$/u);
+    assert.notEqual(secondJeton, premierJeton);
+    assert.deepEqual((await appeler(cible, 200, { bearer: secondJeton })).resultat, avant);
+    assert.deepEqual((await appeler(cible, 403, { bearer: secondJeton, access: accesExpire })).resultat,
+      { verdict: 'acces_interdit' });
+
+    const deconnexion = await appeler('/auth/deconnexion', 200, { corps: {}, cookie });
+    assert.deepEqual(deconnexion.resultat, { verdict: 'deconnecte' });
+    assert.deepEqual(deconnexion.cookies, ['oxx_renouvellement=; Path=/auth; HttpOnly; Secure; SameSite=Strict; Max-Age=0']);
+    assert.deepEqual((await appeler(cible, 401, { bearer: secondJeton })).resultat,
+      { verdict: 'authentification_requise' });
+    assert.deepEqual((await appeler('/auth/renouveler', 401, { corps: {}, cookie })).resultat,
+      { verdict: 'connexion_requise' });
+  });
 
 test('relais local et public, identité Access et en-têtes HTTP', async (t) => {
   const requetes = [];

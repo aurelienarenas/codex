@@ -10,7 +10,11 @@ Le 13 décembre 2026, le backend OXX a démarré sur le port local 8507 avec le 
 | Application Windows | La fenêtre WinForms s’authentifie et retrouve le message CLI suivi de la réponse exacte. |
 | Navigateur PC et mobile émulé | Chromium retrouve le même fil dans le bon ordre, restaure l’accès après actualisation et revient à la connexion après déconnexion. Les deux vues tiennent dans leur largeur. |
 
-La qualification initiale a passé 82 tests, dont 5 sur la passerelle et le contrôle de ses entrées. Le contrôle automatique de la machine a bloqué le lancement de la passerelle de préparation sur le port 18504. Le frontal HTTPS réel, le téléphone réel et le workflow d’écriture de bout en bout avec Qwen4 restent à qualifier. Le port de service public garde sa route Pi Web et Bonsai. Le Qwen4 de référence tourne toujours.
+La qualification actuelle de la CLI et du client Windows utilise la connexion locale à Core X. La CLI refuse les redirections, et le client Windows limite la navigation à l’origine du service. Leur parcours distant à travers la connexion Cloudflare Access reste à éprouver. Le parcours du navigateur HTTPS fait l’objet de sa propre validation.
+
+La qualification initiale a passé 82 tests, dont 5 sur la passerelle et le contrôle de ses entrées. La suite actuelle passe 94/94. Un essai supplémentaire relie la passerelle au vrai pont OXX et à son authentification. Sur 10 requêtes, le même fil est retrouvé après renouvellement, un jeton Access expiré est refusé et la déconnexion invalide le jeton et le cookie OXX. Les deux services utilisent des ports éphémères locaux et une signature Access synthétique.
+
+Le contrôle automatique de la machine a bloqué le lancement de la passerelle de préparation sur le port 18504. Le frontal HTTPS réel, le téléphone réel et le workflow d’écriture de bout en bout avec Qwen4 restent à qualifier. Le port de service public garde sa route Pi Web et Bonsai. Le Qwen4 de référence tourne toujours.
 
 ## Vérification des clients
 
