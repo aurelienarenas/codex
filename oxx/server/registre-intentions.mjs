@@ -98,6 +98,22 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
     return intentionOuverte.get()?.session ?? null;
   }
 
+  function verifierHistorique({ id, turns } = {}) {
+    verifierIdentites(id);
+    if (!Array.isArray(turns)) return false;
+    return turns.every((tour) => {
+      if (!statutsTerminaux.has(tour?.status) || tour.itemsView !== 'full' || !Array.isArray(tour.items)) return false;
+      const entrees = tour.items.filter((item) => item?.type === 'userMessage');
+      if (entrees.length !== 1) return false;
+      const [{ clientId, content }] = entrees;
+      if (typeof clientId !== 'string' || !uuid.test(clientId) || !Array.isArray(content) ||
+          content.length !== 1 || content[0]?.type !== 'text' || typeof content[0].text !== 'string') return false;
+      const ligne = lire.get(clientId);
+      return ligne?.phase === 'terminee' && ligne.session === id && ligne.tour === tour.id &&
+        ligne.statut_terminal === tour.status && timingSafeEqual(ligne.empreinte, hacher(id, content[0].text));
+    });
+  }
+
   // La génération identifie l’app-server de confiance, pas le processus qui lit ce registre.
   function reconcilier({ generation, thread } = {}) {
     return transaction(() => {
@@ -153,5 +169,6 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
     });
   }
 
-  return { reserver, attesterDepart, attesterFin, lireSessionEnAttente, reconcilier, fermer: () => db.close() };
+  return { reserver, attesterDepart, attesterFin, lireSessionEnAttente, verifierHistorique,
+    reconcilier, fermer: () => db.close() };
 }

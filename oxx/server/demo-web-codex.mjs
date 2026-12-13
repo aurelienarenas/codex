@@ -34,10 +34,10 @@ if (!isAbsolute(chemin) && chemin !== '..' && !chemin.startsWith('..' + sep)) {
   throw new Error('Le dossier des artefacts doit être extérieur au dépôt.');
 }
 const passage = await mkdtemp(join(parent, 'web-codex-cpu-'));
-const maison = join(passage, 'codex');
-await mkdir(maison);
+let maison = join(passage, 'codex');
 const registrePartage = laboAuthentifie ? process.env.OXX_REGISTRE_ADMISSION_LABO : undefined;
-if (qwenLabo && !registrePartage) throw new Error('Un registre d’admission de laboratoire est requis.');
+const cheminEtat = laboAuthentifie ? process.env.OXX_ETAT_LABO : undefined;
+if ((qwenLabo || cheminEtat) && !registrePartage) throw new Error('Un registre d’admission de laboratoire est requis.');
 let fichierRegistre = join(passage, 'intentions.sqlite');
 let cleRegistre = randomBytes(32);
 if (registrePartage) {
@@ -145,6 +145,7 @@ proxy.on('connect', (_, socket) => { mesures.proxy += 1; socket.destroy(); });
 
 let pont;
 let relaisQwen;
+let etatLabo;
 let enfant;
 let ferme = false;
 let moteurArrete = false;
@@ -319,6 +320,7 @@ async function fermer() {
       if (serveur.listening) { serveur.closeAllConnections(); serveur.close(); }
     }
     registre?.fermer();
+    await etatLabo?.fermer();
     if (sondeRegistre || registrePartage) mesures.registre = mesureRegistre;
     await writeFile(join(passage, 'bilan.json'), JSON.stringify(mesures, null, 2) + '\n');
   })();
@@ -326,6 +328,15 @@ async function fermer() {
 }
 
 try {
+  const projets = new Map([['catalogue', 'Atelier catalogue']]);
+  if (!cheminEtat) projets.set('stock', 'Atelier stock');
+  if (cheminEtat) {
+    const { ouvrirEtatLabo } = await import('./etat-labo.mjs');
+    etatLabo = await ouvrirEtatLabo(cheminEtat, { parent, projets: [...projets.keys()] });
+    maison = etatLabo.maison;
+  } else {
+    await mkdir(maison);
+  }
   registre = ouvrirRegistreIntentions(fichierRegistre, cleRegistre, { admissionPartagee: Boolean(registrePartage) });
   for (const serveur of qwenLabo ? [proxy] : [mock, proxy]) {
     const pret = once(serveur, 'listening');
@@ -375,12 +386,32 @@ try {
   if (!init.result?.userAgent) throw new Error('Initialisation refusée.');
   await envoyer({ method: 'initialized' });
   const sessions = [];
-  for (const [projet, titre] of [['catalogue', 'Atelier catalogue'], ['stock', 'Atelier stock']]) {
-    const cwd = join(passage, projet);
-    await mkdir(cwd);
+  const historiques = new Map();
+  for (const [projet, titre] of projets) {
+    const cwd = etatLabo?.dossierProjet(projet) ?? join(passage, projet);
+    if (!etatLabo) await mkdir(cwd);
+    const ancien = etatLabo?.sessions?.find((session) => session.projet === projet);
+    if (ancien) {
+      const { result } = await appeler('thread/resume', { threadId: ancien.session, cwd, sandbox: 'read-only' });
+      if (result?.thread?.id !== ancien.session || await realpath(result.thread.cwd) !== await realpath(cwd) ||
+          result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess !== false) {
+        throw new Error('Le fil persistant ne correspond plus à son projet de laboratoire.');
+      }
+      const lecture = await appeler('thread/read', { threadId: ancien.session, includeTurns: true });
+      const historique = lecture.result?.thread;
+      if (historique?.id !== ancien.session || !registre.verifierHistorique(historique)) {
+        throw new Error('L’historique natif ne correspond pas au registre du laboratoire.');
+      }
+      historiques.set(ancien.session, historique);
+      sessions.push({ projet, titre, session: ancien.session });
+      continue;
+    }
     const thread = (await appeler('thread/start', { cwd, ephemeral: false, sandbox: 'read-only' })).result?.thread;
     if (!thread?.id) throw new Error('Création de session refusée.');
     sessions.push({ projet, titre, session: thread.id });
+  }
+  if (etatLabo && !etatLabo.sessions) {
+    await etatLabo.enregistrerSessions(sessions.map(({ projet, session }) => ({ projet, session })));
   }
   const sessionJeton = laboAuthentifie ? undefined : randomUUID();
   const ressourcesDemo = await chargerRessourcesWeb(laboAuthentifie ? undefined : { sessions, sessionJeton, tours: true });
@@ -451,6 +482,8 @@ try {
     for (const session of sessions) {
       if (sessionJeton) pont.autoriser({ jeton: sessionJeton, projet: session.projet });
       const journal = pont.ouvrirSession({ ...session, epoque: ep });
+      const historique = historiques.get(session.session);
+      if (historique) journal.restaurer({ id: historique.id, tours: historique.turns });
       if (moteurArrete) journal.clore({ moteurArrete: true });
       journaux.set(session.session, journal);
     }
