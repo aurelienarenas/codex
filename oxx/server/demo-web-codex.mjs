@@ -441,6 +441,7 @@ try {
   async function ouvrirPont() {
     pont = await demarrerPontLoopback({
       ressourcesDemo, authentification, tours, moteur: qwenLabo ? 'Qwen4 · labo' : undefined,
+      attesterFinalesLocales: qwenLabo,
       origineHttps: laboAuthentifie ? process.env.OXX_ORIGINE_HTTPS : undefined,
       envoyer: async (_, trame) => {
         await envoyer(trame);

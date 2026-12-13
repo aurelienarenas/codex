@@ -23,7 +23,7 @@ function questionsAChoix(questions) {
 }
 
 // Une instance représente une session du pont et une seule incarnation de l’app-server.
-export function creerJournalConversation(session, epoque, profondeur = 512) {
+export function creerJournalConversation(session, epoque, profondeur = 512, { attesterFinalesLocales = false } = {}) {
   if (typeof session !== 'string' || !session || typeof epoque !== 'string' || !epoque ||
       !Number.isSafeInteger(profondeur) || profondeur < 1) {
     throw new TypeError('Session, époque et profondeur positive requises.');
@@ -31,6 +31,7 @@ export function creerJournalConversation(session, epoque, profondeur = 512) {
   const lignes = new Map();
   const toursClos = new Set();
   const demandes = new Map();
+  const activitesLocales = new Map();
   const historique = [];
   let curseur = 0;
   let ferme = false;
@@ -67,11 +68,51 @@ export function creerJournalConversation(session, epoque, profondeur = 512) {
     }
   }
 
+  function observerActivite(tour, method, params, id) {
+    const activite = activitesLocales.get(tour);
+    if (!activite || (!method.startsWith('item/') && !identiteRpc(id))) return;
+    activite.dernier = undefined;
+    if (identiteRpc(id)) activite.demandes.add(id);
+    const { item } = params;
+    if (typeof params.itemId === 'string' && /(?:\/delta|Delta)$/u.test(method)) activite.enCours.add(params.itemId);
+    if (typeof item?.id !== 'string') return;
+    if (method === 'item/started') activite.enCours.add(item.id);
+    if (method !== 'item/completed') return;
+    activite.enCours.delete(item.id);
+    const precedente = lignes.get(identite(tour, item.id));
+    if (precedente?.type === 'agentMessage' && precedente.etat === 'termine' &&
+        (item.type !== 'agentMessage' || precedente.texte !== item.text || precedente.phase !== (item.phase ?? null))) {
+      activite.incoherente = true;
+    }
+    if (item.type === 'agentMessage' && item.phase == null && typeof item.text === 'string' && item.text.trim()) {
+      activite.dernier = item.id;
+    }
+  }
+
+  function retrouverFinaleLocale(tour, recapitulatif) {
+    const activite = activitesLocales.get(tour);
+    activitesLocales.delete(tour);
+    if (!activite?.dernier || activite.incoherente || activite.enCours.size || activite.demandes.size ||
+        recapitulatif.status !== 'completed' || recapitulatif.error != null ||
+        recapitulatif.itemsView !== 'summary' || !Array.isArray(recapitulatif.items) || recapitulatif.items.length !== 1) return;
+    // Dans le protocole 0.174, le résumé terminal contient le dernier message
+    // assistant retenu par l’app-server. Le recouper avant de rejouer ses items.
+    const [item] = recapitulatif.items;
+    const cle = identite(tour, activite.dernier);
+    const ligne = lignes.get(cle);
+    if (item?.id === activite.dernier && item.type === 'agentMessage' && item.phase == null &&
+        ligne?.type === 'agentMessage' && ligne.etat === 'termine' && ligne.phase === null &&
+        typeof item.text === 'string' && item.text.trim() && item.text === ligne.texte) return cle;
+  }
+
   function recevoir({ method, params, id, emittedAtMs } = {}, source) {
     if (ferme || source !== epoque || params?.threadId !== session) return;
     const tour = params.turnId ?? params.turn?.id;
     if (method === 'serverRequest/resolved') {
       if (!identiteRpc(params.requestId)) return;
+      for (const activite of activitesLocales.values()) {
+        if (activite.demandes.delete(params.requestId)) activite.dernier = undefined;
+      }
       if (!demandes.has(params.requestId)) demandes.set(params.requestId, null);
       const cle = demandes.get(params.requestId);
       const ligne = lignes.get(cle);
@@ -80,13 +121,22 @@ export function creerJournalConversation(session, epoque, profondeur = 512) {
       }
       return;
     }
-    if (typeof tour !== 'string' || toursClos.has(tour)) return;
+    if (typeof tour !== 'string') {
+      if (typeof method === 'string' && identiteRpc(id) && tourActif) observerActivite(tourActif.id, method, params, id);
+      return;
+    }
+    if (toursClos.has(tour)) return;
     const heure = params.startedAtMs ?? emittedAtMs ?? null;
     if (method === 'turn/started') {
       tourActif = { id: tour, statut: 'en_cours' };
+      if (attesterFinalesLocales && !activitesLocales.has(tour)) {
+        activitesLocales.set(tour, { dernier: undefined, incoherente: false, enCours: new Set(), demandes: new Set() });
+      }
     } else if (method === 'item/started' || method === 'item/completed') {
+      observerActivite(tour, method, params, id);
       noterItem(tour, params.item, method === 'item/completed', heure);
     } else if (method === 'item/agentMessage/delta' || method === 'item/commandExecution/outputDelta') {
+      observerActivite(tour, method, params, id);
       const cle = identite(tour, params.itemId);
       const ancienne = lignes.get(cle);
       if (typeof params.itemId !== 'string' || typeof params.delta !== 'string' || ancienne?.etat === 'termine') return;
@@ -94,6 +144,7 @@ export function creerJournalConversation(session, epoque, profondeur = 512) {
       publier(cle, { ...(ancienne ?? { type, tour, heure, etat: 'en_cours' }),
         texte: (ancienne?.texte ?? '') + params.delta });
     } else if (method === 'item/tool/requestUserInput') {
+      observerActivite(tour, method, params, id);
       if (!identiteRpc(id)) return;
       const questions = questionsAChoix(params.questions);
       if (demandes.has(id)) {
@@ -110,6 +161,7 @@ export function creerJournalConversation(session, epoque, profondeur = 512) {
       demandes.set(id, cle);
       publier(cle, { tour, heure, type: 'confirmation', id, questions, etat: 'attente' });
     } else if (method === 'turn/completed' && statutsTerminaux.has(params.turn?.status)) {
+      const finaleLocale = retrouverFinaleLocale(tour, params.turn);
       toursClos.add(tour);
       if (tourActif?.id === tour) tourActif = null;
       if (params.turn.status === 'completed') {
@@ -120,10 +172,13 @@ export function creerJournalConversation(session, epoque, profondeur = 512) {
         const etat = ['termine', 'resolue'].includes(ligne.etat) ? ligne.etat :
           ligne.type === 'confirmation' ? 'expiree' :
             params.turn.status === 'completed' ? 'partiel' : params.turn.status;
-        const finaleAttestee = ligne.type === 'agentMessage' && ligne.phase === 'final_answer' &&
+        const finaleAttestee = ligne.type === 'agentMessage' && (ligne.phase === 'final_answer' || cle === finaleLocale) &&
           etat === 'termine' && params.turn.status === 'completed' && ligne.texte.length > 0;
-        publier(cle, { ...ligne, etat, statutTour: params.turn.status, finaleAttestee });
+        publier(cle, { ...ligne, etat, statutTour: params.turn.status, finaleAttestee,
+          ...(cle === finaleLocale && { preuveFinale: 'resume_app_server' }) });
       }
+    } else if (typeof method === 'string') {
+      observerActivite(tour, method, params, id);
     }
   }
 
@@ -182,6 +237,7 @@ export function creerJournalConversation(session, epoque, profondeur = 512) {
   function clore({ moteurArrete: panne = false } = {}) {
     if (ferme) return;
     ferme = true;
+    activitesLocales.clear();
     moteurArrete = panne;
     const tourInterrompu = tourActif?.id;
     tourActif = null;

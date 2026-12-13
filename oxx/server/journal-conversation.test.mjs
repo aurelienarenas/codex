@@ -152,6 +152,113 @@ test('un item achevé dans un tour échoué garde le statut du tour et aucune fi
   assert.equal(message.finaleAttestee, false);
 });
 
+const messageSansPhase = { id: 'm', type: 'agentMessage', phase: null, text: 'Conclusion du tour.' };
+
+function terminerAvecResume(journal, items = [messageSansPhase], status = 'completed', itemsView = 'summary') {
+  emettre(journal, 'turn/completed', { turn: { id: tour, status, itemsView, items } });
+}
+
+test('le journal local atteste une finale sans phase confirmée par le résumé du tour', () => {
+  const journal = creerJournalConversation(session, epoque, 512, { attesterFinalesLocales: true });
+  emettre(journal, 'turn/started', { turn: { id: tour } });
+  const commande = { id: 'commande', type: 'commandExecution' };
+  emettre(journal, 'item/started', { item: commande });
+  emettre(journal, 'item/completed', { item: commande });
+  confirmer(journal);
+  emettre(journal, 'serverRequest/resolved', { requestId: 0 });
+  emettre(journal, 'item/agentMessage/delta', { itemId: 'm', delta: 'Conclusion du tour.' });
+  emettre(journal, 'item/completed', { item: messageSansPhase });
+  const avant = journal.lire({ session });
+  assert.notEqual(avant.elements.at(-1).finaleAttestee, true);
+
+  terminerAvecResume(journal);
+  const { elements } = journal.lire({ session, epoque, apres: avant.curseur });
+  const message = elements.filter((element) => element.type === 'agentMessage').at(-1);
+  assert.equal(message.position, avant.elements.at(-1).position);
+  assert.equal(message.texte, messageSansPhase.text);
+  assert.equal(message.phase, null);
+  assert.equal(message.finaleAttestee, true);
+  assert.equal(message.preuveFinale, 'resume_app_server');
+});
+
+test('la finale locale sans phase exige des événements concordants et un tour achevé', async (t) => {
+  const commande = { id: 'commande', type: 'commandExecution' };
+  const cas = [
+    ['tour sans démarrage observé', { demarrer: false }],
+    ['texte divergent', { items: [{ ...messageSansPhase, text: 'Une autre conclusion.' }] }],
+    ['identifiant divergent', { items: [{ ...messageSansPhase, id: 'autre' }] }],
+    ['identifiant répété', { items: [messageSansPhase, messageSansPhase] }],
+    ['récapitulatif complet', { vue: 'full' }],
+    ['tour interrompu', { statut: 'interrupted' }],
+    ['tour échoué', { statut: 'failed' }],
+    ['delta seul', { achever: (journal) =>
+      emettre(journal, 'item/agentMessage/delta', { itemId: 'm', delta: messageSansPhase.text }) }],
+    ['texte blanc', { item: { ...messageSansPhase, text: ' \n ' } }],
+    ['commentaire', { item: { ...messageSansPhase, phase: 'commentary' } }],
+    ['phase divergente', { items: [{ ...messageSansPhase, phase: 'commentary' }] }],
+    ['outil achevé après le message', { apres: (journal) => {
+      emettre(journal, 'item/started', { item: commande });
+      emettre(journal, 'item/completed', { item: commande });
+    } }],
+    ['confirmation résolue après le message', { apres: (journal) => {
+      confirmer(journal);
+      emettre(journal, 'serverRequest/resolved', { requestId: 0 });
+    } }],
+    ['second achèvement avec un texte divergent', { apres: (journal) =>
+      emettre(journal, 'item/completed', { item: { ...messageSansPhase, text: 'Autre texte achevé.' } }) }],
+    ['outil déjà commencé et toujours en cours', { avant: (journal) =>
+      emettre(journal, 'item/started', { item: commande }) }],
+    ['autre message en cours observé par delta', { avant: (journal) =>
+      emettre(journal, 'item/agentMessage/delta', { itemId: 'partiel', delta: 'Message en cours.' }) }],
+    ['confirmation déjà demandée et toujours en attente', { avant: confirmer }],
+    ['demande MCP du tour toujours en attente', { avant: (journal) =>
+      emettre(journal, 'mcpServer/elicitation/request', { serverName: 'mcp-synthetique' }, { id: 1 }) }],
+  ];
+  for (const [nom, { demarrer = true, item = messageSansPhase, avant, apres, achever, items = [item], statut, vue }] of cas) {
+    await t.test(nom, () => {
+      const journal = creerJournalConversation(session, epoque, 512, { attesterFinalesLocales: true });
+      if (demarrer) emettre(journal, 'turn/started', { turn: { id: tour } });
+      avant?.(journal);
+      if (achever) achever(journal);
+      else emettre(journal, 'item/completed', { item });
+      apres?.(journal);
+      terminerAvecResume(journal, items, statut, vue);
+      const messages = journal.lire({ session }).elements.filter((element) => element.type === 'agentMessage');
+      assert.ok(messages.length > 0);
+      for (const message of messages) {
+        assert.equal(message.finaleAttestee, false);
+        assert.notEqual(message.preuveFinale, 'resume_app_server');
+      }
+    });
+  }
+});
+
+test('l’attestation locale exclut l’historique restauré et requiert une activation explicite', () => {
+  const journalRestaure = creerJournalConversation(session, epoque, 512, { attesterFinalesLocales: true });
+  journalRestaure.restaurer({ id: session, tours: [
+    { id: tour, status: 'completed', itemsView: 'full', items: [messageSansPhase] },
+  ] });
+  const journal = creerJournalConversation(session, epoque);
+  emettre(journal, 'turn/started', { turn: { id: tour } });
+  emettre(journal, 'item/completed', { item: messageSansPhase });
+  terminerAvecResume(journal);
+  for (const instance of [journalRestaure, journal]) {
+    const [message] = instance.lire({ session }).elements;
+    assert.equal(message.finaleAttestee, false);
+    assert.notEqual(message.preuveFinale, 'resume_app_server');
+  }
+});
+
+test('une phase finale explicite reste attestée dans le journal par défaut', () => {
+  const journal = creerJournalConversation(session, epoque);
+  const item = { ...messageSansPhase, phase: 'final_answer' };
+  emettre(journal, 'item/completed', { item });
+  terminerAvecResume(journal, [item]);
+  const [message] = journal.lire({ session }).elements;
+  assert.equal(message.phase, 'final_answer');
+  assert.equal(message.finaleAttestee, true);
+});
+
 test('le tour actif et l’identifiant du message client survivent à la lecture par curseur', () => {
   const journal = creerJournalConversation(session, epoque);
   emettre(journal, 'turn/started', { turn: { id: tour } });
