@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -152,6 +152,42 @@ function colonnes(banc) {
   finally { db.close(); }
 }
 
+async function creerBancFinale(t, { admissionPartagee = false } = {}) {
+  const dossier = await mkdtemp(join(tmpdir(), 'oxx-finales-'));
+  t.after(() => rm(dossier, { recursive: true, force: true }));
+  const fichier = join(dossier, 'intentions.sqlite');
+  const cle = randomBytes(32);
+  const intention = { session: randomUUID(), generation: randomUUID(), clientId: randomUUID(), texte };
+  const finale = { projet: 'projet-A', itemId: 'message-final', texte: 'Réponse finale strictement fictive.' };
+  const item = { type: 'agentMessage', id: finale.itemId, text: finale.texte };
+  const tour = { id: randomUUID(), itemsView: 'full', status: 'completed', error: null, items: [
+    { type: 'userMessage', clientId: intention.clientId, content: [{ type: 'text', text: intention.texte }] },
+    item,
+  ] };
+  const thread = { id: intention.session, turns: [tour] };
+  const verification = { ...finale, session: thread.id, tour: tour.id };
+  function lireDb(operation) {
+    const db = new DatabaseSync(fichier);
+    try { return operation(db); }
+    finally { db.close(); }
+  }
+  if (admissionPartagee) {
+    lireDb((db) => db.exec(`
+      CREATE TABLE admission (singleton INTEGER PRIMARY KEY, phase TEXT, generation INTEGER);
+      INSERT INTO admission VALUES (1, 'ouverte', 0);
+      CREATE TABLE preparations (id TEXT PRIMARY KEY);
+      CREATE TABLE travaux_ouverts (id TEXT PRIMARY KEY);
+      CREATE TABLE travail_exclusif (
+        singleton INTEGER PRIMARY KEY, id TEXT REFERENCES travaux_ouverts (id) ON DELETE CASCADE
+      );
+    `));
+  }
+  return {
+    fichier, cle, intention, finale, item, tour, thread, verification, lireDb,
+    ouvrir: () => ouvrirRegistreIntentions(fichier, cle, { admissionPartagee }),
+  };
+}
+
 if (process.argv[2] === '--enfant') {
   await traiterEnfant();
 } else {
@@ -230,6 +266,106 @@ if (process.argv[2] === '--enfant') {
       assert.equal(colonnes(banc).length, 0);
       assert.equal(registre.reserver(banc.intention).verdict, 'reservee');
       assert.equal(registre.reserver(banc.intention, suspendu).verdict, 'intention_deja_enregistree');
+    } finally { registre.fermer(); }
+  });
+
+  test('la preuve de finale survit à la réouverture et lie toutes les identités au texte', async (t) => {
+    const banc = await creerBancFinale(t);
+    const { intention, finale, thread, verification } = banc;
+    let registre = banc.ouvrir();
+    try {
+      assert.equal(registre.reserver(intention).verdict, 'reservee');
+      assert.equal(registre.verifierFinale(verification), false);
+      assert.deepEqual(registre.reconcilier({ generation: randomUUID(), thread, finale }),
+        { verdict: 'preuve_insuffisante' });
+      const threadAltere = structuredClone(thread);
+      threadAltere.turns[0].items[0].content[0].text = conflit;
+      assert.deepEqual(registre.reconcilier({ generation: intention.generation, thread: threadAltere, finale }),
+        { verdict: 'preuve_insuffisante' });
+      assert.deepEqual(registre.reconcilier({ generation: intention.generation, thread, finale }),
+        { verdict: 'reconciliee', statut: 'completed', finalePersistee: true });
+    } finally { registre.fermer(); }
+    assert.ok(!(await readFile(banc.fichier)).includes(Buffer.from(finale.texte)));
+
+    registre = banc.ouvrir();
+    try {
+      assert.equal(registre.verifierFinale(verification), true);
+      assert.equal(registre.verifierHistorique(thread), true);
+      assert.equal(registre.verifierFinale(null), false);
+      for (const [champ, valeur] of Object.entries({
+        projet: 'projet-B', session: randomUUID(), tour: randomUUID(), itemId: 'autre-item', texte: finale.texte + ' ',
+      })) {
+        assert.equal(registre.verifierFinale({ ...verification, [champ]: valeur }), false, champ);
+      }
+      banc.lireDb((db) => db.prepare('UPDATE intentions SET generation = ?').run(randomUUID()));
+      assert.equal(registre.verifierFinale(verification), false);
+      banc.lireDb((db) => db.prepare('UPDATE intentions SET generation = ?').run(intention.generation));
+      assert.equal(registre.verifierFinale(verification), true);
+      banc.lireDb((db) => db.exec('UPDATE preuves_finales SET empreinte = zeroblob(32)'));
+      assert.equal(registre.verifierFinale(verification), false);
+    } finally { registre.fermer(); }
+
+    const autreDossier = await mkdtemp(join(tmpdir(), 'oxx-autres-finales-'));
+    t.after(() => rm(autreDossier, { recursive: true, force: true }));
+    const autre = ouvrirRegistreIntentions(join(autreDossier, 'intentions.sqlite'), banc.cle);
+    try { assert.equal(autre.verifierFinale(verification), false); }
+    finally { autre.fermer(); }
+  });
+
+  test('un candidat contredit par le tour natif ne produit aucune preuve et laisse la clôture se faire', async (t) => {
+    const cas = [
+      ['texte différent', ({ item }) => { item.text += ' Autre.'; }],
+      ['item absent', ({ tour }) => { tour.items.pop(); }],
+      ['item dupliqué', ({ tour, item }) => { tour.items.push({ ...item }); }],
+      ['phase de commentaire', ({ item }) => { item.phase = 'commentary'; }],
+      ['autre finale explicite', ({ tour }) => {
+        tour.items.splice(1, 0, { id: 'explicite', type: 'agentMessage', phase: 'final_answer', text: 'Autre.' });
+      }],
+      ['item supplémentaire', ({ tour }) => { tour.items.push({ id: 'outil', type: 'commandExecution' }); }],
+      ['erreur native', ({ tour }) => { tour.error = { message: 'Erreur fictive.' }; }],
+      ['tour interrompu', ({ tour }) => { tour.status = 'interrupted'; }],
+    ];
+    for (const [nom, modifier] of cas) {
+      await t.test(nom, async (t) => {
+        const banc = await creerBancFinale(t);
+        const { intention, finale, thread, tour, verification } = banc;
+        modifier(banc);
+        const registre = banc.ouvrir();
+        try {
+          assert.equal(registre.reserver(intention).verdict, 'reservee');
+          assert.deepEqual(registre.reconcilier({ generation: intention.generation, thread, finale }),
+            { verdict: 'reconciliee', statut: tour.status });
+          assert.equal(registre.verifierFinale(verification), false);
+          assert.equal(banc.lireDb((db) => db.prepare('SELECT count(*) AS total FROM preuves_finales').get().total), 0);
+        } finally { registre.fermer(); }
+      });
+    }
+  });
+
+  test('une panne d’insertion de la preuve annule la fin et la libération de l’admission', async (t) => {
+    const banc = await creerBancFinale(t, { admissionPartagee: true });
+    const { intention, finale, thread, verification } = banc;
+    const registre = banc.ouvrir();
+    const reconcilier = () => registre.reconcilier({ generation: intention.generation, thread, finale });
+    const travauxOuverts = () => banc.lireDb((db) => db.prepare('SELECT id FROM travaux_ouverts').all());
+    try {
+      assert.equal(registre.reserver(intention).verdict, 'reservee');
+      const travaux = travauxOuverts();
+      assert.equal(travaux.length, 1);
+      banc.lireDb((db) => db.exec(`
+        CREATE TRIGGER refuser_preuve BEFORE INSERT ON preuves_finales BEGIN
+          SELECT RAISE(ABORT, 'panne de preuve simulée');
+        END;
+      `));
+      assert.throws(reconcilier, /panne de preuve simulée/u);
+      assert.equal(colonnes(banc)[0].phase, 'reservee');
+      assert.deepEqual(travauxOuverts(), travaux);
+      assert.equal(registre.verifierFinale(verification), false);
+      banc.lireDb((db) => db.exec('DROP TRIGGER refuser_preuve'));
+      assert.deepEqual(reconcilier(), { verdict: 'reconciliee', statut: 'completed', finalePersistee: true });
+      assert.equal(colonnes(banc)[0].phase, 'terminee');
+      assert.deepEqual(travauxOuverts(), []);
+      assert.equal(registre.verifierFinale(verification), true);
     } finally { registre.fermer(); }
   });
 }

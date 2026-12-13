@@ -40,6 +40,7 @@ const passage = await mkdtemp(join(parent, 'web-codex-cpu-'));
 let maison = join(passage, 'codex');
 const registrePartage = laboAuthentifie ? process.env.OXX_REGISTRE_ADMISSION_LABO : undefined;
 const cheminEtat = laboAuthentifie ? process.env.OXX_ETAT_LABO : undefined;
+const preuveFinaleDurable = moteurLocal || Boolean(cheminEtat);
 const cheminProjet = service ? process.env.OXX_PROJET_SERVICE : undefined;
 if ((moteurLocal || cheminEtat) && !registrePartage) throw new Error('Un registre d’admission est requis.');
 if (service && (!cheminEtat || !isAbsolute(cheminProjet ?? '') || !process.env.OXX_ORIGINE_HTTPS)) {
@@ -242,7 +243,10 @@ function recevoir(message) {
     return;
   }
   const { threadId: session, turn: tour, turnId, item } = message.params ?? {};
-  journaux.get(session)?.recevoir(message, ep);
+  const candidate = journaux.get(session)?.recevoir(message, ep);
+  if (candidate && actif?.session === session && (!actif.tour || actif.tour === candidate.tour)) {
+    actif.finale = candidate;
+  }
   if (actif && actif.session === session && ['item/started', 'item/completed'].includes(message.method)
       && item?.type === 'userMessage' && item.clientId === actif.clientId
       && item.content?.some(({ type, text }) => type === 'text' && text === actif.texte)) {
@@ -300,8 +304,12 @@ function reconcilierIntention() {
       mesureRegistre.lecturesNatives++;
       const { result } = await appeler('thread/read', { threadId: session, includeTurns: true });
       if (courant !== registre || generation !== generationMoteur || moteurArrete || ferme) return false;
-      const { verdict } = courant.reconcilier({ generation, thread: result?.thread });
+      const candidate = entree?.finale;
+      const finale = result?.thread?.historyMode === 'paginated' && candidate && candidate.tour === entree.tour
+        ? { projet: entree.projet, itemId: candidate.itemId, texte: candidate.texte } : undefined;
+      const { verdict, finalePersistee } = courant.reconcilier({ generation, thread: result?.thread, finale });
       if (verdict !== 'reconciliee') return false;
+      if (finalePersistee) candidate.publier();
       mesureRegistre.preuvesAcceptees++;
       if (entree?.session === session) libererTour(entree);
       return true;
@@ -434,7 +442,8 @@ try {
       sessions.push({ projet, titre, session: ancien.session });
       continue;
     }
-    const { result } = await appeler('thread/start', { cwd, ephemeral: false, ...permissions });
+    const { result } = await appeler('thread/start', { cwd, ephemeral: false, ...permissions,
+      ...(preuveFinaleDurable && { historyMode: 'paginated' }) });
     const thread = result?.thread;
     if (!thread?.id || !verifierProfil(result, service) || (service && await realpath(thread.cwd) !== projetService)) {
       throw new Error('Création de session refusée.');
@@ -448,7 +457,7 @@ try {
   const ressourcesDemo = await chargerRessourcesWeb(laboAuthentifie ? undefined : { sessions, sessionJeton, tours: true });
   let reouverture = false;
   const tours = {
-    async demarrer({ session, autorise }, { texte, clientId }) {
+    async demarrer({ projet, session, autorise }, { texte, clientId }) {
       if (moteurArrete || ferme) return reponse(503, 'moteur_arrete');
       if (reouverture) return reponse(503, 'pont_indisponible');
       if (!autorise()) return reponse(403, 'projet_interdit');
@@ -470,7 +479,7 @@ try {
       if (admission.verdict === 'intention_conflictuelle') return reponse(409, 'demande_conflictuelle');
       if (admission.verdict === 'admission_indisponible') return reponse(409, 'corex_occupe');
       if (admission.verdict !== 'reservee') return reponse(409, 'tour_actif');
-      const entree = { session, clientId, texte, tour: null, depuis: sequenceFin };
+      const entree = { projet, session, clientId, texte, tour: null, depuis: sequenceFin };
       actif = entree;
       try {
         mesureRegistre.departsRpc++;
@@ -503,7 +512,7 @@ try {
   async function ouvrirPont() {
     pont = await demarrerPontLoopback({
       ressourcesDemo, authentification, tours, moteur: service ? 'Qwen4' : qwenLabo ? 'Qwen4 · labo' : undefined,
-      attesterFinalesLocales: moteurLocal, port: service ? 8507 : 0,
+      attesterFinalesLocales: preuveFinaleDurable, preuveFinaleDurable, port: service ? 8507 : 0,
       origineHttps: laboAuthentifie ? process.env.OXX_ORIGINE_HTTPS : undefined,
       envoyer: async (_, trame) => {
         await envoyer(trame);
@@ -514,7 +523,10 @@ try {
       if (sessionJeton) pont.autoriser({ jeton: sessionJeton, projet: session.projet });
       const journal = pont.ouvrirSession({ ...session, epoque: ep });
       const historique = historiques.get(session.session);
-      if (historique) journal.restaurer({ id: historique.id, tours: historique.turns });
+      if (historique) journal.restaurer({ id: historique.id, tours: historique.turns },
+        historique.historyMode === 'paginated' ? (preuve) => registre.verifierFinale({
+          ...preuve, projet: session.projet, session: session.session,
+        }) : undefined);
       if (moteurArrete) journal.clore({ moteurArrete: true });
       journaux.set(session.session, journal);
     }

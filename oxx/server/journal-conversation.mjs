@@ -40,7 +40,7 @@ function permissionPourFichier(params, fichier) {
 
 // Une instance représente une session du pont et une seule incarnation de l’app-server.
 export function creerJournalConversation(session, epoque, profondeur = 512, {
-  attesterFinalesLocales = false, fichierEcrivable,
+  attesterFinalesLocales = false, preuveFinaleDurable = false, fichierEcrivable,
 } = {}) {
   if (typeof session !== 'string' || !session || typeof epoque !== 'string' || !epoque ||
       !Number.isSafeInteger(profondeur) || profondeur < 1) {
@@ -125,6 +125,18 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
     if (item?.id === activite.dernier && item.type === 'agentMessage' && item.phase == null &&
         ligne?.type === 'agentMessage' && ligne.etat === 'termine' && ligne.phase === null &&
         typeof item.text === 'string' && item.text.trim() && item.text === ligne.texte) return cle;
+  }
+
+  function candidatFinale(dernier, itemId) {
+    const cle = identite(dernier.tour, itemId);
+    return {
+      tour: dernier.tour, itemId, texte: dernier.texte,
+      publier() {
+        if (ferme || lignes.get(cle) !== dernier) return false;
+        publier(cle, { ...dernier, finaleAttestee: true, preuveFinale: 'resume_app_server' });
+        return true;
+      },
+    };
   }
 
   function noterConfirmation(tour, heure, id, questions, permission) {
@@ -217,10 +229,14 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
         const etat = ['termine', 'resolue'].includes(ligne.etat) ? ligne.etat :
           ligne.type === 'confirmation' ? 'expiree' :
             params.turn.status === 'completed' ? 'partiel' : params.turn.status;
-        const finaleAttestee = ligne.type === 'agentMessage' && (ligne.phase === 'final_answer' || cle === finaleLocale) &&
+        const preuveDirecte = cle === finaleLocale && !preuveFinaleDurable;
+        const finaleAttestee = ligne.type === 'agentMessage' && (ligne.phase === 'final_answer' || preuveDirecte) &&
           etat === 'termine' && params.turn.status === 'completed' && ligne.texte.length > 0;
         publier(cle, { ...ligne, etat, statutTour: params.turn.status, finaleAttestee,
-          ...(cle === finaleLocale && { preuveFinale: 'resume_app_server' }) });
+          ...(preuveDirecte && { preuveFinale: 'resume_app_server' }) });
+      }
+      if (finaleLocale && preuveFinaleDurable) {
+        return candidatFinale(lignes.get(finaleLocale), params.turn.items[0].id);
       }
     } else if (typeof method === 'string') {
       observerActivite(tour, method, params, id);
@@ -237,7 +253,7 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       ...(historiqueReconstruit ? { historiqueReconstruit } : {}) });
   }
 
-  function restaurer({ id, tours } = {}) {
+  function restaurer({ id, tours } = {}, verifierFinale) {
     if (ferme || tourActif || curseur || toursClos.size || demandes.size || historiqueReconstruit ||
         id !== session || !Array.isArray(tours) ||
         new Set(tours.map((tour) => tour?.id)).size !== tours.length ||
@@ -253,6 +269,17 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
         noterItem(tour.id, item, termine, heure);
       }
       recevoir({ method: 'turn/completed', params: { threadId: session, turn: { ...tour, items: [] } } }, epoque);
+      if (preuveFinaleDurable && typeof verifierFinale === 'function' && tour.status === 'completed' && tour.error == null) {
+        const dernier = tour.items.at(-1);
+        if (dernier?.type === 'agentMessage' && dernier.phase == null && typeof dernier.text === 'string' &&
+            dernier.text.trim() && typeof dernier.id === 'string' &&
+            tour.items.filter((item) => item?.id === dernier.id).length === 1 &&
+            !tour.items.some((item) => item?.type === 'agentMessage' && item.phase === 'final_answer') &&
+            verifierFinale({ tour: tour.id, itemId: dernier.id, texte: dernier.text })) {
+          const cle = identite(tour.id, dernier.id);
+          publier(cle, { ...lignes.get(cle), finaleAttestee: true, preuveFinale: 'resume_app_server_persistant' });
+        }
+      }
     }
     historiqueReconstruit = true;
   }

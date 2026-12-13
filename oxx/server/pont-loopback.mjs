@@ -59,7 +59,7 @@ function cleSession(projet, session) {
 
 export async function demarrerPontLoopback({
   envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
-  authentification, origineHttps, moteur, attesterFinalesLocales = false, port = 0,
+  authentification, origineHttps, moteur, attesterFinalesLocales = false, preuveFinaleDurable = false, port = 0,
 } = {}) {
   if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new TypeError('Port du pont invalide.');
@@ -113,7 +113,9 @@ export async function demarrerPontLoopback({
     const ancienne = sessions.get(cle);
     const epoques = ancienne?.epoques ?? new Set();
     if (epoques.has(epoque)) throw new Error('Époque déjà utilisée pour cette session.');
-    const journal = creerJournalConversation(session, epoque, profondeur, { attesterFinalesLocales, fichierEcrivable });
+    const journal = creerJournalConversation(session, epoque, profondeur, {
+      attesterFinalesLocales, preuveFinaleDurable, fichierEcrivable,
+    });
     ancienne?.journal.clore();
     epoques.add(epoque);
     sessions.set(cle, { projet, session, titre, journal, epoques, epoque });

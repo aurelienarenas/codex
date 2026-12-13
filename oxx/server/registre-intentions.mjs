@@ -12,6 +12,22 @@ function verifierIdentites(...identites) {
   }
 }
 
+function finaleRenseignee(finale) {
+  return typeof finale?.projet === 'string' && finale.projet.length > 0 &&
+    typeof finale.itemId === 'string' && finale.itemId.length > 0 &&
+    typeof finale.texte === 'string' && finale.texte.trim().length > 0;
+}
+
+function finaleConcordante(finale, tour) {
+  if (!finaleRenseignee(finale) || tour.status !== 'completed' || tour.error != null) return false;
+  const dernier = tour.items.at(-1);
+  return dernier?.id === finale.itemId && dernier.type === 'agentMessage' &&
+    dernier.phase == null && dernier.text === finale.texte &&
+    tour.items.filter((item) => item?.id === finale.itemId).length === 1 &&
+    tour.items.filter((item) => item?.type === 'userMessage').length === 1 &&
+    !tour.items.some((item) => item?.type === 'agentMessage' && item.phase === 'final_answer');
+}
+
 export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartagee = false } = {}) {
   if (typeof chemin !== 'string' || !isAbsolute(chemin) || !Buffer.isBuffer(cleEmpreinte) || cleEmpreinte.length !== 32) {
     throw new TypeError('Fichier SQLite local absolu et clé stable de 32 octets requis.');
@@ -51,6 +67,10 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
         ON intentions ((1)) WHERE phase <> 'terminee';
       CREATE UNIQUE INDEX IF NOT EXISTS un_depart_par_tour
         ON intentions (session, generation, tour) WHERE tour IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS preuves_finales (
+        client TEXT PRIMARY KEY NOT NULL REFERENCES intentions (client),
+        empreinte BLOB NOT NULL CHECK (length(empreinte) = 32)
+      ) STRICT;
       `);
       if (admissionPartagee) admission = attacherAdmissionPartagee(db);
       else if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'travaux_intentions_oxx'").get()) {
@@ -70,9 +90,39 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
   `);
   const noterDepart = db.prepare("UPDATE intentions SET phase = 'depart_atteste', tour = ? WHERE client = ?");
   const noterFin = db.prepare("UPDATE intentions SET phase = 'terminee', statut_terminal = ? WHERE client = ?");
+  const inscrireFinale = db.prepare('INSERT INTO preuves_finales (client, empreinte) VALUES (?, ?)');
+  const lireFinale = db.prepare(`
+    SELECT intentions.client, intentions.generation, intentions.phase, intentions.statut_terminal,
+      preuves_finales.empreinte
+    FROM intentions LEFT JOIN preuves_finales USING (client)
+    WHERE intentions.session = ? AND intentions.tour = ?
+    LIMIT 2
+  `);
 
   function hacher(session, texte) {
     return createHmac('sha256', cle).update(JSON.stringify([session, texte])).digest();
+  }
+
+  function hacherFinale({ projet, itemId, texte }, { session, client, generation, tour, statut }) {
+    return createHmac('sha256', cle).update(JSON.stringify([
+      'oxx/finale-app-server', 1, projet, session, client, generation, tour, itemId, texte, statut,
+    ])).digest();
+  }
+
+  function verifierFinale(finale) {
+    if (!finaleRenseignee(finale)) return false;
+    const { session, tour } = finale;
+    if (typeof session !== 'string' || !uuid.test(session) || typeof tour !== 'string' || !uuid.test(tour)) return false;
+    try {
+      const lignes = lireFinale.all(session, tour);
+      if (lignes.length !== 1) return false;
+      const [{ client, generation, phase, statut_terminal: statut, empreinte }] = lignes;
+      if (phase !== 'terminee' || statut !== 'completed' || !uuid.test(client) || !uuid.test(generation) ||
+          !(empreinte instanceof Uint8Array) || empreinte.length !== 32) return false;
+      return timingSafeEqual(empreinte, hacherFinale(finale, { session, client, generation, tour, statut }));
+    } catch {
+      return false;
+    }
   }
 
   function reserver({ clientId, session, generation, texte }, { admettreNouvelle = true } = {}) {
@@ -115,7 +165,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
   }
 
   // La génération identifie l’app-server de confiance, pas le processus qui lit ce registre.
-  function reconcilier({ generation, thread } = {}) {
+  function reconcilier({ generation, thread, finale } = {}) {
     return transaction(() => {
       const ligne = intentionOuverte.get();
       const refus = { verdict: 'preuve_insuffisante' };
@@ -139,7 +189,12 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
       }
       noterFin.run(tour.status, ligne.client);
       admission?.finir(ligne.client);
-      return { verdict: 'reconciliee', statut: tour.status };
+      const resultat = { verdict: 'reconciliee', statut: tour.status };
+      if (!finaleConcordante(finale, tour)) return resultat;
+      inscrireFinale.run(ligne.client, hacherFinale(finale, {
+        session: ligne.session, client: ligne.client, generation: ligne.generation, tour: tour.id, statut: tour.status,
+      }));
+      return { ...resultat, finalePersistee: true };
     });
   }
 
@@ -170,5 +225,5 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
   }
 
   return { reserver, attesterDepart, attesterFin, lireSessionEnAttente, verifierHistorique,
-    reconcilier, fermer: () => db.close() };
+    reconcilier, verifierFinale, fermer: () => db.close() };
 }
