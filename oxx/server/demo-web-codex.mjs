@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as attendre } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { demarrerPontLoopback } from './pont-loopback.mjs';
 import { chargerRessourcesWeb } from './ressources-web.mjs';
@@ -14,7 +15,8 @@ import { creerAuthentification } from './authentification.mjs';
 const [binaire, dossier, variante, ...extra] = process.argv.slice(2);
 const sondePanne = variante === '--sonde-panne';
 const sondeRegistre = variante === '--sonde-registre';
-const laboAuthentifie = variante === '--labo-authentifie';
+const qwenLabo = variante === '--qwen4-labo';
+const laboAuthentifie = variante === '--labo-authentifie' || qwenLabo;
 const perteDemarrage = /^--sonde-demarrage=(perte|retard|inconnu)$/u.exec(variante ?? '')?.[1];
 if (extra.length || (variante && !sondePanne && !sondeRegistre && !laboAuthentifie && !perteDemarrage)
     || !isAbsolute(binaire ?? '') || !isAbsolute(dossier ?? '')) {
@@ -34,8 +36,22 @@ if (!isAbsolute(chemin) && chemin !== '..' && !chemin.startsWith('..' + sep)) {
 const passage = await mkdtemp(join(parent, 'web-codex-cpu-'));
 const maison = join(passage, 'codex');
 await mkdir(maison);
-const fichierRegistre = join(passage, 'intentions.sqlite');
-const cleRegistre = randomBytes(32);
+const registrePartage = laboAuthentifie ? process.env.OXX_REGISTRE_ADMISSION_LABO : undefined;
+if (qwenLabo && !registrePartage) throw new Error('Un registre d’admission de laboratoire est requis.');
+let fichierRegistre = join(passage, 'intentions.sqlite');
+let cleRegistre = randomBytes(32);
+if (registrePartage) {
+  if (!isAbsolute(registrePartage)) throw new Error('Chemin absolu du registre de laboratoire requis.');
+  fichierRegistre = await realpath(registrePartage);
+  const relatif = relative(parent, fichierRegistre);
+  if (isAbsolute(relatif) || relatif === '..' || relatif.startsWith('..' + sep)) {
+    throw new Error('Le registre doit se trouver dans le dossier du laboratoire.');
+  }
+  const secretIntention = process.env.OXX_CLE_INTENTIONS_LABO;
+  if (!/^[0-9a-f]{64}$/iu.test(secretIntention ?? '')) throw new Error('Clé du registre de laboratoire invalide.');
+  cleRegistre = Buffer.from(secretIntention, 'hex');
+  delete process.env.OXX_CLE_INTENTIONS_LABO;
+}
 
 const modele = 'qwen4-35b-a3b';
 const cleSimulateur = randomUUID();
@@ -128,6 +144,7 @@ const proxy = createServer((_, res) => { mesures.proxy += 1; res.writeHead(403).
 proxy.on('connect', (_, socket) => { mesures.proxy += 1; socket.destroy(); });
 
 let pont;
+let relaisQwen;
 let enfant;
 let ferme = false;
 let moteurArrete = false;
@@ -179,12 +196,25 @@ function libererTour(entree) {
   actif = null;
 }
 
+async function constaterFinTour(entree) {
+  if (!registrePartage) {
+    libererTour(entree);
+    return;
+  }
+  if (entree.finObservee) return;
+  entree.finObservee = true;
+  for (let tentative = 0; tentative < 3; tentative++) {
+    if (actif !== entree || ferme || moteurArrete || await reconcilierIntention()) return;
+    await attendre(50);
+  }
+}
+
 function associerTour(entree, id) {
   if (typeof id !== 'string' || !id || (entree.tour && entree.tour !== id)) return false;
   const fin = fins.get(JSON.stringify([entree.session, id]));
   if (fin !== undefined && fin <= entree.depuis) return false;
   entree.tour = id;
-  if (fin !== undefined) libererTour(entree);
+  if (fin !== undefined) void constaterFinTour(entree);
   return true;
 }
 
@@ -207,7 +237,7 @@ function recevoir(message) {
       typeof tour?.id !== 'string' || !statutsTerminaux.has(tour.status)) return;
   const cle = JSON.stringify([session, tour.id]);
   if (!fins.has(cle)) fins.set(cle, ++sequenceFin);
-  if (actif?.session === session && actif.tour === tour.id) libererTour(actif);
+  if (actif?.session === session && actif.tour === tour.id) void constaterFinTour(actif);
 }
 
 function transmettre(message) {
@@ -245,7 +275,9 @@ function reconcilierIntention() {
   if (reconciliation) return reconciliation;
   const courant = registre;
   const generation = generationMoteur;
-  const session = courant.lireSessionEnAttente();
+  let session;
+  try { session = courant?.lireSessionEnAttente(); }
+  catch { return false; }
   if (!journaux.has(session)) return false;
   const entree = actif;
   reconciliation = (async () => {
@@ -282,29 +314,41 @@ async function fermer() {
         }
       }
     }
-    for (const serveur of [mock, proxy]) { serveur.closeAllConnections(); serveur.close(); }
+    await relaisQwen?.fermer();
+    for (const serveur of [mock, proxy]) {
+      if (serveur.listening) { serveur.closeAllConnections(); serveur.close(); }
+    }
     registre?.fermer();
-    if (sondeRegistre) mesures.registre = mesureRegistre;
+    if (sondeRegistre || registrePartage) mesures.registre = mesureRegistre;
     await writeFile(join(passage, 'bilan.json'), JSON.stringify(mesures, null, 2) + '\n');
   })();
   return arret;
 }
 
 try {
-  for (const serveur of [mock, proxy]) {
+  registre = ouvrirRegistreIntentions(fichierRegistre, cleRegistre, { admissionPartagee: Boolean(registrePartage) });
+  for (const serveur of qwenLabo ? [proxy] : [mock, proxy]) {
     const pret = once(serveur, 'listening');
     serveur.listen(0, '127.0.0.1');
     await pret;
   }
   const url = (serveur) => 'http://127.0.0.1:' + serveur.address().port;
+  let urlMoteur = qwenLabo ? undefined : url(mock);
+  if (qwenLabo) {
+    const { verifierMoteurQwenLabo, demarrerRelaisQwenLabo } = await import('./moteur-qwen-labo.mjs');
+    await verifierMoteurQwenLabo();
+    relaisQwen = await demarrerRelaisQwenLabo({ cleMoteur: process.env.COREX_LAB_API_KEY, cleApp: cleSimulateur });
+    urlMoteur = relaisQwen.url;
+    delete process.env.COREX_LAB_API_KEY;
+  }
   const config = await readFile(new URL('config-labo.example.toml', import.meta.url), 'utf8');
   const isolement = config
-    .replace('http://127.0.0.1:18081/v1', url(mock) + '/v1')
+    .replace('http://127.0.0.1:18081/v1', urlMoteur + '/v1')
     .replace('wire_api = "responses"', 'wire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 0')
     .replace('sandbox_mode = "workspace-write"', 'sandbox_mode = "read-only"')
     .replace('approval_policy = "on-request"', 'approval_policy = "never"')
     .replace('[features]', '[features]\nshell_tool = false\nshell_snapshot = false\ndefault_mode_request_user_input = true');
-  for (const ligne of [`base_url = "${url(mock)}/v1"`, 'sandbox_mode = "read-only"',
+  for (const ligne of [`base_url = "${urlMoteur}/v1"`, 'sandbox_mode = "read-only"',
     'approval_policy = "never"', 'shell_tool = false', 'requires_openai_auth = false']) {
     if (!isolement.split(/\r?\n/u).includes(ligne)) throw new Error('Profil synthétique incompatible.');
   }
@@ -340,7 +384,6 @@ try {
   }
   const sessionJeton = laboAuthentifie ? undefined : randomUUID();
   const ressourcesDemo = await chargerRessourcesWeb(laboAuthentifie ? undefined : { sessions, sessionJeton, tours: true });
-  registre = ouvrirRegistreIntentions(fichierRegistre, cleRegistre);
   let reouverture = false;
   const tours = {
     async demarrer({ session, autorise }, { texte, clientId }) {
@@ -363,6 +406,7 @@ try {
       } catch { return reponse(503, 'registre_indisponible'); }
       if (admission.verdict === 'intention_deja_enregistree') return reponse(409, 'demande_deja_traitee');
       if (admission.verdict === 'intention_conflictuelle') return reponse(409, 'demande_conflictuelle');
+      if (admission.verdict === 'admission_indisponible') return reponse(409, 'corex_occupe');
       if (admission.verdict !== 'reservee') return reponse(409, 'tour_actif');
       const entree = { session, clientId, texte, tour: null, depuis: sequenceFin };
       actif = entree;
@@ -396,7 +440,7 @@ try {
   };
   async function ouvrirPont() {
     pont = await demarrerPontLoopback({
-      ressourcesDemo, authentification, tours,
+      ressourcesDemo, authentification, tours, moteur: qwenLabo ? 'Qwen4 · labo' : undefined,
       origineHttps: laboAuthentifie ? process.env.OXX_ORIGINE_HTTPS : undefined,
       envoyer: async (_, trame) => {
         await envoyer(trame);

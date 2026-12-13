@@ -59,7 +59,7 @@ function cleSession(projet, session) {
 
 export async function demarrerPontLoopback({
   envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
-  authentification, origineHttps,
+  authentification, origineHttps, moteur,
 } = {}) {
   if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
   const externe = origineHttps && new URL(origineHttps);
@@ -148,7 +148,7 @@ export async function demarrerPontLoopback({
     const cible = new URL(requete.url, origine);
     if (cible.origin !== origine) return refuser(reponse, 400, 'cible_invalide');
     if (authentification && requete.method === 'GET' && cible.pathname === '/configuration') {
-      return terminer(reponse, 200, { authentification: true, tours: Boolean(tours) });
+      return terminer(reponse, 200, { authentification: true, tours: Boolean(tours), ...(moteur && { moteur }) });
     }
     if (authentification && requete.method === 'POST' && routesAuth.has(cible.pathname)) {
       if (origineRecue === undefined ||

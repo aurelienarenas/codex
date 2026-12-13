@@ -43,6 +43,16 @@ Ouvrir l’adresse affichée dans le navigateur ou dans OXX Windows, puis saisir
 
 Le compte est vérifié côté serveur et les connexions de laboratoire sont conservées en mémoire. Le jeton d’accès dure cinq minutes et le cookie de renouvellement a un terme absolu de quatre heures. Le serveur réduit la durée du jeton à ce terme. Le cookie porte les attributs `HttpOnly`, `Secure` et `SameSite=Strict`. Le retrait d’un projet invalide les jetons concernés avant renouvellement. L’instance écoute sur IPv4 local. `OXX_ORIGINE_HTTPS` permet de déclarer l’origine exacte d’un frontal HTTPS privé, à configurer et à vérifier séparément. [OWASP sur la gestion des sessions](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
 
+### Laboratoire avec un moteur local
+
+Préparer la fenêtre du laboratoire et un registre d’admission Core X initialisé. Utiliser un chemin absolu sous le dossier d’artefacts pour `OXX_REGISTRE_ADMISSION_LABO`. Fournir une clé stable de 32 octets représentée par 64 caractères hexadécimaux dans `OXX_CLE_INTENTIONS_LABO`. Conserver cette clé hors du dépôt. Le mode authentifié du simulateur accepte aussi le registre partagé pour les essais CPU.
+
+```powershell
+node server/demo-web-codex.mjs $cheminCodex0174 $dossierArtefacts --qwen4-labo
+```
+
+Cette option conserve la connexion authentifiée. Elle vérifie le catalogue du moteur déjà lancé sur `127.0.0.1:18081` avec `COREX_LAB_API_KEY`, puis transmet les réponses SSE en lecture seule depuis cette adresse via un relais local. Le catalogue doit annoncer `qwen4-35b-a3b`. La vérification des poids relève du lanceur. Aucun shell n’est disponible dans ce profil. L’intention et la réservation du tour partagent une transaction. Une fin attestée par l’app-server libère les deux. Une perte de l’app-server qui empêche de corroborer la fin conserve la réservation. Cette étape utilise des projets synthétiques et un profil Codex neuf.
+
 La [vérification de mise en service](MISE-EN-SERVICE.md) couvre les clients, Qwen4, l’admission, l’authentification et le confinement Windows. Pi Web reste la production en attendant. Le superviseur Codex officiel reste indépendant de ce projet.
 
 Les résultats de laboratoire sont suivis dans la [branche de recherche Core X](https://github.com/aurelienarenas/veille-ia-locale/tree/recherche/corex-agent-qualite/recherches/corex-agent-qualite).

@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer, request } from 'node:http';
+import { test } from 'node:test';
+import { demarrerRelaisQwenLabo, MODELE_QWEN_LABO, verifierMoteurQwenLabo } from './moteur-qwen-labo.mjs';
+
+const cle = 'cle-factice-qwen-labo';
+const env = { COREX_LAB_API_KEY: cle };
+
+test('la sonde interroge uniquement le catalogue labo authentifié et exige l’alias exact', async () => {
+  const appels = [];
+  const resultat = await verifierMoteurQwenLabo({
+    env: { ...env, COREX_LAB_BASE_URL: 'http://127.0.0.1:8081/v1', HTTP_PROXY: 'http://externe.invalid' },
+    async fetchImpl(url, options) {
+      appels.push({ url, ...options });
+      return Response.json({ object: 'list', data: [{ id: 'autre' }, { id: 'qwen4-35b-a3b' }] });
+    },
+  });
+  assert.equal(resultat, 'qwen4-35b-a3b');
+  assert.equal(resultat, MODELE_QWEN_LABO);
+  assert.equal(appels.length, 1);
+  const [{ signal, ...appel }] = appels;
+  assert.ok(signal instanceof AbortSignal);
+  assert.deepEqual(appel, {
+    url: 'http://127.0.0.1:18081/v1/models', method: 'GET', redirect: 'error',
+    headers: { Accept: 'application/json', Authorization: 'Bearer ' + cle },
+  });
+});
+
+test('une clé absente ou invalide bloque la sonde avant toute requête', async () => {
+  let appels = 0;
+  for (const valeur of [undefined, '', '  ', cle + '\n', cle + ' espace']) {
+    await assert.rejects(verifierMoteurQwenLabo({
+      env: { COREX_LAB_API_KEY: valeur }, fetchImpl: () => { appels += 1; },
+    }), /Renseigner COREX_LAB_API_KEY/u);
+  }
+  assert.equal(appels, 0);
+});
+
+test('redirection, refus d’authentification et erreur réseau échouent sans repli ni donnée brute', async () => {
+  const externe = 'https://externe.invalid/' + cle;
+  for (const [resultat, message] of [
+    [() => Response.redirect(externe), /Redirection refusée/u],
+    [() => new Response(cle, { status: 401 }), /a refusé la clé COREX_LAB_API_KEY/u],
+    [() => new Response(cle, { status: 503 }), /Catalogue Qwen4 de laboratoire indisponible/u],
+    [() => { throw new Error(externe); }, /Moteur Qwen4 de laboratoire inaccessible/u],
+  ]) {
+    let appels = 0;
+    await assert.rejects(verifierMoteurQwenLabo({
+      env,
+      fetchImpl: () => { appels += 1; return resultat(); },
+    }), (erreur) => {
+      assert.match(erreur.message, message);
+      assert.doesNotMatch(erreur.stack, /cle-factice|externe\.invalid/u);
+      assert.equal(erreur.cause, undefined);
+      return true;
+    });
+    assert.equal(appels, 1);
+  }
+});
+
+test('la sonde vérifie le JSON, la structure du catalogue et la présence de l’identifiant exact', async () => {
+  for (const [reponse, message] of [
+    [new Response(cle), /Catalogue Qwen4 de laboratoire illisible/u],
+    [Response.json({ object: 'list', data: { id: MODELE_QWEN_LABO } }), /Format du catalogue/u],
+    [Response.json({ object: 'list', data: [null, { id: MODELE_QWEN_LABO }] }), /Format du catalogue/u],
+    [Response.json({ object: 'list', data: [{ id: MODELE_QWEN_LABO + '-autre' }] }), /ne contient pas le modèle/u],
+  ]) {
+    await assert.rejects(verifierMoteurQwenLabo({ env, fetchImpl: () => reponse }), message);
+  }
+});
+
+test('le même délai borne la requête et la lecture du catalogue', async () => {
+  function attendreAnnulation(signal) {
+    return new Promise((_, echec) => {
+      signal.addEventListener('abort', () => echec(signal.reason), { once: true });
+    });
+  }
+  for (const fetchImpl of [
+    (_, { signal }) => attendreAnnulation(signal),
+    (_, { signal }) => ({ status: 200, json: () => attendreAnnulation(signal) }),
+  ]) {
+    await assert.rejects(verifierMoteurQwenLabo({ env, delaiMs: 20, fetchImpl }), /Délai de contrôle .* écoulé/u);
+  }
+});
+
+const cleApp = 'cle-factice-app-server';
+const corpsValide = JSON.stringify({ model: MODELE_QWEN_LABO, stream: true, input: 'Test' });
+
+async function ouvrirRelais(t, traiter, delaiInactiviteMs) {
+  const moteur = createServer(traiter);
+  const pret = once(moteur, 'listening');
+  moteur.listen(0, '127.0.0.1');
+  await pret;
+  t.after(() => {
+    moteur.closeAllConnections();
+    return new Promise((ok) => moteur.close(ok));
+  });
+  const appels = [];
+  const relais = await demarrerRelaisQwenLabo({
+    cleMoteur: cle, cleApp, delaiInactiviteMs,
+    ouvrirRequete(url, options) {
+      appels.push({ url, options });
+      return request('http://127.0.0.1:' + moteur.address().port + '/v1/responses', options);
+    },
+  });
+  t.after(() => relais.fermer());
+  const publier = (route = '/v1/responses', corps = corpsValide, jeton = cleApp) => fetch(relais.url + route, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + jeton }, body: corps, signal: AbortSignal.timeout(3000),
+  });
+  return { publier, appels };
+}
+
+test('le relais borne les routes et le corps, puis transmet le SSE au moteur fixe avec sa clé', async (t) => {
+  const recus = [];
+  const { publier, appels } = await ouvrirRelais(t, async (req, res) => {
+    const morceaux = [];
+    for await (const partie of req) morceaux.push(partie);
+    recus.push({ autorisation: req.headers.authorization, corps: Buffer.concat(morceaux).toString('utf8') });
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' }).end('data: témoin\n\n');
+  });
+  assert.equal((await publier('/v1/models')).status, 404);
+  assert.equal((await publier(undefined, undefined, cle)).status, 401);
+  assert.equal((await publier(undefined, JSON.stringify({ model: 'autre', stream: true }))).status, 400);
+  assert.equal((await publier(undefined, 'x'.repeat(513 * 1024))).status, 413);
+  assert.equal(appels.length, 0);
+  const flux = await publier();
+  assert.equal(flux.status, 200);
+  assert.equal(await flux.text(), 'data: témoin\n\n');
+  assert.equal(appels.length, 1);
+  assert.equal(appels[0].url, 'http://127.0.0.1:18081/v1/responses');
+  assert.equal(appels[0].options.agent, false);
+  assert.deepEqual(recus, [{ autorisation: 'Bearer ' + cle, corps: corpsValide }]);
+});
+
+test('le relais refuse les redirections sans en transmettre la cible ou le corps', async (t) => {
+  const { publier, appels } = await ouvrirRelais(t, (_, res) => {
+    res.writeHead(307, { Location: 'https://externe.invalid/' + cle }).end(cle);
+  });
+  const reponse = await publier();
+  assert.equal(reponse.status, 502);
+  assert.equal(reponse.headers.has('location'), false);
+  assert.equal(await reponse.text(), '');
+  assert.equal(appels.length, 1);
+});
+
+test('la fermeture côté client interrompt le flux vers le moteur', { timeout: 5000 }, async (t) => {
+  let signalerFermeture;
+  const fermetureMoteur = new Promise((ok) => { signalerFermeture = ok; });
+  const { publier } = await ouvrirRelais(t, (_, res) => {
+    res.once('close', signalerFermeture);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' }).write('data: début\n\n');
+  });
+  const flux = await publier();
+  const lecteur = flux.body.getReader();
+  assert.match(new TextDecoder().decode((await lecteur.read()).value), /début/u);
+  await lecteur.cancel();
+  await fermetureMoteur;
+});
+
+test('le relais ferme un flux quand le moteur reste inactif', { timeout: 5000 }, async (t) => {
+  const { publier } = await ouvrirRelais(t, (_, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' }).write('data: début\n\n');
+  }, 100);
+  const flux = await publier();
+  assert.equal(flux.status, 200);
+  await assert.rejects(flux.text());
+});

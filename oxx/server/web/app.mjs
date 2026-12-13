@@ -264,6 +264,7 @@ async function initialiser() {
     const configuration = await reponse.json();
     modeTours = configuration.tours === true;
     modeAuthentifie = configuration.authentification === true;
+    moteur.textContent = configuration.moteur === 'Qwen4 · labo' ? configuration.moteur : 'Moteur simulé';
     if (modeAuthentifie) {
       afficherEspace(false);
       await authentifier('renouveler');

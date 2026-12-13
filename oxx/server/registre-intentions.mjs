@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { attacherAdmissionPartagee } from './admission-partagee.mjs';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const statutsTerminaux = new Set(['completed', 'interrupted', 'failed']);
@@ -11,7 +12,7 @@ function verifierIdentites(...identites) {
   }
 }
 
-export function ouvrirRegistreIntentions(chemin, cleEmpreinte) {
+export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartagee = false } = {}) {
   if (typeof chemin !== 'string' || !isAbsolute(chemin) || !Buffer.isBuffer(cleEmpreinte) || cleEmpreinte.length !== 32) {
     throw new TypeError('Fichier SQLite local absolu et clé stable de 32 octets requis.');
   }
@@ -30,9 +31,11 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte) {
     }
   }
 
+  let admission;
   try {
-    db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL;');
-    transaction(() => db.exec(`
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
+    transaction(() => {
+      db.exec(`
       CREATE TABLE IF NOT EXISTS intentions (
         client TEXT PRIMARY KEY NOT NULL,
         session TEXT NOT NULL,
@@ -48,7 +51,12 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte) {
         ON intentions ((1)) WHERE phase <> 'terminee';
       CREATE UNIQUE INDEX IF NOT EXISTS un_depart_par_tour
         ON intentions (session, generation, tour) WHERE tour IS NOT NULL;
-    `));
+      `);
+      if (admissionPartagee) admission = attacherAdmissionPartagee(db);
+      else if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'travaux_intentions_oxx'").get()) {
+        throw new Error('L’admission commune est requise pour ce registre.');
+      }
+    });
   } catch (erreur) {
     db.close();
     throw erreur;
@@ -78,7 +86,10 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte) {
           ? 'intention_deja_enregistree' : 'intention_conflictuelle' };
       }
       if (!admettreNouvelle || intentionOuverte.get()) return { verdict: 'intention_en_attente' };
+      const motif = admission?.motifRefus();
+      if (motif) return { verdict: 'admission_indisponible', motif };
       reserverLigne.run(clientId, session, generation, empreinte);
+      admission?.inscrire(clientId);
       return { verdict: 'reservee' };
     });
   }
@@ -111,6 +122,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte) {
         noterDepart.run(tour.id, ligne.client);
       }
       noterFin.run(tour.status, ligne.client);
+      admission?.finir(ligne.client);
       return { verdict: 'reconciliee', statut: tour.status };
     });
   }
@@ -136,6 +148,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte) {
       if (!ligne || ligne.session !== session || ligne.generation !== generation || ligne.tour !== tour) return false;
       if (ligne.phase === 'terminee') return ligne.statut_terminal === statut;
       noterFin.run(statut, clientId);
+      admission?.finir(clientId);
       return true;
     });
   }
