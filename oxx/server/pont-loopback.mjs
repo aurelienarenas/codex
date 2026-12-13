@@ -57,9 +57,27 @@ function cleSession(projet, session) {
   return JSON.stringify([projet, session]);
 }
 
+function chaineRenseignee(valeur) {
+  return typeof valeur === 'string' && valeur.length > 0 && valeur.trim() === valeur;
+}
+
+function indexerComptesCloudflare(comptes) {
+  if (!Array.isArray(comptes)) throw new TypeError('Comptes Cloudflare Access invalides.');
+  const index = new Map();
+  for (const { email, identifiant, projets } of comptes) {
+    if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+$/u.test(email) || index.has(email) ||
+        !chaineRenseignee(identifiant) || !Array.isArray(projets) || !projets.every(chaineRenseignee)) {
+      throw new TypeError('Compte Cloudflare Access invalide.');
+    }
+    index.set(email, { identifiant, projets: new Map(projets.map((projet) => [projet, {}])) });
+  }
+  return index;
+}
+
 export async function demarrerPontLoopback({
   envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
-  authentification, origineHttps, moteur, attesterFinalesLocales = false, preuveFinaleDurable = false, port = 0,
+  authentification, origineHttps, accesCloudflare, moteur,
+  attesterFinalesLocales = false, preuveFinaleDurable = false, port = 0,
 } = {}) {
   if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new TypeError('Port du pont invalide.');
@@ -67,6 +85,11 @@ export async function demarrerPontLoopback({
   if (externe && (!authentification || externe.protocol !== 'https:' || externe.origin !== origineHttps)) {
     throw new TypeError('Origine HTTPS authentifiée requise.');
   }
+  if (accesCloudflare !== undefined && (!externe || typeof accesCloudflare?.verifier !== 'function')) {
+    throw new TypeError('Cloudflare Access exige une origine HTTPS authentifiée et un vérificateur.');
+  }
+  const verifierCloudflare = accesCloudflare?.verifier;
+  const comptesCloudflare = accesCloudflare && indexerComptesCloudflare(accesCloudflare.comptes);
   const droits = new Map();
   const sessions = new Map();
   let fermeture;
@@ -122,8 +145,7 @@ export async function demarrerPontLoopback({
     return journal;
   }
 
-  function verifierDroits(reponse, jeton, projet) {
-    const projets = projetsActifs(jeton);
+  function verifierDroits(reponse, projets, projet) {
     if (!projets) {
       refuser(reponse, 401, 'authentification_requise');
       return false;
@@ -135,14 +157,41 @@ export async function demarrerPontLoopback({
     return projets.get(projet);
   }
 
+  async function lireIdentiteCloudflare(requete) {
+    const preuve = await verifierCloudflare(requete);
+    if (!preuve) return;
+    const { assertion, email, sujet, expiration } = preuve;
+    if (chaineRenseignee(assertion) && typeof email === 'string' && /^[^\s@]+@[^\s@]+$/u.test(email) &&
+        chaineRenseignee(sujet) && Number.isFinite(expiration) && expiration > Date.now()) {
+      return { assertion, email, sujet, expiration };
+    }
+  }
+
+  async function confirmerIdentiteCloudflare(requete, reponse, identite) {
+    const actuelle = await lireIdentiteCloudflare(requete);
+    if (!actuelle || identite.expiration <= Date.now()) {
+      refuser(reponse, 401, 'authentification_requise');
+      return false;
+    }
+    if (actuelle.assertion !== identite.assertion || actuelle.email !== identite.email ||
+        actuelle.sujet !== identite.sujet || actuelle.expiration !== identite.expiration) {
+      refuser(reponse, 409, 'autorisation_modifiee');
+      return false;
+    }
+    return true;
+  }
+
   async function traiter(requete, reponse) {
     const autorite = `${hote}:${serveur.address().port}`;
     const origineLocale = `http://${autorite}`;
     const { host: autoriteRecue, origin: origineRecue } = requete.headers;
     const hoteExterne = Boolean(externe && autoriteRecue === externe.host);
+    const publique = Boolean(verifierCloudflare && hoteExterne);
     const origine = hoteExterne ? externe.origin : origineLocale;
-    if ((autoriteRecue !== autorite && !hoteExterne) ||
-        (origineRecue !== undefined && origineRecue !== origine && origineRecue !== externe?.origin)) {
+    if ((autoriteRecue !== autorite && !hoteExterne) || (verifierCloudflare &&
+        (requete.headersDistinct.host?.length !== 1 || requete.headersDistinct.origin?.length > 1)) ||
+        (origineRecue !== undefined && origineRecue !== origine &&
+          (verifierCloudflare || origineRecue !== externe?.origin))) {
       return refuser(reponse, 403, 'origine_interdite');
     }
     if (!requete.url.startsWith('/') || requete.url.startsWith('//')) {
@@ -150,19 +199,30 @@ export async function demarrerPontLoopback({
     }
     const cible = new URL(requete.url, origine);
     if (cible.origin !== origine) return refuser(reponse, 400, 'cible_invalide');
+    const identite = publique ? await lireIdentiteCloudflare(requete) : undefined;
+    if (publique && !identite) return refuser(reponse, 401, 'authentification_requise');
+    const compte = identite && comptesCloudflare.get(identite.email);
     if (authentification && requete.method === 'GET' && cible.pathname === '/configuration') {
-      return terminer(reponse, 200, { authentification: true, tours: Boolean(tours), ...(moteur && { moteur }) });
+      return terminer(reponse, 200, { authentification: true, tours: Boolean(tours),
+        ...(moteur && { moteur }), ...(publique && { accesCloudflare: true }) });
     }
-    if (authentification && requete.method === 'POST' && routesAuth.has(cible.pathname)) {
-      if (origineRecue === undefined ||
-          (requete.headers['sec-fetch-site'] !== undefined && requete.headers['sec-fetch-site'] !== 'same-origin')) {
-        return refuser(reponse, 403, 'origine_interdite');
-      }
+    const demandeAuth = authentification && routesAuth.has(cible.pathname);
+    if (requete.method === 'POST' && (publique || demandeAuth) && (origineRecue === undefined ||
+        (requete.headers['sec-fetch-site'] !== undefined && requete.headers['sec-fetch-site'] !== 'same-origin'))) {
+      return refuser(reponse, 403, 'origine_interdite');
+    }
+    if (requete.method === 'POST' && demandeAuth) {
+      if (publique && cible.pathname !== '/auth/renouveler') return refuser(reponse, 404, 'route_inconnue');
       if (requete.headers.expect?.toLowerCase() === '100-continue') reponse.writeContinue();
       const corps = await lireJson(requete, reponse);
       if (!corps) return;
       if (cible.pathname !== '/auth/connexion' && Object.keys(corps).length !== 0) {
         return refuser(reponse, 400, 'corps_invalide');
+      }
+      if (publique) {
+        if (!(await confirmerIdentiteCloudflare(requete, reponse, identite))) return;
+        if (!compte?.projets.size) return refuser(reponse, 403, 'aucun_projet');
+        return terminer(reponse, 200, { identifiant: compte.identifiant });
       }
       const resultat = await authentification.traiter(cible.pathname, corps, requete.headers.cookie);
       return terminer(reponse, resultat.statut ?? 200, resultat.corps, resultat.cookie);
@@ -177,9 +237,11 @@ export async function demarrerPontLoopback({
       reponse.end(ressource.corps);
       return;
     }
-    const jeton = /^Bearer ([A-Za-z0-9._~-]+)$/i.exec(requete.headers.authorization ?? '')?.[1];
+    const jeton = !publique && /^Bearer ([A-Za-z0-9._~-]+)$/i.exec(requete.headers.authorization ?? '')?.[1];
+    const projetsCourants = () => publique ? compte?.projets : projetsActifs(jeton);
     if (requete.method === 'GET' && cible.pathname === '/sessions') {
-      const projets = projetsActifs(jeton);
+      if (publique && !compte?.projets.size) return refuser(reponse, 403, 'aucun_projet');
+      const projets = projetsCourants();
       if (!projets) return refuser(reponse, 401, 'authentification_requise');
       const visibles = [...sessions.values()]
         .filter(({ projet }) => projets.has(projet))
@@ -199,7 +261,8 @@ export async function demarrerPontLoopback({
         parametres.getAll('session').length !== 1) {
       return refuser(reponse, 400, 'cible_invalide');
     }
-    const autorisation = verifierDroits(reponse, jeton, projet);
+    if (publique && !compte?.projets.size) return refuser(reponse, 403, 'aucun_projet');
+    const autorisation = verifierDroits(reponse, projetsCourants(), projet);
     if (!autorisation) return;
 
     const cle = cleSession(projet, session);
@@ -211,22 +274,26 @@ export async function demarrerPontLoopback({
       return terminer(reponse, 200, active.journal.lire({ session, epoque: parametres.get('epoque'), apres: position }));
     }
 
+    const sessionAvantCorps = publique ? sessions.get(cle) : undefined;
     if (requete.headers.expect?.toLowerCase() === '100-continue') reponse.writeContinue();
     const corps = await lireJson(requete, reponse);
     if (!corps) return;
-    const autorisationActuelle = verifierDroits(reponse, jeton, projet);
+    if (publique && !(await confirmerIdentiteCloudflare(requete, reponse, identite))) return;
+    const autorisationActuelle = verifierDroits(reponse, projetsCourants(), projet);
     if (!autorisationActuelle) return;
     if (autorisationActuelle !== autorisation) {
       return refuser(reponse, 409, 'autorisation_modifiee');
     }
     const active = sessions.get(cle);
     if (!active) return refuser(reponse, 404, 'session_inconnue');
+    if (publique && active !== sessionAvantCorps) return refuser(reponse, 409, 'epoque_invalide');
+    const autorise = () => (!publique || (!fermeture && identite.expiration > Date.now())) &&
+      projetsCourants()?.get(projet) === autorisation && sessions.get(cle) === active;
     const { epoque, tour, id, choix, texte, clientId } = corps;
     if (typeof epoque !== 'string') return refuser(reponse, 400, 'corps_invalide');
     if (demarrage || interruption) {
       if (epoque !== active.epoque) return refuser(reponse, 409, 'epoque_invalide');
-      const contexte = { projet, session, epoque,
-        autorise: () => projetsActifs(jeton)?.get(projet) === autorisation && sessions.get(cle) === active };
+      const contexte = { projet, session, epoque, autorise };
       if (demarrage) {
         if (Object.keys(corps).length !== 3 || typeof texte !== 'string' || !texte.trim() || texte.length > 2000 ||
             typeof clientId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(clientId)) {
@@ -243,6 +310,7 @@ export async function demarrerPontLoopback({
         Object.keys(corps).length !== 4 || !Object.hasOwn(corps, 'choix')) {
       return refuser(reponse, 400, 'corps_invalide');
     }
+    if (publique && !autorise()) return refuser(reponse, 401, 'authentification_requise');
     const resultat = await active.journal.repondre({ session, epoque, tour, id, choix },
       (trame) => envoyer({ projet, session, epoque, tour }, trame));
     terminer(reponse, statutConfirmation[resultat.verdict], resultat);

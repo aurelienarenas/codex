@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import { createConnection } from 'node:net';
 import { test } from 'node:test';
+import { creerVerificationAccess } from '../server/acces-cloudflare.mjs';
 import { creerAuthentification } from '../server/authentification.mjs';
 import { demarrerPontLoopback } from '../server/pont-loopback.mjs';
 import { creerPasserelle } from './passerelle.mjs';
@@ -70,6 +71,45 @@ async function lire(reponse) {
   for await (const morceau of reponse) morceaux.push(morceau);
   return Buffer.concat(morceaux).toString('utf8');
 }
+
+test('la connexion Cloudflare ouvre le fil du compte associé sans secret OXX', async (t) => {
+  const fil = { projet: 'projet-prive', session: 'fil-prive', epoque: 'epoque-privee' };
+  const authentification = await creerAuthentification({
+    comptes: [{ identifiant: 'proprietaire', secret: 'secret-synthetique-local', projets: [fil.projet] }],
+  });
+  const accesCloudflare = {
+    verifier: creerVerificationAccess({ emetteur, audience, chargerCles: async () => ({ keys: [jwk] }) }),
+    comptes: [{ email: 'proprietaire@example.invalid', identifiant: 'proprietaire', projets: [fil.projet] }],
+  };
+  const pont = await demarrerPontLoopback({
+    origineHttps, authentification, accesCloudflare, envoyer: assert.fail,
+  });
+  t.after(() => pont.fermer());
+  pont.ouvrirSession(fil);
+  const journal = '/journal?' + new URLSearchParams({ projet: fil.projet, session: fil.session });
+  const { appeler } = await monterSurPort(t, Number(new URL(pont.url).port));
+  const headers = { host: new URL(origineHttps).host, origin: origineHttps, 'content-type': 'application/json' };
+  const jetonCloudflare = jeton({ type: 'app', email: 'proprietaire@example.invalid', sub: 'proprietaire' });
+  const avecAccess = { ...headers, cookie: 'CF_Authorization=' + jetonCloudflare };
+  const autre = { ...headers, cookie: 'CF_Authorization=' +
+    jeton({ type: 'app', email: 'externe@example.invalid', sub: 'externe' }) };
+
+  const connexion = await appeler('/auth/renouveler', 'POST', avecAccess, '{}');
+  assert.equal(connexion.statusCode, 200);
+  assert.equal(connexion.headers['set-cookie'], undefined);
+  assert.deepEqual(JSON.parse(await lire(connexion)), { identifiant: 'proprietaire' });
+  const filAutorise = await appeler(journal, 'GET', avecAccess);
+  assert.equal(filAutorise.statusCode, 200);
+  assert.equal(JSON.parse(await lire(filAutorise)).epoque, fil.epoque);
+  const filInterdit = await appeler(journal, 'GET', autre);
+  assert.equal(filInterdit.statusCode, 403);
+  assert.deepEqual(JSON.parse(await lire(filInterdit)), { verdict: 'aucun_projet' });
+  const sansAccess = await appeler(journal, 'GET', headers);
+  assert.equal(sansAccess.statusCode, 403);
+  await lire(sansAccess);
+  const enLocal = await fetch(pont.url + journal, { headers: { 'cf-access-jwt-assertion': jetonCloudflare } });
+  assert.equal(enLocal.status, 401);
+});
 
 test('Access et OXX authentifient le même fil à travers la passerelle, jusqu’à la déconnexion',
   { timeout: 10_000 }, async (t) => {
@@ -146,10 +186,13 @@ test('Access et OXX authentifient le même fil à travers la passerelle, jusqu�
       { verdict: 'connexion_requise' });
   });
 
-test('relais local et public, identité Access et en-têtes HTTP', async (t) => {
+test('le relais public transmet le JWT vérifié que le serveur OXX peut revérifier', async (t) => {
   const requetes = [];
+  const verifierAmont = creerVerificationAccess({ emetteur, audience, chargerCles: async () => ({ keys: [jwk] }) });
   const { appeler, port } = await monter(t, async (requete, reponse) => {
-    requetes.push({ path: requete.url, headers: requete.headers, corps: await lire(requete) });
+    requetes.push({
+      path: requete.url, headers: requete.headers, corps: await lire(requete), identite: await verifierAmont(requete),
+    });
     reponse.writeHead(201, {
       'set-cookie': ['oxx=jeton; HttpOnly; Secure', 'autre=2; Secure'],
       'access-control-allow-origin': '*',
@@ -160,10 +203,15 @@ test('relais local et public, identité Access et en-têtes HTTP', async (t) => 
   });
   const autorisationOxx = { cookie: 'oxx=actif', authorization: 'Bearer oxx-app' };
   const host = new URL(origineHttps).host;
+  const expiration = Date.now() + 300_000;
+  const email = 'aurelien@example.invalid';
+  const sujet = 'id-test-access';
+  const assertion = jeton({ exp: expiration / 1000, type: 'app', email, sub: sujet });
   for (const [origine, headers] of [
     ['http://127.0.0.1:' + port, {}],
     [origineHttps, {
-      host, 'cf-access-jwt-assertion': jeton(), 'x-forwarded-host': 'usurpe.exemple.invalid',
+      host, 'cf-access-jwt-assertion': assertion, 'x-forwarded-host': 'usurpe.exemple.invalid',
+      'cf-access-authenticated-user-email': 'usurpe@example.invalid',
       connection: 'x-secret', 'x-secret': 'masqué',
     }],
   ]) {
@@ -178,20 +226,40 @@ test('relais local et public, identité Access et en-têtes HTTP', async (t) => 
   }
   assert.equal(requetes[0].headers.host, '127.0.0.1:8507');
   assert.equal(requetes[0].headers.origin, 'http://127.0.0.1:8507');
+  assert.equal(requetes[0].headers['cf-access-jwt-assertion'], undefined);
+  assert.equal(requetes[0].identite, undefined);
   assert.equal(requetes[1].headers.host, host);
   assert.equal(requetes[1].headers.origin, origineHttps);
+  assert.equal(requetes[1].headers['cf-access-jwt-assertion'], assertion);
+  assert.deepEqual(requetes[1].identite, { assertion, email, sujet, expiration });
   for (const { path, headers, corps } of requetes) {
     assert.equal(path, '/tour/demarrer?projet=a%2Bb');
     assert.equal(corps, '{"texte":"bonjour"}');
     assert.equal(headers.cookie, autorisationOxx.cookie);
     assert.equal(headers.authorization, autorisationOxx.authorization);
-    assert.equal(headers['cf-access-jwt-assertion'], undefined);
+    assert.equal(headers['cf-access-authenticated-user-email'], undefined);
     assert.equal(headers['x-forwarded-host'], undefined);
     assert.equal(headers['x-secret'], undefined);
   }
-  const viaCookie = await appeler('/', 'GET', { host, cookie: 'CF_Authorization=' + jeton() });
+  const viaCookie = await appeler('/', 'GET', { host, cookie: 'CF_Authorization=' + assertion + '; oxx=actif' });
   assert.equal(viaCookie.statusCode, 201);
   await lire(viaCookie);
+  assert.equal(requetes[2].headers.cookie, 'oxx=actif');
+  assert.equal(requetes[2].headers['cf-access-jwt-assertion'], assertion);
+  assert.deepEqual(requetes[2].identite, requetes[1].identite);
+});
+
+test('seule une assertion applicative avec une identité complète identifie un utilisateur', async () => {
+  const verifier = creerVerificationAccess({ emetteur, audience, chargerCles: async () => ({ keys: [jwk] }) });
+  for (const modifications of [
+    { type: 'org' }, { email: 'invalide' }, { sub: ' ' }, { sub: undefined },
+  ]) {
+    const assertion = jeton({ type: 'app', email: 'aurelien@example.invalid', sub: 'id-test-access', ...modifications });
+    const preuve = await verifier({ headersDistinct: { 'cf-access-jwt-assertion': [assertion] }, headers: {} });
+    assert.equal(preuve.assertion, assertion);
+    assert.equal(preuve.email, undefined);
+    assert.equal(preuve.sujet, undefined);
+  }
 });
 
 test('refuse avant le relais les hôtes, origines, cibles et jetons invalides', async (t) => {
@@ -209,6 +277,10 @@ test('refuse avant le relais les hôtes, origines, cibles et jetons invalides', 
     ['/', 'GET', { 'cf-ray': 'exemple' }, 403],
     ['/', 'GET', { 'x-forwarded-host': host }, 403],
     ['/', 'GET', { host }, 403],
+    ['/', 'GET', { host, 'cf-access-jwt-assertion': [jeton(), jeton()] }, 403],
+    ['/', 'GET', { host, cookie: 'CF_Authorization=' + jeton() + '; CF_Authorization=' + jeton() }, 403],
+    ['/', 'GET', { host, cookie: 'CF_Authorization=' + jeton() + '%0A' }, 403],
+    ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({ taille: 'a'.repeat(6500) }) }, 403],
     ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({}, { alg: 'none' }) }, 403],
     ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({ exp: 1 }) }, 403],
     ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({ nbf: Date.now() / 1000 + 300 }) }, 403],

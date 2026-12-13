@@ -21,6 +21,7 @@ const champIdentifiant = document.querySelector('#auth-identifiant');
 const champSecret = document.querySelector('#auth-secret');
 const boutonConnexion = document.querySelector('#auth-envoyer');
 const boutonDeconnexion = document.querySelector('#auth-deconnexion');
+const boutonCloudflare = document.querySelector('#auth-cloudflare');
 
 const libellesTypes = {
   userMessage: 'Utilisateur', agentMessage: 'Agent',
@@ -53,6 +54,7 @@ let autorite;
 let accesExpire = false;
 let modeTours = false;
 let modeAuthentifie = false;
+let accesCloudflare = false;
 let identite;
 let operationAuth = false;
 let deconnexionEnAttente;
@@ -86,6 +88,10 @@ function signalRequete(...signaux) {
   return AbortSignal.any([...signaux, AbortSignal.timeout(6000)]);
 }
 
+function entetesAcces(jeton) {
+  return jeton ? { Authorization: `Bearer ${jeton}` } : {};
+}
+
 function afficherEspace(visible) {
   workspace.hidden = lienJournal.hidden = !visible;
   moteur.hidden = !visible || !modeTours;
@@ -100,8 +106,11 @@ function posterAuth(action, corps, jeton) {
   });
 }
 
-function demanderConnexion(texte, action = false) {
-  panneauConnexion.hidden = false;
+function demanderConnexion(texte, action = false, changerCompte = false) {
+  panneauConnexion.hidden = accesCloudflare;
+  boutonCloudflare.hidden = !accesCloudflare;
+  boutonCloudflare.dataset.changerCompte = String(changerCompte);
+  boutonCloudflare.textContent = changerCompte ? 'Changer de compte Cloudflare' : 'Se reconnecter';
   champSecret.value = '';
   afficherConnexion('offline', texte, action);
 }
@@ -188,7 +197,7 @@ async function authentifier(action, corps = {}) {
     }
     if (reponse.status === 403 && (await reponse.json()).verdict === 'aucun_projet') {
       effacerCatalogue();
-      demanderConnexion('Aucun projet autorisé');
+      demanderConnexion('Aucun projet autorisé', false, true);
       return;
     }
     if (reponse.status === 429) {
@@ -197,14 +206,14 @@ async function authentifier(action, corps = {}) {
     }
     if (!reponse.ok) throw new Error('Connexion indisponible');
     const { jeton, identifiant } = await reponse.json();
-    if (typeof jeton !== 'string' || !jeton || typeof identifiant !== 'string' || !identifiant) {
+    if ((!accesCloudflare && (typeof jeton !== 'string' || !jeton)) || typeof identifiant !== 'string' || !identifiant) {
       throw new Error('Authentification invalide');
     }
     if (identite !== undefined && identite !== identifiant) effacerCatalogue();
     identite = identifiant;
     champIdentifiant.value = identifiant;
     const catalogue = await fetch('/sessions', {
-      headers: { Authorization: `Bearer ${jeton}` },
+      headers: entetesAcces(jeton),
       cache: 'no-store', redirect: 'error', signal: signalRequete(),
     });
     if (catalogue.status === 401) {
@@ -216,6 +225,7 @@ async function authentifier(action, corps = {}) {
     autorite = { jeton, controle: new AbortController() };
     afficherCatalogue(resultat.sessions);
     panneauConnexion.hidden = true;
+    boutonCloudflare.hidden = true;
     boutonDeconnexion.hidden = false;
   } catch {
     verrouillerAcces();
@@ -236,6 +246,10 @@ async function deconnecter() {
   champIdentifiant.value = '';
   identite = undefined;
   afficherConnexion('loading', 'Déconnexion…');
+  if (accesCloudflare) {
+    location.assign('/cdn-cgi/access/logout');
+    return;
+  }
   try {
     const reponse = await posterAuth('deconnexion', {}, deconnexionEnAttente.jeton);
     if (!reponse.ok) throw new Error('Déconnexion indisponible');
@@ -264,6 +278,8 @@ async function initialiser() {
     const configuration = await reponse.json();
     modeTours = configuration.tours === true;
     modeAuthentifie = configuration.authentification === true;
+    accesCloudflare = modeAuthentifie && configuration.accesCloudflare === true;
+    if (accesCloudflare) boutonDeconnexion.textContent = 'Déconnexion Cloudflare';
     moteur.textContent = ['Qwen4', 'Qwen4 · labo'].includes(configuration.moteur)
       ? configuration.moteur : 'Moteur simulé';
     if (modeAuthentifie) {
@@ -398,8 +414,8 @@ async function lire(contexte) {
   let delai = 2000;
   try {
     const reponse = await fetch(url, {
-      headers: { Authorization: `Bearer ${autoriteRequete.jeton}` },
-      cache: 'no-store', signal: signalRequete(controle.signal, autoriteRequete.controle.signal),
+      headers: entetesAcces(autoriteRequete.jeton),
+      cache: 'no-store', redirect: 'error', signal: signalRequete(controle.signal, autoriteRequete.controle.signal),
     });
     if (contexte !== sessionActive || controle.signal.aborted) return;
     if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) {
@@ -597,7 +613,7 @@ async function modifierTour(contexte, type, corps) {
   try {
     const reponse = await fetch(urlSession(`/tour/${type}`, session), {
       method: 'POST',
-      headers: { Authorization: `Bearer ${autoriteRequete.jeton}`, 'Content-Type': 'application/json' },
+      headers: { ...entetesAcces(autoriteRequete.jeton), 'Content-Type': 'application/json' },
       body: JSON.stringify({ epoque, ...corps }),
       signal: signalRequete(autoriteRequete.controle.signal),
     });
@@ -795,7 +811,7 @@ async function confirmer(contexte, ligne, epoqueDemande, choix) {
   try {
     const reponse = await fetch(urlSession('/confirmation', session), {
       method: 'POST',
-      headers: { Authorization: `Bearer ${autoriteRequete.jeton}`, 'Content-Type': 'application/json' },
+      headers: { ...entetesAcces(autoriteRequete.jeton), 'Content-Type': 'application/json' },
       body: JSON.stringify({ epoque: epoqueDemande, tour: ligne.tour, id: ligne.id, choix }),
       signal: signalRequete(autoriteRequete.controle.signal),
     });
@@ -870,6 +886,10 @@ formulaireConnexion.addEventListener('submit', (event) => {
   void authentifier('connexion', corps);
 });
 boutonDeconnexion.addEventListener('click', () => void deconnecter());
+boutonCloudflare.addEventListener('click', () => {
+  if (boutonCloudflare.dataset.changerCompte === 'true') location.assign('/cdn-cgi/access/logout');
+  else location.reload();
+});
 reessayer.addEventListener('click', () => {
   if (modeAuthentifie && !autorite && !deconnexionEnAttente && navigator.onLine) void authentifier('renouveler');
   else revalider();

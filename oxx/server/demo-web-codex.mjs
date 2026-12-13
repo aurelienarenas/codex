@@ -11,6 +11,7 @@ import { demarrerPontLoopback } from './pont-loopback.mjs';
 import { chargerRessourcesWeb } from './ressources-web.mjs';
 import { ouvrirRegistreIntentions } from './registre-intentions.mjs';
 import { creerAuthentification } from './authentification.mjs';
+import { creerVerificationAccess } from './acces-cloudflare.mjs';
 
 const [binaire, dossier, variante, ...extra] = process.argv.slice(2);
 const sondePanne = variante === '--sonde-panne';
@@ -30,6 +31,13 @@ const authentification = laboAuthentifie ? await creerAuthentification({
   dureeAccesMs: process.env.OXX_DUREE_ACCES_MS === undefined ? undefined : Number(process.env.OXX_DUREE_ACCES_MS),
 }) : undefined;
 if (laboAuthentifie) delete process.env.OXX_SECRET;
+const emailCloudflare = service ? process.env.OXX_ACCESS_EMAIL : undefined;
+const accesCloudflare = emailCloudflare ? {
+  verifier: creerVerificationAccess({
+    emetteur: process.env.OXX_ACCESS_ISSUER, audience: process.env.OXX_ACCESS_AUDIENCE,
+  }),
+  comptes: [{ email: emailCloudflare, identifiant: process.env.OXX_IDENTIFIANT, projets: [nomProjet] }],
+} : undefined;
 const depot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
 const parent = await realpath(dossier);
 const chemin = relative(depot, parent);
@@ -511,7 +519,8 @@ try {
   };
   async function ouvrirPont() {
     pont = await demarrerPontLoopback({
-      ressourcesDemo, authentification, tours, moteur: service ? 'Qwen4' : qwenLabo ? 'Qwen4 · labo' : undefined,
+      ressourcesDemo, authentification, accesCloudflare, tours,
+      moteur: service ? 'Qwen4' : qwenLabo ? 'Qwen4 · labo' : undefined,
       attesterFinalesLocales: preuveFinaleDurable, preuveFinaleDurable, port: service ? 8507 : 0,
       origineHttps: laboAuthentifie ? process.env.OXX_ORIGINE_HTTPS : undefined,
       envoyer: async (_, trame) => {

@@ -54,6 +54,12 @@ try {
         $lancement.Environment['OXX_ETAT_LABO'] = Join-Path $dossier 'etat'
         $lancement.Environment['OXX_PROJET_SERVICE'] = [string]$parametres.projet
         $lancement.Environment['COREX_PROD_API_KEY'] = [string]$cleMoteur
+        $lancement.Environment.Remove('OXX_ACCESS_EMAIL') | Out-Null
+        if ($parametres.accessEmail) {
+            $lancement.Environment['OXX_ACCESS_EMAIL'] = [string]$parametres.accessEmail
+            $lancement.Environment['OXX_ACCESS_ISSUER'] = [string]$parametres.accessIssuer
+            $lancement.Environment['OXX_ACCESS_AUDIENCE'] = [string]$parametres.accessAudience
+        }
     } else {
         $arguments = @((Join-Path $depot 'deploiement/passerelle.mjs'),'--port',"$Port")
         $lancement.Environment['OXX_ACCESS_ISSUER'] = [string]$parametres.accessIssuer

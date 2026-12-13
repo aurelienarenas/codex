@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { test } from 'node:test';
+import { creerAuthentification } from './authentification.mjs';
 import { demarrerPontLoopback } from './pont-loopback.mjs';
 
 const a = { projet: 'projet-A', session: 'session-A', epoque: 'app-1' };
@@ -323,4 +325,174 @@ test('la rotation du jeton ne redonne pas le droit à un tour en attente de disp
   assert.equal(mutations, 0);
   verifier(await demanderTour(jetonB), 200, 'demarre');
   assert.equal(mutations, 1);
+});
+
+const originePublique = 'https://oxx.exemple.invalid';
+const hotePublic = new URL(originePublique).host;
+const emailPublic = 'membre@exemple.invalid';
+const identifiantLocal = 'compte-local';
+const assertionValide = 'assertion-synthetique';
+const sessionPublique = new URLSearchParams({ projet: a.projet, session: a.session });
+
+async function ouvrirAvecCloudflare(t, { tours, envoyer = assert.fail } = {}) {
+  const secret = randomBytes(32).toString('base64url');
+  const authentification = await creerAuthentification({
+    comptes: [{ identifiant: identifiantLocal, secret, projets: [b.projet] }],
+  });
+  const identite = { assertion: assertionValide, email: emailPublic, sujet: 'sujet-test', expiration: Date.now() + 60_000 };
+  let verifications = 0;
+  const pont = await demarrerPontLoopback({
+    envoyer, authentification, origineHttps: originePublique, moteur: 'moteur-test', tours,
+    ressourcesDemo: new Map([['/', { type: 'text/html', corps: '<main>OXX</main>' }]]),
+    accesCloudflare: {
+      async verifier(requete) {
+        verifications++;
+        const assertion = requete.headers['cf-access-jwt-assertion'];
+        if (assertion === assertionValide) return identite;
+        if (assertion === 'email-inconnu') return { ...identite, assertion, email: 'inconnu@exemple.invalid' };
+        if (assertion === 'sans-projet') return { ...identite, assertion, email: 'vide@exemple.invalid' };
+        if (assertion === 'sans-sujet') return { ...identite, assertion, sujet: undefined };
+      },
+      comptes: [
+        { email: emailPublic, identifiant: 'compte-access', projets: [a.projet] },
+        { email: 'vide@exemple.invalid', identifiant: 'compte-sans-projet', projets: [] },
+      ],
+    },
+  });
+  t.after(() => pont.fermer());
+  const journal = pont.ouvrirSession(a);
+  demander(journal, a);
+  pont.ouvrirSession(b);
+
+  function ouvrirRequete(route, { assertion = assertionValide, publique = true, corps, headers = {},
+    attendreCorps = false } = {}) {
+    const body = corps && JSON.stringify(corps);
+    const requete = request(new URL(route, pont.url), {
+      method: corps ? 'POST' : 'GET', signal: AbortSignal.timeout(5000),
+      headers: Array.isArray(headers) ? headers : {
+        ...(publique && { Host: hotePublic }),
+        ...(assertion && { 'Cf-Access-Jwt-Assertion': assertion }),
+        ...(corps && { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body),
+          Origin: publique ? originePublique : pont.url }),
+        ...(attendreCorps && { Expect: '100-continue' }), ...headers,
+      },
+    });
+    const resultat = once(requete, 'response').then(async ([reponse]) => {
+      const morceaux = [];
+      for await (const morceau of reponse) morceaux.push(morceau);
+      const texte = Buffer.concat(morceaux).toString('utf8');
+      return { statut: reponse.statusCode, entetes: reponse.headers,
+        corps: reponse.headers['content-type'].startsWith('application/json') ? JSON.parse(texte) : texte };
+    });
+    if (!attendreCorps) requete.end(body);
+    return { requete, body, resultat };
+  }
+
+  return { pont, ouvrirRequete, appeler: (route, options) => ouvrirRequete(route, options).resultat,
+    identite, secret, journal, verifications: () => verifications };
+}
+
+test('Cloudflare Access exige une origine HTTPS et une authentification locale', async () => {
+  const accesCloudflare = { verifier: assert.fail, comptes: [] };
+  await assert.rejects(demarrerPontLoopback({ envoyer: assert.fail, accesCloudflare }), /origine HTTPS authentifiée/u);
+  await assert.rejects(demarrerPontLoopback({ envoyer: assert.fail, origineHttps: originePublique, accesCloudflare }),
+    /origine HTTPS authentifiée/ui);
+});
+
+test('le pont réserve les droits publics à l’email signé et isole les identifiants locaux', async (t) => {
+  const envois = [];
+  const { appeler, secret, pont, verifications } = await ouvrirAvecCloudflare(t, {
+    envoyer: (...args) => envois.push(args),
+  });
+  const configuration = { authentification: true, tours: false, moteur: 'moteur-test' };
+  const connexionLocale = await appeler('/auth/connexion', { publique: false, assertion: null,
+    corps: { identifiant: identifiantLocal, secret } });
+  assert.equal(connexionLocale.statut, 200);
+  assert.equal(verifications(), 0);
+  const headers = { Authorization: 'Bearer ' + connexionLocale.corps.jeton,
+    Cookie: connexionLocale.entetes['set-cookie'][0].split(';')[0] };
+
+  verifier(await appeler('/configuration', { assertion: null, headers }), 401, 'authentification_requise');
+  verifier(await appeler('/configuration', { assertion: 'sans-sujet' }), 401, 'authentification_requise');
+  const inconnue = await appeler('/configuration', { assertion: 'email-inconnu' });
+  assert.equal(inconnue.statut, 200);
+  assert.deepEqual(inconnue.corps, { ...configuration, accesCloudflare: true });
+  assert.equal((await appeler('/', { assertion: 'email-inconnu' })).corps, '<main>OXX</main>');
+  for (const assertion of ['email-inconnu', 'sans-projet']) {
+    verifier(await appeler('/auth/renouveler', { assertion, corps: {}, headers }), 403, 'aucun_projet');
+    verifier(await appeler('/sessions', { assertion, headers }), 403, 'aucun_projet');
+    verifier(await appeler('/journal?' + sessionPublique, { assertion, headers }), 403, 'aucun_projet');
+  }
+
+  verifier(await appeler('/auth/renouveler', { corps: {}, headers: { Origin: pont.url } }), 403, 'origine_interdite');
+  verifier(await appeler('/auth/renouveler', { corps: { identifiant: 'compte-access' } }), 400, 'corps_invalide');
+  verifier(await appeler('/auth/connexion', { corps: { identifiant: identifiantLocal, secret } }), 404, 'route_inconnue');
+  verifier(await appeler('/auth/deconnexion', { corps: {} }), 404, 'route_inconnue');
+  const renouvellement = await appeler('/auth/renouveler', { corps: {}, headers });
+  assert.equal(renouvellement.statut, 200);
+  assert.deepEqual(renouvellement.corps, { identifiant: 'compte-access' });
+  assert.equal(renouvellement.entetes['set-cookie'], undefined);
+
+  assert.deepEqual((await appeler('/sessions', { headers })).corps,
+    { sessions: [{ projet: a.projet, session: a.session, titre: a.session }] });
+  assert.equal((await appeler('/journal?' + sessionPublique, { headers })).statut, 200);
+  const autre = new URLSearchParams({ projet: b.projet, session: b.session });
+  verifier(await appeler('/journal?' + autre, { headers }), 403, 'projet_interdit');
+  verifier(await appeler('/confirmation?' + autre, { corps: confirmation, headers }), 403, 'projet_interdit');
+  verifier(await appeler('/confirmation?' + sessionPublique, { corps: confirmation, headers }), 200, 'envoyee');
+  assert.equal(envois.length, 1);
+
+  assert.equal((await appeler('/configuration', { publique: false })).corps.accesCloudflare, undefined);
+  verifier(await appeler('/sessions', { publique: false }), 401, 'authentification_requise');
+  assert.deepEqual((await appeler('/sessions', { publique: false, headers })).corps,
+    { sessions: [{ projet: b.projet, session: b.session, titre: b.session }] });
+  verifier(await appeler('/sessions', { publique: false, headers: { ...headers, Origin: originePublique } }),
+    403, 'origine_interdite');
+  for (const doubles of [['Host', hotePublic], ['Origin', originePublique, 'Origin', originePublique]]) {
+    verifier(await appeler('/configuration', { headers: ['Host', hotePublic, ...doubles] }), 403, 'origine_interdite');
+  }
+});
+
+test('le pont recoupe le sujet après le corps et bloque un tour OXX dont le JWT expire avant le dispatch', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const entree = Promise.withResolvers();
+  const reprise = Promise.withResolvers();
+  let mutations = 0;
+  const { appeler, ouvrirRequete, identite, journal, verifications } = await ouvrirAvecCloudflare(t, {
+    tours: {
+      async demarrer({ autorise }) {
+        entree.resolve();
+        await reprise.promise;
+        if (!autorise()) return { statut: 403, corps: { verdict: 'projet_interdit' } };
+        mutations++;
+        return { statut: 200, corps: { verdict: 'demarre' } };
+      },
+    },
+  });
+  const { requete, body, resultat } = ouvrirRequete('/confirmation?' + sessionPublique, {
+    corps: confirmation, attendreCorps: true,
+  });
+  const attenteCorps = once(requete, 'continue');
+  requete.flushHeaders();
+  await Promise.race([attenteCorps, resultat]);
+  identite.sujet = 'autre-sujet';
+  requete.end(body);
+  verifier(await resultat, 409, 'autorisation_modifiee');
+  assert.equal(verifications(), 2);
+  assert.equal(journal.lire({ session: a.session }).elements[0].etat, 'attente');
+
+  const lancer = () => appeler('/tour/demarrer?' + sessionPublique, { corps: {
+    epoque: a.epoque, texte: 'Tour synthétique', clientId: '00000000-0000-4000-8000-000000000001',
+  } });
+  const tourSuspendu = lancer();
+  try {
+    await Promise.race([entree.promise, tourSuspendu]);
+    assert.equal(verifications(), 4);
+    t.mock.timers.setTime(identite.expiration);
+  } finally {
+    reprise.resolve();
+  }
+  verifier(await tourSuspendu, 403, 'projet_interdit');
+  verifier(await lancer(), 401, 'authentification_requise');
+  assert.equal(mutations, 0);
 });

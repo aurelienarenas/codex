@@ -1,10 +1,9 @@
-import { createPublicKey, verify } from 'node:crypto';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { createServer, request } from 'node:http';
-import { get as getHttps } from 'node:https';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { creerVerificationAccess } from '../server/acces-cloudflare.mjs';
 
 const hote = '127.0.0.1';
 const portAmont = 8507;
@@ -50,71 +49,6 @@ function lireJson(ouvrir, limite) {
     });
     appel.on('error', reject);
   });
-}
-
-function lireClesCloudflare(url) {
-  return lireJson((recevoir) => getHttps(url, {
-    agent: false, signal: AbortSignal.timeout(10_000),
-  }, recevoir), 64_000);
-}
-
-function extraireJeton(requete) {
-  const assertions = requete.headersDistinct['cf-access-jwt-assertion'];
-  if (assertions !== undefined) return assertions.length === 1 ? assertions[0] : undefined;
-
-  const prefixe = 'CF_Authorization=';
-  const cookies = (requete.headers.cookie ?? '').split(';').map((partie) => partie.trim());
-  const jetons = cookies.filter((partie) => partie.startsWith(prefixe));
-  if (jetons.length === 1) return decodeURIComponent(jetons[0].slice(prefixe.length));
-}
-
-function creerVerificationAccess({ emetteur, audience, chargerCles = lireClesCloudflare }) {
-  const centre = origineCanonique(emetteur, 'Émetteur Access');
-  if (!/^[a-z0-9][a-z0-9-]*\.cloudflareaccess\.com$/u.test(centre.host) ||
-      typeof audience !== 'string' || !/^[a-f0-9]{64}$/u.test(audience)) {
-    throw new Error('Émetteur ou audience Access invalide.');
-  }
-  const url = new URL('/cdn-cgi/access/certs', centre);
-  let cles = new Map();
-  let dernierSucces = 0;
-  let dernierEssai = 0;
-  let enCours;
-
-  async function actualiser() {
-    if (enCours) return enCours;
-    if (Date.now() - dernierEssai < 60_000) return;
-    dernierEssai = Date.now();
-    enCours = Promise.resolve().then(() => chargerCles(url)).then(({ keys }) => {
-      const nouvelles = new Map(keys.filter(({ kty, kid, alg, use }) =>
-        kty === 'RSA' && typeof kid === 'string' && (!alg || alg === 'RS256') && (!use || use === 'sig'))
-        .map((jwk) => [jwk.kid, createPublicKey({ key: jwk, format: 'jwk' })]));
-      if (nouvelles.size === 0) throw new Error('Clés de signature Access absentes.');
-      cles = nouvelles;
-      dernierSucces = Date.now();
-    }).finally(() => { enCours = undefined; });
-    return enCours;
-  }
-
-  return async function verifier(requete) {
-    try {
-      const jeton = extraireJeton(requete);
-      if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(jeton ?? '')) return false;
-      const [entete, corps, signature] = jeton.split('.');
-      const { alg, kid } = JSON.parse(Buffer.from(entete, 'base64url'));
-      if (alg !== 'RS256' || typeof kid !== 'string') return false;
-      const { aud, exp, iss, nbf } = JSON.parse(Buffer.from(corps, 'base64url'));
-      const maintenant = Date.now() / 1000;
-      if (iss !== emetteur || !(Array.isArray(aud) ? aud : [aud]).includes(audience) ||
-          !Number.isFinite(exp) || exp <= maintenant ||
-          (nbf !== undefined && (!Number.isFinite(nbf) || nbf > maintenant + 60))) return false;
-      if (Date.now() - dernierSucces >= 3_600_000 || !cles.has(kid)) await actualiser();
-      const cle = cles.get(kid);
-      return Boolean(cle && Date.now() - dernierSucces < 3_600_000 &&
-        verify('RSA-SHA256', Buffer.from(entete + '.' + corps), cle, Buffer.from(signature, 'base64url')));
-    } catch {
-      return false;
-    }
-  };
 }
 
 function repondre(reponse, statut, verdict) {
@@ -166,7 +100,8 @@ export function creerPasserelle({
     }
     if (!/^\/(?!\/)[^\\#]*$/u.test(requete.url)) return refuser(400, 'cible_invalide');
     if (!['GET', 'HEAD', 'POST'].includes(requete.method)) return refuser(405, 'methode_interdite');
-    if (publique && !(await verifierAccess(requete))) return refuser(403, 'acces_interdit');
+    const acces = publique ? await verifierAccess(requete) : undefined;
+    if (publique && !acces) return refuser(403, 'acces_interdit');
     if (reponse.destroyed) return;
     if (requete.url === '/health' && ['GET', 'HEAD'].includes(requete.method)) {
       requete.resume();
@@ -176,6 +111,13 @@ export function creerPasserelle({
     }
 
     const headers = filtrerEntetes(requete.headers);
+    if (headers.cookie) {
+      const cookies = headers.cookie.split(';');
+      const cookiesAmont = cookies.filter((cookie) => !cookie.trimStart().startsWith('CF_Authorization='));
+      if (cookiesAmont.length === 0) delete headers.cookie;
+      else if (cookiesAmont.length !== cookies.length) headers.cookie = cookiesAmont.join(';').trim();
+    }
+    if (acces) headers['cf-access-jwt-assertion'] = acces.assertion;
     headers.host = publique ? originePublique.host : autoriteAmont;
     if (origin !== undefined) headers.origin = publique ? origin : 'http://' + autoriteAmont;
     if (requete.headers.expect?.toLowerCase() === '100-continue') reponse.writeContinue();

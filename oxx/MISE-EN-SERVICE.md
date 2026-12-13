@@ -16,6 +16,12 @@ La qualification initiale a passé 82 tests, dont 5 sur la passerelle et le cont
 
 Le 14 décembre 2026, Aurélien a démarré la passerelle sur le port 18504 avec PowerShell 7.7.1. Une route de santé a validé le vrai contrôle de signature Cloudflare Access. La route principale d’`agent.aarenas.fr` sert maintenant OXX. Le navigateur authentifié dans Access affiche la connexion OXX. La route des fils exige un compte OXX. Pi Web et Bonsai restent disponibles en secours sur le port 8504, qui est la destination de retour dans le tunnel. Les validations de la connexion OXX via HTTPS, du téléphone, de l’écriture Qwen4 et du redémarrage durable restent ouvertes.
 
+## Connexion Web par Cloudflare Access
+
+Le compte local reste disponible pour la CLI et le client Windows. La configuration privée du service associe l’adresse `accessEmail` à l’identifiant OXX et aux projets de ce compte. La passerelle et le backend vérifient chacun l’assertion signée, l’émetteur, l’audience et l’expiration. Le backend contrôle les droits à chaque requête publique. L’activation exige la version correspondante des deux composants et une adresse explicitement autorisée. [Validation des assertions Cloudflare](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
+
+En copie locale avec signature synthétique, le navigateur retrouve le fil après la connexion Cloudflare sans second secret. Les 99 tests passent. L’association à une adresse réelle et la reprise HTTPS du compte restent à valider avant activation. La déconnexion Web utilise la déconnexion Access, qui s’applique à la session Cloudflare de l’organisation. [Gestion des sessions Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/session-management/)
+
 ## Vérification des clients
 
 Les quatre accès utilisent le même backend, le même moteur et les mêmes droits par projet. Le contrôle final se fait dans un projet de test avec un fil commun. Laisser Pi Web disponible jusqu’à la validation du retour arrière.
