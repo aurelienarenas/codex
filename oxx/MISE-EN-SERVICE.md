@@ -22,6 +22,17 @@ Le compte local reste disponible pour la CLI et le client Windows. La configurat
 
 En copie locale avec signature synthétique, le navigateur retrouve le fil après la connexion Cloudflare sans second secret. Les 99 tests passent. L’association à une adresse réelle et la reprise HTTPS du compte restent à valider avant activation. La déconnexion Web utilise la déconnexion Access, qui s’applique à la session Cloudflare de l’organisation. [Gestion des sessions Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/access-settings/session-management/)
 
+## Démarrage Windows
+
+Le script `deploiement/preparer-taches-windows.ps1` enregistre les tâches `Core X OXX - Backend` et `Core X OXX - Passerelle` sous le compte courant. Les tâches sont créées désactivées. Le Planificateur les exécutera à l’ouverture d’une session de ce compte après activation. Le mode interactif permet de réutiliser les secrets DPAPI existants, sans retenir le mot de passe Windows. La sonde isolée a exécuté PowerShell 7.7.1 et déchiffré un secret factice sous le même compte. [Types de session du Planificateur](https://learn.microsoft.com/windows/win32/taskschd/taskschedulerschema-logontype-principaltype-element)
+
+```powershell
+$configurationOxx = Join-Path $env:USERPROFILE '.agent-local/oxx/service.json'
+& .\oxx\deploiement\preparer-taches-windows.ps1 -Configuration $configurationOxx -WhatIf
+```
+
+Le contrôle des définitions vérifie un déclencheur à la connexion, des droits limités et une exécution sans limite de durée. Chaque composant doit être transféré et contrôlé séparément. Le test du Planificateur porte sur une action CPU autonome. L’activation de la passerelle publique reste à éprouver avant de fermer son terminal.
+
 ## Vérification des clients
 
 Les quatre accès utilisent le même backend, le même moteur et les mêmes droits par projet. Le contrôle final se fait dans un projet de test avec un fil commun. Laisser Pi Web disponible jusqu’à la validation du retour arrière.
