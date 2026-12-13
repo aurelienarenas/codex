@@ -18,6 +18,7 @@ Ouvrir au moins deux accès simultanément sur le même fil. Une confirmation ac
 - **CLI et pont.** Les 27 tests du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
 - **Web PC et mobile émulé.** Chromium passe 11 contrôles. Les deux vues affichent le même fil et ses neuf entrées dans le même ordre. La confirmation est transmise une seule fois. L’arrêt demandé depuis le mobile interrompt le tour lancé sur PC. À 390 px, les deux fenêtres présentent une seule colonne sans débordement horizontal.
 - **Windows.** Le client WinForms x64 compile sous .NET Framework et ouvre une fenêtre WebView2 visible. La sonde locale confirme le chargement du Web et bloque les navigations vers une seconde origine. Avec le vrai app-server de labo, la fenêtre observe deux sessions. Elle affiche ensuite le message envoyé depuis la CLI et la réponse dans le même fil. Ce parcours se termine en 3,96 s avec un seul appel au moteur simulé.
+- **Durée des droits.** Le pont peut limiter chaque droit de projet à une durée mesurée par horloge monotone. Au terme du droit, le projet disparaît de la liste des sessions, et la lecture, la confirmation et les commandes différées sont refusées. La rotation observée utilise un nouveau jeton. L’émetteur des jetons et la connexion de l’utilisateur restent à raccorder.
 
 ## Moteur et permissions
 

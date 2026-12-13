@@ -262,3 +262,65 @@ test('liste seulement les sessions du jeton courant', async (t) => {
   pont.revoquer({ jeton: jetonA, projet: a.projet });
   assert.equal((await consulter(jetonA)).status, 401);
 });
+
+test('les lectures et confirmations excluent le projet expiré sans retirer un autre droit actif', async (t) => {
+  let instant = 100;
+  const pont = await demarrerPontLoopback({ envoyer: assert.fail, maintenant: () => instant });
+  t.after(() => pont.fermer());
+  demander(pont.ouvrirSession(a), a);
+  pont.ouvrirSession(b);
+  assert.throws(() => pont.autoriser({ jeton: jetonA, projet: a.projet, dureeMs: 0 }), /Durée/);
+  pont.autoriser({ jeton: jetonA, projet: a.projet, dureeMs: 10 });
+  pont.autoriser({ jeton: jetonA, projet: b.projet, dureeMs: 20 });
+  const fenetre = client(pont.url, jetonA);
+  instant = 109;
+  assert.equal((await fenetre.lire(a)).statut, 200);
+  pont.autoriser({ jeton: jetonA, projet: a.projet, dureeMs: 40 });
+
+  instant = 110;
+  verifier(await fenetre.lire(a), 403, 'projet_interdit');
+  verifier(await fenetre.repondre(a, confirmation), 403, 'projet_interdit');
+  assert.deepEqual((await fenetre.appeler('/sessions', a)).corps.sessions,
+    [{ projet: b.projet, session: b.session, titre: b.session }]);
+  instant = 120;
+  verifier(await fenetre.appeler('/sessions', a), 401, 'authentification_requise');
+});
+
+test('la rotation du jeton ne redonne pas le droit à un tour en attente de dispatch', async (t) => {
+  let instant = 100;
+  let mutations = 0;
+  const entree = Promise.withResolvers();
+  const barriere = Promise.withResolvers();
+  const pont = await demarrerPontLoopback({
+    envoyer: assert.fail, maintenant: () => instant,
+    tours: {
+      async demarrer({ autorise }) {
+        entree.resolve();
+        await barriere.promise;
+        if (!autorise()) return { statut: 403, corps: { verdict: 'projet_interdit' } };
+        mutations++;
+        return { statut: 200, corps: { verdict: 'demarre' } };
+      },
+    },
+  });
+  t.after(() => pont.fermer());
+  pont.ouvrirSession(a);
+  pont.autoriser({ jeton: jetonA, projet: a.projet, dureeMs: 10 });
+  const demanderTour = (jeton) => client(pont.url, jeton).appeler('/tour/demarrer', a, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ epoque: a.epoque, texte: 'Tour synthétique',
+      clientId: '00000000-0000-4000-8000-000000000001' }),
+  });
+  const tourSuspendu = demanderTour(jetonA);
+  try {
+    await Promise.race([tourSuspendu, entree.promise]);
+    instant = 110;
+    pont.autoriser({ jeton: jetonB, projet: a.projet, dureeMs: 10 });
+  } finally {
+    barriere.resolve();
+  }
+  verifier(await tourSuspendu, 403, 'projet_interdit');
+  assert.equal(mutations, 0);
+  verifier(await demanderTour(jetonB), 200, 'demarre');
+  assert.equal(mutations, 1);
+});

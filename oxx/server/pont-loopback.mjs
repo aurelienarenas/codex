@@ -55,26 +55,45 @@ function cleSession(projet, session) {
   return JSON.stringify([projet, session]);
 }
 
-export async function demarrerPontLoopback({ envoyer, ressourcesDemo = new Map(), tours } = {}) {
+export async function demarrerPontLoopback({
+  envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
+} = {}) {
   if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
   const droits = new Map();
   const sessions = new Map();
   let fermeture;
 
-  function autoriser({ jeton, projet }) {
+  function autoriser({ jeton, projet, dureeMs }) {
     if (fermeture) throw new Error('Pont fermé.');
     if (typeof jeton !== 'string' || !/^[A-Za-z0-9._~-]+$/.test(jeton) || typeof projet !== 'string' || !projet) {
       throw new TypeError('Jeton et projet requis.');
     }
+    if (dureeMs !== undefined && (!Number.isSafeInteger(dureeMs) || dureeMs <= 0)) {
+      throw new TypeError('Durée du droit invalide.');
+    }
     if (!droits.has(jeton)) droits.set(jeton, new Map());
     const projets = droits.get(jeton);
-    if (!projets.has(projet)) projets.set(projet, Symbol());
+    if (!projets.has(projet)) projets.set(projet, { expiration: dureeMs === undefined ? Infinity : maintenant() + dureeMs });
   }
 
   function revoquer({ jeton, projet }) {
     const projets = droits.get(jeton);
     projets?.delete(projet);
     if (projets?.size === 0) droits.delete(jeton);
+  }
+
+  function projetsActifs(jeton) {
+    const projets = droits.get(jeton);
+    if (!projets) return;
+    const instant = maintenant();
+    for (const [projet, { expiration }] of projets) {
+      if (instant >= expiration) projets.delete(projet);
+    }
+    if (projets.size === 0) {
+      droits.delete(jeton);
+      return;
+    }
+    return projets;
   }
 
   function ouvrirSession({ projet, session, titre, epoque, profondeur }) {
@@ -92,7 +111,7 @@ export async function demarrerPontLoopback({ envoyer, ressourcesDemo = new Map()
   }
 
   function verifierDroits(reponse, jeton, projet) {
-    const projets = droits.get(jeton);
+    const projets = projetsActifs(jeton);
     if (!projets) {
       refuser(reponse, 401, 'authentification_requise');
       return false;
@@ -128,7 +147,7 @@ export async function demarrerPontLoopback({ envoyer, ressourcesDemo = new Map()
     }
     const jeton = /^Bearer ([A-Za-z0-9._~-]+)$/i.exec(requete.headers.authorization ?? '')?.[1];
     if (requete.method === 'GET' && cible.pathname === '/sessions') {
-      const projets = droits.get(jeton);
+      const projets = projetsActifs(jeton);
       if (!projets) return refuser(reponse, 401, 'authentification_requise');
       const visibles = [...sessions.values()]
         .filter(({ projet }) => projets.has(projet))
@@ -175,7 +194,7 @@ export async function demarrerPontLoopback({ envoyer, ressourcesDemo = new Map()
     if (demarrage || interruption) {
       if (epoque !== active.epoque) return refuser(reponse, 409, 'epoque_invalide');
       const contexte = { projet, session, epoque,
-        autorise: () => droits.get(jeton)?.get(projet) === autorisation && sessions.get(cle) === active };
+        autorise: () => projetsActifs(jeton)?.get(projet) === autorisation && sessions.get(cle) === active };
       if (demarrage) {
         if (Object.keys(corps).length !== 3 || typeof texte !== 'string' || !texte.trim() || texte.length > 2000 ||
             typeof clientId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(clientId)) {
