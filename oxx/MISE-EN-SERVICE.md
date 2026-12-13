@@ -14,7 +14,7 @@ La qualification actuelle de la CLI et du client Windows utilise la connexion lo
 
 La qualification initiale a passé 82 tests, dont 5 sur la passerelle et le contrôle de ses entrées. La suite actuelle passe 94/94. Un essai supplémentaire relie la passerelle au vrai pont OXX et à son authentification. Sur 10 requêtes, le même fil est retrouvé après renouvellement, un jeton Access expiré est refusé et la déconnexion invalide le jeton et le cookie OXX. Les deux services utilisent des ports éphémères locaux et une signature Access synthétique.
 
-Le contrôle automatique de la machine a bloqué le lancement de la passerelle de préparation sur le port 18504. Le frontal HTTPS réel, le téléphone réel et le workflow d’écriture de bout en bout avec Qwen4 restent à qualifier. Le port de service public garde sa route Pi Web et Bonsai. Le Qwen4 de référence tourne toujours.
+Le 14 décembre 2026, Aurélien a démarré la passerelle sur le port 18504 avec PowerShell 7.7.1. Une route de santé a validé le vrai contrôle de signature Cloudflare Access. La route principale d’`agent.aarenas.fr` sert maintenant OXX. Le navigateur authentifié dans Access affiche la connexion OXX. La route des fils exige un compte OXX. Pi Web et Bonsai restent disponibles en secours sur le port 8504, qui est la destination de retour dans le tunnel. Les validations de la connexion OXX via HTTPS, du téléphone, de l’écriture Qwen4 et du redémarrage durable restent ouvertes.
 
 ## Vérification des clients
 
