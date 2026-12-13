@@ -334,7 +334,7 @@ const identifiantLocal = 'compte-local';
 const assertionValide = 'assertion-synthetique';
 const sessionPublique = new URLSearchParams({ projet: a.projet, session: a.session });
 
-async function ouvrirAvecCloudflare(t, { tours, envoyer = assert.fail } = {}) {
+async function ouvrirAvecCloudflare(t, { tours, envoyer = assert.fail, sondeDisponibilite } = {}) {
   const secret = randomBytes(32).toString('base64url');
   const authentification = await creerAuthentification({
     comptes: [{ identifiant: identifiantLocal, secret, projets: [b.projet] }],
@@ -342,7 +342,7 @@ async function ouvrirAvecCloudflare(t, { tours, envoyer = assert.fail } = {}) {
   const identite = { assertion: assertionValide, email: emailPublic, sujet: 'sujet-test', expiration: Date.now() + 60_000 };
   let verifications = 0;
   const pont = await demarrerPontLoopback({
-    envoyer, authentification, origineHttps: originePublique, moteur: 'moteur-test', tours,
+    envoyer, authentification, origineHttps: originePublique, moteur: 'moteur-test', tours, sondeDisponibilite,
     ressourcesDemo: new Map([['/', { type: 'text/html', corps: '<main>OXX</main>' }]]),
     accesCloudflare: {
       async verifier(requete) {
@@ -391,6 +391,34 @@ async function ouvrirAvecCloudflare(t, { tours, envoyer = assert.fail } = {}) {
   return { pont, ouvrirRequete, appeler: (route, options) => ouvrirRequete(route, options).resultat,
     identite, secret, journal, verifications: () => verifications };
 }
+
+test('la disponibilité reste locale et ne communique aucun détail de la sonde', async (t) => {
+  let etat = 'pret';
+  let appels = 0;
+  const { appeler } = await ouvrirAvecCloudflare(t, {
+    sondeDisponibilite() {
+      appels++;
+      if (etat === 'erreur') throw new Error('détail local');
+      return { lecture: true, tours: etat, detail: 'détail local' };
+    },
+  });
+  verifier(await appeler('/disponibilite'), 404, 'route_inconnue');
+  verifier(await appeler('/disponibilite', { publique: false, headers: { Origin: originePublique } }),
+    403, 'origine_interdite');
+  verifier(await appeler('/disponibilite', { publique: false, corps: {} }), 404, 'route_inconnue');
+  assert.equal(appels, 0);
+  for (etat of ['pret', 'occupe', 'indisponible', 'inconnu']) {
+    const { statut, entetes, corps } = await appeler('/disponibilite', { publique: false });
+    assert.equal(statut, 200);
+    assert.equal(entetes['cache-control'], 'no-store');
+    assert.deepEqual(corps, { service: 'oxx', version: 1, lecture: true, tours: etat });
+  }
+  for (etat of ['malforme', 'erreur']) {
+    const { corps } = await appeler('/disponibilite', { publique: false });
+    assert.deepEqual(corps, { service: 'oxx', version: 1, lecture: false, tours: 'inconnu' });
+  }
+  assert.equal(appels, 6);
+});
 
 test('Cloudflare Access exige une origine HTTPS et une authentification locale', async () => {
   const accesCloudflare = { verifier: assert.fail, comptes: [] };

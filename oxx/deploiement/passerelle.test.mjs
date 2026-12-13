@@ -301,24 +301,85 @@ test('refuse avant le relais les hôtes, origines, cibles et jetons invalides', 
   assert.equal(demandesCles, 1);
 });
 
-test('health sonde uniquement la configuration authentifiée, sans transmettre les identifiants', async (t) => {
-  let configuration = { authentification: true };
+test('health dépend de la disponibilité du pont même quand la configuration est authentifiée', async (t) => {
+  const contrat = { service: 'oxx', version: 1 };
+  const reponses = [
+    [200, { ...contrat, lecture: true, tours: 'indisponible' }, 503, 'indisponible', true],
+    [200, { ...contrat, lecture: true, tours: 'pret' }, 200, 'pret', true],
+    [200, { ...contrat, lecture: true, tours: 'occupe' }, 200, 'occupe', true],
+    [200, { ...contrat, lecture: true, tours: 'inconnu' }, 503, 'inconnu', true],
+    [200, { ...contrat, lecture: false, tours: 'pret' }, 503, 'pret', false],
+    [200, { ...contrat, lecture: false, tours: 'occupe' }, 503, 'occupe', false],
+    [200, { ...contrat, lecture: 'true', tours: 'pret' }, 503, 'inconnu', false],
+    [200, { ...contrat, lecture: true, tours: 'autre' }, 503, 'inconnu', false],
+    [200, { lecture: true, tours: 'pret' }, 503, 'inconnu', false],
+    [200, { ...contrat, service: 'autre', lecture: true, tours: 'pret' }, 503, 'inconnu', false],
+    [200, { ...contrat, version: 2, lecture: true, tours: 'pret' }, 503, 'inconnu', false],
+    [200, { ...contrat, lecture: true, tours: 'pret', identifiant: 'prive' }, 503, 'inconnu', false],
+    [200, '{"lecture":', 503, 'inconnu', false],
+    [404, { verdict: 'route_inconnue' }, 503, 'inconnu', false],
+  ];
+  let reponseAmont;
+  const requetes = [];
   const { appeler } = await monter(t, (requete, reponse) => {
-    assert.equal(requete.url, '/configuration');
-    assert.equal(requete.method, 'GET');
-    assert.equal(requete.headers.cookie, undefined);
-    assert.equal(requete.headers.authorization, undefined);
-    reponse.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-    reponse.end(JSON.stringify(configuration));
+    requetes.push(requete);
+    const [statut, corps] = requete.url === '/configuration'
+      ? [200, { authentification: true }]
+      : reponseAmont;
+    reponse.writeHead(statut, { 'content-type': 'application/json; charset=utf-8' });
+    reponse.end(typeof corps === 'string' ? corps : JSON.stringify(corps));
   });
-  const headers = { cookie: 'oxx=actif', authorization: 'Bearer oxx-app' };
-  const pret = await appeler('/health', 'GET', headers);
-  assert.equal(pret.statusCode, 200);
-  assert.equal(await lire(pret), '{"verdict":"pret"}');
-  configuration = { authentification: false };
-  const indisponible = await appeler('/health', 'GET', headers);
-  assert.equal(indisponible.statusCode, 503);
-  assert.equal(await lire(indisponible), '{"verdict":"oxx_indisponible"}');
+  const configuration = await appeler('/configuration');
+  assert.equal(configuration.statusCode, 200);
+  assert.deepEqual(JSON.parse(await lire(configuration)), { authentification: true });
+
+  const host = new URL(origineHttps).host;
+  const access = jeton({ type: 'app', email: 'exemple@example.invalid', sub: 'sujet' });
+  const headers = {
+    host, origin: origineHttps, 'cf-access-jwt-assertion': access,
+    cookie: 'oxx=actif', authorization: 'Bearer oxx-app',
+    'cf-access-client-id': 'client-synthetique', 'cf-access-client-secret': 'secret-synthetique',
+  };
+  for (const [headersRefuses, verdict] of [
+    [{ host, origin: origineHttps }, 'acces_interdit'],
+    [{ ...headers, origin: 'https://autre.exemple.invalid' }, 'origine_interdite'],
+  ]) {
+    const reponse = await appeler('/health', 'GET', headersRefuses);
+    assert.equal(reponse.statusCode, 403);
+    assert.deepEqual(JSON.parse(await lire(reponse)), { verdict });
+  }
+  assert.equal(requetes.length, 1);
+  for (const [statutAmont, corps, statut, verdict, lecture] of reponses) {
+    reponseAmont = [statutAmont, corps];
+    const reponse = await appeler('/health', 'GET', headers);
+    assert.equal(reponse.statusCode, statut);
+    assert.equal(reponse.headers['cache-control'], 'no-store');
+    assert.deepEqual(JSON.parse(await lire(reponse)), { verdict, lecture });
+  }
+  reponseAmont = [200, { ...contrat, lecture: true, tours: 'pret' }];
+  const sansCorps = await appeler('/health', 'HEAD', headers);
+  assert.equal(sansCorps.statusCode, 200);
+  assert.equal(await lire(sansCorps), '');
+
+  assert.equal(requetes.length, reponses.length + 2);
+  for (const requete of requetes.slice(1)) {
+    assert.equal(requete.url, '/disponibilite');
+    assert.equal(requete.method, 'GET');
+    assert.deepEqual(Object.keys(requete.headers).sort(), ['connection', 'host']);
+  }
+});
+
+test('health renvoie un état inconnu après une erreur de transport ou un délai dépassé', async (t) => {
+  let interrompre = true;
+  const { appeler } = await monter(t, (requete) => {
+    if (interrompre) requete.destroy();
+  });
+  for (const couper of [true, false]) {
+    interrompre = couper;
+    const reponse = await appeler('/health');
+    assert.equal(reponse.statusCode, 503);
+    assert.deepEqual(JSON.parse(await lire(reponse)), { verdict: 'inconnu', lecture: false });
+  }
 });
 
 test('flux transmis avant la fin et POST interrompu jamais rejoué', async (t) => {

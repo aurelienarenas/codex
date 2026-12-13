@@ -8,6 +8,7 @@ import { creerVerificationAccess } from '../server/acces-cloudflare.mjs';
 const hote = '127.0.0.1';
 const portAmont = 8507;
 const autoriteAmont = hote + ':' + portAmont;
+const etatsTours = new Set(['pret', 'occupe', 'indisponible', 'inconnu']);
 const entetesDeConnexion = new Set([
   'connection', 'expect', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
@@ -51,28 +52,35 @@ function lireJson(ouvrir, limite) {
   });
 }
 
-function repondre(reponse, statut, verdict) {
+function repondre(reponse, statut, verdict, lecture) {
   reponse.writeHead(statut, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  reponse.end(JSON.stringify({ verdict }));
+  reponse.end(JSON.stringify({ verdict, lecture }));
 }
 
 function appelerOxx(appelerAmont, options, recevoir) {
   return appelerAmont({ hostname: hote, port: portAmont, agent: false, ...options }, recevoir);
 }
 
-async function estPret(appelerAmont = request) {
+async function sonderDisponibilite(appelerAmont = request) {
   try {
-    const configuration = await lireJson((recevoir) => {
+    const disponibilite = await lireJson((recevoir) => {
       const appel = appelerOxx(appelerAmont, {
-        method: 'GET', path: '/configuration', signal: AbortSignal.timeout(3_000),
+        method: 'GET', path: '/disponibilite', signal: AbortSignal.timeout(3_000),
       }, recevoir);
       appel.end();
       return appel;
     }, 4096);
-    return configuration?.authentification === true;
-  } catch {
-    return false;
-  }
+    if (disponibilite?.service === 'oxx' && disponibilite.version === 1 &&
+        typeof disponibilite.lecture === 'boolean' && etatsTours.has(disponibilite.tours) &&
+        Object.keys(disponibilite).length === 4) {
+      return { verdict: disponibilite.tours, lecture: disponibilite.lecture };
+    }
+  } catch {}
+  return { verdict: 'inconnu', lecture: false };
+}
+
+function estDisponible({ verdict, lecture }) {
+  return lecture && (verdict === 'pret' || verdict === 'occupe');
 }
 
 export function creerPasserelle({
@@ -105,8 +113,11 @@ export function creerPasserelle({
     if (reponse.destroyed) return;
     if (requete.url === '/health' && ['GET', 'HEAD'].includes(requete.method)) {
       requete.resume();
-      const pret = await estPret(appelerAmont);
-      if (!reponse.destroyed) repondre(reponse, pret ? 200 : 503, pret ? 'pret' : 'oxx_indisponible');
+      const disponibilite = await sonderDisponibilite(appelerAmont);
+      if (!reponse.destroyed) {
+        const { verdict, lecture } = disponibilite;
+        repondre(reponse, estDisponible(disponibilite) ? 200 : 503, verdict, lecture);
+      }
       return;
     }
 
@@ -165,9 +176,14 @@ async function principal() {
     throw new Error('Port de passerelle invalide.');
   }
   if (positionals.length === 1 && positionals[0] === 'health') {
-    const pret = await estPret();
-    console.log(pret ? 'OXX prêt.' : 'OXX indisponible.');
-    process.exitCode = pret ? 0 : 1;
+    const disponibilite = await sonderDisponibilite();
+    const disponible = estDisponible(disponibilite);
+    if (disponible) {
+      console.log(disponibilite.verdict === 'pret' ? 'OXX prêt.' : 'OXX occupé.');
+    } else {
+      console.log(disponibilite.verdict === 'inconnu' ? 'Disponibilité OXX inconnue.' : 'OXX indisponible.');
+    }
+    process.exitCode = disponible ? 0 : 1;
     return;
   }
   if (positionals.length) throw new Error('Usage : node passerelle.mjs [--port PORT] ou node passerelle.mjs health');

@@ -191,6 +191,29 @@ async function creerBancFinale(t, { admissionPartagee = false } = {}) {
 if (process.argv[2] === '--enfant') {
   await traiterEnfant();
 } else {
+  test('la disponibilité lit les intentions et les admissions sans ouvrir de travail ni changer leur génération', async (t) => {
+    const banc = await creerBancFinale(t, { admissionPartagee: true });
+    const registre = banc.ouvrir();
+    try {
+      const { texte: _, ...identite } = banc.intention;
+      assert.deepEqual(registre.lireDisponibilite(), { motif: undefined, intention: undefined });
+      assert.equal(registre.reserver(banc.intention).verdict, 'reservee');
+      const avant = banc.lireDb((db) => db.prepare('SELECT * FROM admission').get());
+      assert.deepEqual(registre.lireDisponibilite(), {
+        motif: 'travail_ouvert', intention: { ...identite, tour: null },
+      });
+      assert.deepEqual(banc.lireDb((db) => db.prepare('SELECT * FROM admission').get()), avant);
+      banc.lireDb((db) => db.exec("UPDATE admission SET phase = 'drainage'"));
+      assert.equal(registre.lireDisponibilite().motif, 'admissions_fermees');
+      banc.lireDb((db) => {
+        db.exec('BEGIN EXCLUSIVE');
+        try { assert.throws(() => registre.lireDisponibilite(), /locked/u); }
+        finally { db.exec('ROLLBACK'); }
+      });
+      assert.equal(registre.lireDisponibilite().motif, 'admissions_fermees');
+    } finally { registre.fermer(); }
+  });
+
   test('après persistance et avant RPC, la mort du pont conserve le doute sans aucun envoi', async (t) => {
     const banc = await creerBanc(t);
     const resultat = await executer(banc, banc.intention, 'avant-envoi');

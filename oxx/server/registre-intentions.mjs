@@ -148,6 +148,26 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
     return intentionOuverte.get()?.session ?? null;
   }
 
+  function lireDisponibilite() {
+    // Une lecture de santé ne doit pas bloquer le service sur le délai des écritures.
+    db.exec('PRAGMA busy_timeout = 50');
+    try {
+      db.exec('BEGIN');
+      try {
+        const ligne = intentionOuverte.get();
+        const motif = admission?.motifRefus();
+        db.exec('COMMIT');
+        return { motif, intention: ligne && {
+          clientId: ligne.client, session: ligne.session, generation: ligne.generation, tour: ligne.tour,
+        } };
+      } finally {
+        if (db.isTransaction) db.exec('ROLLBACK');
+      }
+    } finally {
+      db.exec('PRAGMA busy_timeout = 5000');
+    }
+  }
+
   function verifierHistorique({ id, turns } = {}) {
     verifierIdentites(id);
     if (!Array.isArray(turns)) return false;
@@ -224,6 +244,6 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
     });
   }
 
-  return { reserver, attesterDepart, attesterFin, lireSessionEnAttente, verifierHistorique,
+  return { reserver, attesterDepart, attesterFin, lireSessionEnAttente, lireDisponibilite, verifierHistorique,
     reconcilier, verifierFinale, fermer: () => db.close() };
 }

@@ -33,6 +33,12 @@ $configurationOxx = Join-Path $env:USERPROFILE '.agent-local/oxx/service.json'
 
 Le contrôle des définitions vérifie un déclencheur à la connexion, des droits limités et une exécution sans limite de durée. Chaque composant doit être transféré et contrôlé séparément. Le test du Planificateur porte sur une action CPU autonome. L’activation de la passerelle publique reste à éprouver avant de fermer son terminal.
 
+## Disponibilité du service
+
+La passerelle consulte la route locale versionnée `/disponibilite`. L’app-server doit répondre en RPC et confirmer que les fils attendus sont chargés. Le moteur doit répondre au catalogue authentifié et annoncer Qwen4. Le registre d’admission est consulté sans prendre de réservation ni réconcilier un tour. La sonde n’envoie aucune génération au moteur.
+
+Sur `/health`, les verdicts `pret` et `occupe` renvoient HTTP 200 quand les journaux sont consultables. `indisponible` et `inconnu` renvoient HTTP 503. Le champ `lecture` signale séparément l’accès aux journaux. Une ancienne version du backend dépourvue du contrat renvoie `inconnu` à travers la nouvelle passerelle. Vérifier les deux composants sur la même révision avant de juger la disponibilité. Une réponse de santé ne réserve pas de GPU.
+
 ## Vérification des clients
 
 Les quatre accès utilisent le même backend, le même moteur et les mêmes droits par projet. Le contrôle final se fait dans un projet de test avec un fil commun. Laisser Pi Web disponible jusqu’à la validation du retour arrière.

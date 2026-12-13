@@ -6,6 +6,7 @@ const hote = '127.0.0.1';
 const tailleMaximale = 16_384;
 const routesDemo = new Set(['/', '/app.mjs', '/style.css', '/configuration']);
 const routesAuth = new Set(['/auth/connexion', '/auth/renouveler', '/auth/deconnexion']);
+const etatsDisponibilite = new Set(['pret', 'occupe', 'indisponible', 'inconnu']);
 const statutConfirmation = {
   envoyee: 200,
   contexte_invalide: 409,
@@ -77,9 +78,12 @@ function indexerComptesCloudflare(comptes) {
 export async function demarrerPontLoopback({
   envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
   authentification, origineHttps, accesCloudflare, moteur,
-  attesterFinalesLocales = false, preuveFinaleDurable = false, port = 0,
+  attesterFinalesLocales = false, preuveFinaleDurable = false, port = 0, sondeDisponibilite,
 } = {}) {
   if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
+  if (sondeDisponibilite !== undefined && typeof sondeDisponibilite !== 'function') {
+    throw new TypeError('Sonde de disponibilité invalide.');
+  }
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new TypeError('Port du pont invalide.');
   const externe = origineHttps && new URL(origineHttps);
   if (externe && (!authentification || externe.protocol !== 'https:' || externe.origin !== origineHttps)) {
@@ -199,6 +203,20 @@ export async function demarrerPontLoopback({
     }
     const cible = new URL(requete.url, origine);
     if (cible.origin !== origine) return refuser(reponse, 400, 'cible_invalide');
+    if (cible.pathname === '/disponibilite') {
+      if (hoteExterne || requete.method !== 'GET' || !sondeDisponibilite ||
+          (origineRecue !== undefined && origineRecue !== origineLocale)) {
+        return refuser(reponse, 404, 'route_inconnue');
+      }
+      let disponibilite;
+      try { disponibilite = await sondeDisponibilite(); }
+      catch {}
+      const { lecture, tours: etat } = disponibilite ?? {};
+      if (typeof lecture !== 'boolean' || !etatsDisponibilite.has(etat)) {
+        return terminer(reponse, 200, { service: 'oxx', version: 1, lecture: false, tours: 'inconnu' });
+      }
+      return terminer(reponse, 200, { service: 'oxx', version: 1, lecture, tours: etat });
+    }
     const identite = publique ? await lireIdentiteCloudflare(requete) : undefined;
     if (publique && !identite) return refuser(reponse, 401, 'authentification_requise');
     const compte = identite && comptesCloudflare.get(identite.email);

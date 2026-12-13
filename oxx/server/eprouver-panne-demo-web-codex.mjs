@@ -57,6 +57,13 @@ async function eprouver({ scenario, message, type, etatActif, etatFinal }) {
     const { sessionJeton, sessions, tours } = await reponseConfig.json();
     assert.equal(tours, true);
     assert.equal(sessions.length, 2);
+    async function lireDisponibilite() {
+      const reponse = await fetch(url + '/disponibilite', { signal: AbortSignal.timeout(4000) });
+      assert.equal(reponse.status, 200);
+      return reponse.json();
+    }
+    const disponibilite = (tours) => ({ service: 'oxx', version: 1, lecture: true, tours });
+    assert.deepEqual(await lireDisponibilite(), disponibilite('pret'));
     async function consulter(session, route, query = {}, corps) {
       const cible = new URL(route, url);
       cible.search = new URLSearchParams({ projet: session.projet, session: session.session, ...query });
@@ -85,6 +92,7 @@ async function eprouver({ scenario, message, type, etatActif, etatFinal }) {
     const ligneAvant = avant.elements.find((e) => e.type === type);
     assert.equal(avant.tourActif?.id, tour);
     assert.equal(ligneAvant.tour, tour);
+    assert.deepEqual(await lireDisponibilite(), disponibilite('occupe'));
     const momentPanne = performance.now();
     processus.stdin.write('panne\n');
 
@@ -93,6 +101,7 @@ async function eprouver({ scenario, message, type, etatActif, etatFinal }) {
       assert.equal(lecture.statut, 200);
       return lecture.corps;
     }, (j) => j.moteurArrete === true);
+    assert.deepEqual(await lireDisponibilite(), disponibilite('indisponible'));
     assert.equal(apres.verdict, 'reprise');
     assert.equal(apres.tourActif, null);
     const ligneApres = apres.elements.find((e) => e.cle === ligneAvant.cle);
@@ -123,7 +132,8 @@ async function eprouver({ scenario, message, type, etatActif, etatFinal }) {
     assert.deepEqual(stable, { statut: 200, corps: { verdict: 'reprise', epoque, curseur: apres.curseur,
       tourActif: null, elements: [], moteurArrete: true } });
     etat = { scenario, etat: ligneApres.etat, refusConfirmation: confirmationTardive?.statut ?? null,
-      refusNouveauTour: verdictArrete.statut, detectionMs, observationMs: 350 };
+      refusNouveauTour: verdictArrete.statut, disponibilite: ['pret', 'occupe', 'indisponible'],
+      detectionMs, observationMs: 350 };
   } finally {
     processus.stdin.end('q\n');
     const tuer = setTimeout(() => processus.kill(), 5000);

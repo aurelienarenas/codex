@@ -21,6 +21,10 @@ function cleValide(cle) {
   return typeof cle === 'string' && cle.length > 0 && !/[^!-~]/u.test(cle);
 }
 
+function moteurIndisponible(message) {
+  return Object.assign(new Error(message), { code: 'moteur_indisponible' });
+}
+
 const typesTexte = new Set([
   'input_text', 'output_text', 'text', 'reasoning_text', 'summary_text', 'refusal', 'encrypted_content',
 ]);
@@ -106,16 +110,18 @@ export async function verifierMoteurQwenLabo({
         method: 'GET', headers: { Accept: 'application/json', Authorization: 'Bearer ' + cle },
         signal, redirect: 'error',
       });
-    } catch {
-      throw new Error(`Moteur Qwen4 ${usage} inaccessible sur ${new URL(adresse).host}.`);
+    } catch (erreur) {
+      const message = `Moteur Qwen4 ${usage} inaccessible sur ${new URL(adresse).host}.`;
+      if (erreur?.code === 'ECONNREFUSED') throw moteurIndisponible(message);
+      throw new Error(message);
     }
     if (reponse?.redirected || (reponse?.status >= 300 && reponse.status < 400)) {
       throw new Error(`Redirection refusée pour le catalogue Qwen4 ${usage}.`);
     }
     if (reponse?.status === 401 || reponse?.status === 403) {
-      throw new Error(`Le moteur Qwen4 ${usage} a refusé la clé ${nomCle}.`);
+      throw moteurIndisponible(`Le moteur Qwen4 ${usage} a refusé la clé ${nomCle}.`);
     }
-    if (reponse?.status !== 200) throw new Error(`Catalogue Qwen4 ${usage} indisponible.`);
+    if (reponse?.status !== 200) throw moteurIndisponible(`Catalogue Qwen4 ${usage} indisponible.`);
 
     let catalogue;
     try {
@@ -128,7 +134,7 @@ export async function verifierMoteurQwenLabo({
       throw new Error(`Format du catalogue Qwen4 ${usage} invalide.`);
     }
     if (!catalogue.data.some(({ id }) => id === MODELE_QWEN_LABO)) {
-      throw new Error(`Le catalogue ${usage} ne contient pas le modèle ${MODELE_QWEN_LABO}.`);
+      throw moteurIndisponible(`Le catalogue ${usage} ne contient pas le modèle ${MODELE_QWEN_LABO}.`);
     }
     return MODELE_QWEN_LABO;
   } catch (erreur) {
@@ -141,7 +147,7 @@ export async function verifierMoteurQwenLabo({
 
 export async function demarrerRelaisQwenLabo({
   production = false, env = process.env, cleMoteur, cleApp,
-  ouvrirRequete = request, delaiInactiviteMs = delaiMaxInactiviteMs,
+  ouvrirRequete = request, lireCatalogueMoteur = requeteDirecte, delaiInactiviteMs = delaiMaxInactiviteMs,
 }) {
   const { adresse, nomCle, usage } = choisirMoteur(production);
   const cle = production === true ? env[nomCle] : cleMoteur;
@@ -227,6 +233,10 @@ export async function demarrerRelaisQwenLabo({
   let fermeture;
   return {
     url: 'http://127.0.0.1:' + serveur.address().port,
+    async verifierMoteur(delaiMs) {
+      if (fermeture) throw moteurIndisponible('Relais Qwen4 fermé.');
+      return verifierMoteurQwenLabo({ production, env: { [nomCle]: cle }, delaiMs, fetchImpl: lireCatalogueMoteur });
+    },
     fermer() {
       fermeture ??= new Promise((ok, echec) => serveur.close((erreur) => erreur ? echec(erreur) : ok()));
       serveur.closeAllConnections();

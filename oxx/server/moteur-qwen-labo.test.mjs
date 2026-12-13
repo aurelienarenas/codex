@@ -112,6 +112,37 @@ test('le même délai borne la requête et la lecture du catalogue', async () =>
 const cleApp = 'cle-factice-app-server';
 const corpsValide = JSON.stringify({ model: MODELE_QWEN_LABO, stream: true, input: 'Test' });
 
+test('la méthode de contrôle du relais conserve la clé capturée et appelle uniquement le catalogue', async (t) => {
+  const appels = [];
+  const moteur = createServer((req, res) => {
+    appels.push({ method: req.method, url: req.url, autorisation: req.headers.authorization });
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ object: 'list', data: [{ id: MODELE_QWEN_LABO }] }));
+  });
+  const pret = once(moteur, 'listening');
+  moteur.listen(0, '127.0.0.1');
+  await pret;
+  t.after(() => {
+    moteur.closeAllConnections();
+    return new Promise((ok) => moteur.close(ok));
+  });
+  const environnement = { ...envProd };
+  const relais = await demarrerRelaisQwenLabo({
+    production: true, env: environnement, cleApp,
+    lireCatalogueMoteur(url, options) {
+      assert.equal(url, 'http://127.0.0.1:8081/v1/models');
+      return fetch('http://127.0.0.1:' + moteur.address().port + '/v1/models', options);
+    },
+  });
+  t.after(() => relais.fermer());
+  delete environnement.COREX_PROD_API_KEY;
+  assert.equal(await fetch(relais.url + '/v1/models').then((reponse) => reponse.status), 404);
+  assert.equal(await relais.verifierMoteur(1200), MODELE_QWEN_LABO);
+  await relais.fermer();
+  await assert.rejects(relais.verifierMoteur(1200), { code: 'moteur_indisponible' });
+  assert.deepEqual(appels, [{ method: 'GET', url: '/v1/models', autorisation: 'Bearer ' + cleProd }]);
+});
+
 async function ouvrirRelais(t, traiter, optionsRelais = {}) {
   const moteur = createServer(traiter);
   const pret = once(moteur, 'listening');

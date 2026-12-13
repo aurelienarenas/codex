@@ -72,6 +72,7 @@ if (registrePartage) {
 
 const modele = 'qwen4-35b-a3b';
 const cleSimulateur = randomUUID();
+const delaiSondeMs = 1200;
 const consigneArret = 'attends une interruption';
 const demande = { id: 'remise', header: 'Remise', question: 'Valider cette remise simulée ?', options: [
   { label: 'Confirmer', description: 'Clôturer la remise fictive.' },
@@ -108,6 +109,12 @@ function emettre(res, numero, item, texte, attendre) {
 const mock = createServer(async (req, res) => {
   const demandeActive = actif;
   try {
+    if (req.method === 'GET' && req.url === '/v1/models' &&
+        req.headers.authorization === 'Bearer ' + cleSimulateur) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+        .end(JSON.stringify({ object: 'list', data: [{ id: modele }] }));
+      return;
+    }
     if (req.method !== 'POST' || req.url !== '/v1/responses' ||
         req.headers.authorization !== 'Bearer ' + cleSimulateur) { res.writeHead(404).end(); return; }
     let brut = '';
@@ -195,7 +202,7 @@ function envoyer(trame) {
     enfant.stdin.write(JSON.stringify(trame) + '\n', (erreur) => erreur ? echec(erreur) : ok()));
 }
 
-function appeler(method, params) {
+function appeler(method, params, delaiMs = 5000) {
   return new Promise((ok, echec) => {
     const id = ++rpcId;
     const avecDefaut = perteDemarrage && !defautDemarrage && method === 'turn/start';
@@ -206,7 +213,7 @@ function appeler(method, params) {
     const delai = setTimeout(() => {
       pactes.delete(id);
       echec(new Error('Délai JSON-RPC écoulé.'));
-    }, avecDefaut ? 800 : 5000);
+    }, avecDefaut ? 800 : delaiMs);
     const refuser = (erreur) => { pactes.delete(id); clearTimeout(delai); echec(erreur); };
     pactes.set(id, { recevoir: (message) => { clearTimeout(delai); ok(message); }, refuser });
     try { envoyer({ id, method, params }).catch(refuser); }
@@ -327,6 +334,38 @@ function reconcilierIntention() {
   return reconciliation;
 }
 
+async function verifierFilsCharges(sessions) {
+  try {
+    const { error, result } = await appeler('thread/loaded/list', {}, delaiSondeMs);
+    if (error || !Array.isArray(result?.data) || !result.data.every((id) => typeof id === 'string')) return null;
+    if (sessions.every(({ session }) => result.data.includes(session))) return true;
+    return result.nextCursor === null ? false : null;
+  } catch { return null; }
+}
+
+async function verifierMoteur(urlMoteur) {
+  try {
+    if (relaisQwen) {
+      await relaisQwen.verifierMoteur(delaiSondeMs);
+      return true;
+    }
+    if (!mock.listening) return false;
+    const reponse = await fetch(urlMoteur + '/v1/models', {
+      headers: { Authorization: 'Bearer ' + cleSimulateur }, redirect: 'error',
+      signal: AbortSignal.timeout(delaiSondeMs),
+    });
+    if (reponse.status !== 200) {
+      await reponse.body?.cancel();
+      return false;
+    }
+    const catalogue = await reponse.json();
+    if (catalogue?.object !== 'list' || !Array.isArray(catalogue.data)) return null;
+    return catalogue.data.some((entree) => entree?.id === modele);
+  } catch (erreur) {
+    return erreur?.code === 'moteur_indisponible' || erreur?.cause?.code === 'ECONNREFUSED' ? false : null;
+  }
+}
+
 async function fermer() {
   if (arret) return arret;
   ferme = true;
@@ -376,10 +415,10 @@ try {
   const url = (serveur) => 'http://127.0.0.1:' + serveur.address().port;
   let urlMoteur = moteurLocal ? undefined : url(mock);
   if (moteurLocal) {
-    const { verifierMoteurQwenLabo, demarrerRelaisQwenLabo } = await import('./moteur-qwen-labo.mjs');
-    await verifierMoteurQwenLabo({ production: service });
+    const { demarrerRelaisQwenLabo } = await import('./moteur-qwen-labo.mjs');
     relaisQwen = await demarrerRelaisQwenLabo({ cleMoteur: service ? undefined : process.env.COREX_LAB_API_KEY,
       cleApp: cleSimulateur, production: service });
+    await relaisQwen.verifierMoteur();
     urlMoteur = relaisQwen.url;
     delete process.env.COREX_LAB_API_KEY;
     delete process.env.COREX_PROD_API_KEY;
@@ -464,6 +503,39 @@ try {
   const sessionJeton = laboAuthentifie ? undefined : randomUUID();
   const ressourcesDemo = await chargerRessourcesWeb(laboAuthentifie ? undefined : { sessions, sessionJeton, tours: true });
   let reouverture = false;
+  let controleDisponibilite;
+
+  async function lireDisponibilite() {
+    const etat = (tours) => ({ lecture: !ferme && sessions.every(({ session }) => journaux.has(session)), tours });
+    const pontIndisponible = () => ferme || moteurArrete || reouverture || !enfant?.stdin.writable;
+    if (pontIndisponible()) return etat('indisponible');
+    const courant = registre;
+    const generation = generationMoteur;
+    const [fils, moteur] = await Promise.all([verifierFilsCharges(sessions), verifierMoteur(urlMoteur)]);
+    if (pontIndisponible() || fils === false || moteur === false) return etat('indisponible');
+    if (courant !== registre || generation !== generationMoteur) return etat('inconnu');
+
+    let admission;
+    try { admission = courant.lireDisponibilite(); }
+    catch { return etat('inconnu'); }
+    const { motif, intention } = admission;
+    if (motif === 'admissions_fermees') return etat('indisponible');
+    if (fils !== true || moteur !== true) return etat('inconnu');
+    if (intention || actif) {
+      if (registrePartage && motif !== 'travail_ouvert') return etat('inconnu');
+      const tourActif = actif?.tour && !actif.finObservee && intention &&
+        intention.clientId === actif.clientId && intention.session === actif.session &&
+        intention.generation === generation && (!intention.tour || intention.tour === actif.tour);
+      return etat(tourActif ? 'occupe' : 'inconnu');
+    }
+    return etat(motif === 'travail_ouvert' ? 'occupe' : 'pret');
+  }
+
+  function sonderDisponibilite() {
+    controleDisponibilite ??= lireDisponibilite().finally(() => { controleDisponibilite = undefined; });
+    return controleDisponibilite;
+  }
+
   const tours = {
     async demarrer({ projet, session, autorise }, { texte, clientId }) {
       if (moteurArrete || ferme) return reponse(503, 'moteur_arrete');
@@ -519,7 +591,7 @@ try {
   };
   async function ouvrirPont() {
     pont = await demarrerPontLoopback({
-      ressourcesDemo, authentification, accesCloudflare, tours,
+      ressourcesDemo, authentification, accesCloudflare, tours, sondeDisponibilite: sonderDisponibilite,
       moteur: service ? 'Qwen4' : qwenLabo ? 'Qwen4 · labo' : undefined,
       attesterFinalesLocales: preuveFinaleDurable, preuveFinaleDurable, port: service ? 8507 : 0,
       origineHttps: laboAuthentifie ? process.env.OXX_ORIGINE_HTTPS : undefined,
