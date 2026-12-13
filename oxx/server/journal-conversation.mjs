@@ -1,0 +1,199 @@
+const statutsTerminaux = new Set(['completed', 'interrupted', 'failed']);
+const outilsVisibles = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall']);
+
+function identite(...parts) {
+  return JSON.stringify(parts);
+}
+
+function identiteRpc(id) {
+  return typeof id === 'string' || Number.isSafeInteger(id);
+}
+
+function questionsAChoix(questions) {
+  if (!Array.isArray(questions) || !questions.length ||
+      new Set(questions.map((q) => q?.id)).size !== questions.length) return null;
+  for (const q of questions) {
+    if (!q || typeof q.id !== 'string' || typeof q.question !== 'string' || q.isSecret ||
+        !Array.isArray(q.options) || !q.options.length ||
+        q.options.some((o) => typeof o?.label !== 'string' || !o.label.trim()) ||
+        new Set(q.options.map((o) => o.label.normalize('NFKC').trim())).size !== q.options.length) return null;
+  }
+  return questions.map(({ id, header, question, options }) => ({ id, header, question,
+    options: options.map(({ label, description }) => ({ label, description })) }));
+}
+
+// Une instance représente une session du pont et une seule incarnation de l’app-server.
+export function creerJournalConversation(session, epoque, profondeur = 512) {
+  if (typeof session !== 'string' || !session || typeof epoque !== 'string' || !epoque ||
+      !Number.isSafeInteger(profondeur) || profondeur < 1) {
+    throw new TypeError('Session, époque et profondeur positive requises.');
+  }
+  const lignes = new Map();
+  const toursClos = new Set();
+  const demandes = new Map();
+  const historique = [];
+  let curseur = 0;
+  let ferme = false;
+  let tourActif = null;
+  let moteurArrete = false;
+  let historiqueReconstruit = false;
+
+  function publier(cle, ligne) {
+    const position = lignes.get(cle)?.position ?? curseur + 1;
+    const version = { ...ligne, cle, position, revision: ++curseur };
+    lignes.set(cle, version);
+    historique.push(version);
+    if (historique.length > profondeur) historique.shift();
+  }
+
+  function noterItem(tour, item, termine, heure, recapitulatif = false) {
+    if (typeof item?.id !== 'string') return;
+    const cle = identite(tour, item.id);
+    const ancienne = lignes.get(cle);
+    if (ancienne?.etat === 'termine' && !recapitulatif) return;
+    const ligne = { tour, heure: ancienne?.heure ?? heure, etat: termine ? 'termine' : 'en_cours' };
+    if (item.type === 'agentMessage' || item.type === 'userMessage') {
+      const texte = item.type === 'agentMessage' ? item.text : item.content
+        ?.filter(({ type }) => type === 'text').map(({ text }) => text).join('\n');
+      if (recapitulatif && ancienne?.etat === 'termine' && typeof texte !== 'string') return;
+      const clientId = typeof item.clientId === 'string' ? item.clientId : ancienne?.clientId;
+      publier(cle, { ...ligne, type: item.type, texte: typeof texte === 'string' ? texte : ancienne?.texte ?? '',
+        ...(item.type === 'userMessage' && clientId ? { clientId } : {}),
+        phase: item.phase ?? ancienne?.phase ?? null,
+        etat: item.type === 'agentMessage' && termine && typeof texte !== 'string' ? 'partiel' : ligne.etat });
+    } else if (outilsVisibles.has(item.type)) {
+      publier(cle, { ...ligne, type: item.type, titre: item.command ?? item.tool ?? ancienne?.titre ?? item.type,
+        texte: item.aggregatedOutput ?? ancienne?.texte ?? '', code: item.exitCode ?? null });
+    }
+  }
+
+  function recevoir({ method, params, id, emittedAtMs } = {}, source) {
+    if (ferme || source !== epoque || params?.threadId !== session) return;
+    const tour = params.turnId ?? params.turn?.id;
+    if (method === 'serverRequest/resolved') {
+      if (!identiteRpc(params.requestId)) return;
+      if (!demandes.has(params.requestId)) demandes.set(params.requestId, null);
+      const cle = demandes.get(params.requestId);
+      const ligne = lignes.get(cle);
+      if (ligne && ['attente', 'envoi', 'envoi_incertain'].includes(ligne.etat)) {
+        publier(cle, { ...ligne, etat: 'resolue' });
+      }
+      return;
+    }
+    if (typeof tour !== 'string' || toursClos.has(tour)) return;
+    const heure = params.startedAtMs ?? emittedAtMs ?? null;
+    if (method === 'turn/started') {
+      tourActif = { id: tour, statut: 'en_cours' };
+    } else if (method === 'item/started' || method === 'item/completed') {
+      noterItem(tour, params.item, method === 'item/completed', heure);
+    } else if (method === 'item/agentMessage/delta' || method === 'item/commandExecution/outputDelta') {
+      const cle = identite(tour, params.itemId);
+      const ancienne = lignes.get(cle);
+      if (typeof params.itemId !== 'string' || typeof params.delta !== 'string' || ancienne?.etat === 'termine') return;
+      const type = method === 'item/agentMessage/delta' ? 'agentMessage' : 'commandExecution';
+      publier(cle, { ...(ancienne ?? { type, tour, heure, etat: 'en_cours' }),
+        texte: (ancienne?.texte ?? '') + params.delta });
+    } else if (method === 'item/tool/requestUserInput') {
+      if (!identiteRpc(id)) return;
+      const questions = questionsAChoix(params.questions);
+      if (demandes.has(id)) {
+        const cle = demandes.get(id);
+        const ancienne = lignes.get(cle);
+        if (ancienne?.etat === 'attente' &&
+            (ancienne.tour !== tour || JSON.stringify(ancienne.questions) !== JSON.stringify(questions))) {
+          publier(cle, { ...ancienne, etat: 'expiree' });
+        }
+        return;
+      }
+      if (!questions) return;
+      const cle = identite('confirmation', id);
+      demandes.set(id, cle);
+      publier(cle, { tour, heure, type: 'confirmation', id, questions, etat: 'attente' });
+    } else if (method === 'turn/completed' && statutsTerminaux.has(params.turn?.status)) {
+      toursClos.add(tour);
+      if (tourActif?.id === tour) tourActif = null;
+      if (params.turn.status === 'completed') {
+        for (const item of params.turn.items ?? []) noterItem(tour, item, true, heure, true);
+      }
+      for (const [cle, ligne] of lignes) {
+        if (ligne.tour !== tour) continue;
+        const etat = ['termine', 'resolue'].includes(ligne.etat) ? ligne.etat :
+          ligne.type === 'confirmation' ? 'expiree' :
+            params.turn.status === 'completed' ? 'partiel' : params.turn.status;
+        const finaleAttestee = ligne.type === 'agentMessage' && ligne.phase === 'final_answer' &&
+          etat === 'termine' && params.turn.status === 'completed' && ligne.texte.length > 0;
+        publier(cle, { ...ligne, etat, statutTour: params.turn.status, finaleAttestee });
+      }
+    }
+  }
+
+  function lire({ session: vue, epoque: source, apres } = {}) {
+    if (vue !== session) return { verdict: 'session_invalide' };
+    const reprendre = source === epoque && Number.isSafeInteger(apres) &&
+      apres >= (historique[0]?.revision ?? 1) - 1 && apres <= curseur;
+    const elements = reprendre ? historique.filter((ligne) => ligne.revision > apres) : [...lignes.values()];
+    return structuredClone({ verdict: reprendre ? 'reprise' : 'instantane', epoque, curseur, tourActif, elements,
+      ...(moteurArrete ? { moteurArrete } : {}),
+      ...(historiqueReconstruit ? { historiqueReconstruit } : {}) });
+  }
+
+  function restaurer({ id, tours } = {}) {
+    if (ferme || tourActif || curseur || toursClos.size || demandes.size || historiqueReconstruit ||
+        id !== session || !Array.isArray(tours) ||
+        new Set(tours.map((tour) => tour?.id)).size !== tours.length ||
+        tours.some((tour) => typeof tour?.id !== 'string' || !statutsTerminaux.has(tour.status) ||
+          tour.itemsView !== 'full' || !Array.isArray(tour.items))) {
+      throw new Error('Un journal vierge et les tours terminés complets de sa session sont requis.');
+    }
+    for (const tour of tours) {
+      for (const item of tour.items) {
+        const heure = item?.startedAtMs ?? (Number.isFinite(tour.startedAt) ? tour.startedAt * 1000 : null);
+        const termine = tour.status === 'completed' || item?.type === 'userMessage' ||
+          Number.isFinite(item?.completedAtMs);
+        noterItem(tour.id, item, termine, heure);
+      }
+      recevoir({ method: 'turn/completed', params: { threadId: session, turn: { ...tour, items: [] } } }, epoque);
+    }
+    historiqueReconstruit = true;
+  }
+
+  async function repondre({ session: vue, epoque: source, tour, id, choix } = {}, envoyer) {
+    if (ferme || vue !== session || source !== epoque) return { verdict: 'contexte_invalide' };
+    if (typeof envoyer !== 'function') throw new TypeError('Transport de réponse requis.');
+    const cle = demandes.get(id);
+    const ligne = lignes.get(cle);
+    if (!ligne || ligne.tour !== tour || ligne.etat !== 'attente') return { verdict: 'demande_indisponible' };
+    if (!choix || typeof choix !== 'object' || Array.isArray(choix) || Object.keys(choix).length !== ligne.questions.length ||
+        ligne.questions.some((q) => !Object.hasOwn(choix, q.id) || !q.options.some((o) => o.label === choix[q.id]))) {
+      return { verdict: 'choix_invalide' };
+    }
+    const answers = Object.fromEntries(ligne.questions.map(({ id: question }) =>
+      [question, { answers: [choix[question]] }]));
+    publier(cle, { ...ligne, etat: 'envoi' });
+    try { await envoyer({ id, result: { answers } }); }
+    catch {
+      const etat = lignes.get(cle);
+      if (etat.etat === 'envoi') publier(cle, { ...etat, etat: 'envoi_incertain' });
+      return { verdict: 'envoi_incertain' };
+    }
+    return { verdict: 'envoyee' };
+  }
+
+  function clore({ moteurArrete: panne = false } = {}) {
+    if (ferme) return;
+    ferme = true;
+    moteurArrete = panne;
+    const tourInterrompu = tourActif?.id;
+    tourActif = null;
+    for (const [cle, ligne] of lignes) {
+      if (ligne.type === 'confirmation' && ['attente', 'envoi', 'envoi_incertain'].includes(ligne.etat)) {
+        const statutTour = panne && ligne.tour === tourInterrompu ? 'interrupted' : ligne.statutTour;
+        publier(cle, { ...ligne, etat: 'expiree', ...(statutTour ? { statutTour } : {}) });
+      } else if (panne && ligne.tour === tourInterrompu && ligne.etat === 'en_cours') {
+        publier(cle, { ...ligne, etat: 'interrupted', statutTour: 'interrupted' });
+      }
+    }
+  }
+
+  return { recevoir, lire, repondre, clore, restaurer };
+}

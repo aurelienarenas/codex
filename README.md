@@ -1,3 +1,9 @@
+# OXX Codex
+
+OXX Codex est un projet indépendant pour utiliser Codex avec un moteur local. Le dossier [OXX](oxx/README.md) regroupe la CLI, l’interface Web responsive et le client Windows. La branche OXX part de Codex 0.174.0. Les instructions ci-dessous documentent le projet amont d’OpenAI.
+
+---
+
 <p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
 <p align="center">
   <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />

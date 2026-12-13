@@ -1,0 +1,224 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { creerJournalConversation } from './journal-conversation.mjs';
+
+const hote = '127.0.0.1';
+const tailleMaximale = 16_384;
+const routesDemo = new Set(['/', '/app.mjs', '/style.css', '/configuration']);
+const statutConfirmation = {
+  envoyee: 200,
+  contexte_invalide: 409,
+  demande_indisponible: 409,
+  choix_invalide: 400,
+  envoi_incertain: 502,
+};
+
+function terminer(reponse, statut, corps) {
+  reponse.writeHead(statut, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  reponse.end(JSON.stringify(corps));
+}
+
+function refuser(reponse, statut, verdict) {
+  terminer(reponse, statut, { verdict });
+}
+
+async function lireJson(requete, reponse) {
+  if (requete.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    refuser(reponse, 415, 'type_invalide');
+    return;
+  }
+
+  let taille = 0;
+  const morceaux = [];
+  for await (const morceau of requete.iterator({ destroyOnReturn: false })) {
+    taille += morceau.length;
+    if (taille > tailleMaximale) {
+      requete.resume();
+      refuser(reponse, 413, 'corps_trop_grand');
+      return;
+    }
+    morceaux.push(morceau);
+  }
+
+  try {
+    const corps = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(morceaux)));
+    if (corps && typeof corps === 'object' && !Array.isArray(corps)) return corps;
+  } catch {
+  }
+  refuser(reponse, 400, 'corps_invalide');
+}
+
+function cleSession(projet, session) {
+  return JSON.stringify([projet, session]);
+}
+
+export async function demarrerPontLoopback({ envoyer, ressourcesDemo = new Map(), tours } = {}) {
+  if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
+  const droits = new Map();
+  const sessions = new Map();
+  let fermeture;
+
+  function autoriser({ jeton, projet }) {
+    if (fermeture) throw new Error('Pont fermé.');
+    if (typeof jeton !== 'string' || !/^[A-Za-z0-9._~-]+$/.test(jeton) || typeof projet !== 'string' || !projet) {
+      throw new TypeError('Jeton et projet requis.');
+    }
+    if (!droits.has(jeton)) droits.set(jeton, new Map());
+    const projets = droits.get(jeton);
+    if (!projets.has(projet)) projets.set(projet, Symbol());
+  }
+
+  function revoquer({ jeton, projet }) {
+    const projets = droits.get(jeton);
+    projets?.delete(projet);
+    if (projets?.size === 0) droits.delete(jeton);
+  }
+
+  function ouvrirSession({ projet, session, titre, epoque, profondeur }) {
+    if (fermeture) throw new Error('Pont fermé.');
+    if (typeof projet !== 'string' || !projet) throw new TypeError('Projet requis.');
+    const cle = cleSession(projet, session);
+    const ancienne = sessions.get(cle);
+    const epoques = ancienne?.epoques ?? new Set();
+    if (epoques.has(epoque)) throw new Error('Époque déjà utilisée pour cette session.');
+    const journal = creerJournalConversation(session, epoque, profondeur);
+    ancienne?.journal.clore();
+    epoques.add(epoque);
+    sessions.set(cle, { projet, session, titre, journal, epoques, epoque });
+    return journal;
+  }
+
+  function verifierDroits(reponse, jeton, projet) {
+    const projets = droits.get(jeton);
+    if (!projets) {
+      refuser(reponse, 401, 'authentification_requise');
+      return false;
+    }
+    if (!projets.has(projet)) {
+      refuser(reponse, 403, 'projet_interdit');
+      return false;
+    }
+    return projets.get(projet);
+  }
+
+  async function traiter(requete, reponse) {
+    const autorite = `${hote}:${serveur.address().port}`;
+    const origine = `http://${autorite}`;
+    if (requete.headers.host !== autorite ||
+        (requete.headers.origin !== undefined && requete.headers.origin !== origine)) {
+      return refuser(reponse, 403, 'origine_interdite');
+    }
+    if (!requete.url.startsWith('/') || requete.url.startsWith('//')) {
+      return refuser(reponse, 400, 'cible_invalide');
+    }
+    const cible = new URL(requete.url, origine);
+    if (cible.origin !== origine) return refuser(reponse, 400, 'cible_invalide');
+    const ressource = requete.method === 'GET' && routesDemo.has(cible.pathname) && ressourcesDemo.get(cible.pathname);
+    if (ressource) {
+      reponse.writeHead(200, {
+        'Content-Type': ressource.type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; "
+          + "connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'",
+      });
+      reponse.end(ressource.corps);
+      return;
+    }
+    const jeton = /^Bearer ([A-Za-z0-9._~-]+)$/i.exec(requete.headers.authorization ?? '')?.[1];
+    if (requete.method === 'GET' && cible.pathname === '/sessions') {
+      const projets = droits.get(jeton);
+      if (!projets) return refuser(reponse, 401, 'authentification_requise');
+      const visibles = [...sessions.values()]
+        .filter(({ projet }) => projets.has(projet))
+        .map(({ projet, session, titre }) => ({ projet, session, titre: titre ?? session }));
+      return terminer(reponse, 200, { sessions: visibles });
+    }
+    const lecture = requete.method === 'GET' && cible.pathname === '/journal';
+    const confirmation = requete.method === 'POST' && cible.pathname === '/confirmation';
+    const demarrage = tours && requete.method === 'POST' && cible.pathname === '/tour/demarrer';
+    const interruption = tours && requete.method === 'POST' && cible.pathname === '/tour/interrompre';
+    if (!lecture && !confirmation && !demarrage && !interruption) return refuser(reponse, 404, 'route_inconnue');
+
+    const parametres = cible.searchParams;
+    const projet = parametres.get('projet');
+    const session = parametres.get('session');
+    if (!projet || !session || parametres.getAll('projet').length !== 1 ||
+        parametres.getAll('session').length !== 1) {
+      return refuser(reponse, 400, 'cible_invalide');
+    }
+    const autorisation = verifierDroits(reponse, jeton, projet);
+    if (!autorisation) return;
+
+    const cle = cleSession(projet, session);
+    if (lecture) {
+      const active = sessions.get(cle);
+      if (!active) return refuser(reponse, 404, 'session_inconnue');
+      const apres = parametres.get('apres');
+      const position = /^\d+$/.test(apres ?? '') ? Number(apres) : undefined;
+      return terminer(reponse, 200, active.journal.lire({ session, epoque: parametres.get('epoque'), apres: position }));
+    }
+
+    if (requete.headers.expect?.toLowerCase() === '100-continue') reponse.writeContinue();
+    const corps = await lireJson(requete, reponse);
+    if (!corps) return;
+    const autorisationActuelle = verifierDroits(reponse, jeton, projet);
+    if (!autorisationActuelle) return;
+    if (autorisationActuelle !== autorisation) {
+      return refuser(reponse, 409, 'autorisation_modifiee');
+    }
+    const active = sessions.get(cle);
+    if (!active) return refuser(reponse, 404, 'session_inconnue');
+    const { epoque, tour, id, choix, texte, clientId } = corps;
+    if (typeof epoque !== 'string') return refuser(reponse, 400, 'corps_invalide');
+    if (demarrage || interruption) {
+      if (epoque !== active.epoque) return refuser(reponse, 409, 'epoque_invalide');
+      const contexte = { projet, session, epoque,
+        autorise: () => droits.get(jeton)?.get(projet) === autorisation && sessions.get(cle) === active };
+      if (demarrage) {
+        if (Object.keys(corps).length !== 3 || typeof texte !== 'string' || !texte.trim() || texte.length > 2000 ||
+            typeof clientId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(clientId)) {
+          return refuser(reponse, 400, 'corps_invalide');
+        }
+        const resultat = await tours.demarrer(contexte, { texte: texte.trim(), clientId });
+        return terminer(reponse, resultat.statut, resultat.corps);
+      }
+      if (Object.keys(corps).length !== 2 || typeof tour !== 'string') return refuser(reponse, 400, 'corps_invalide');
+      const resultat = await tours.interrompre(contexte, tour);
+      return terminer(reponse, resultat.statut, resultat.corps);
+    }
+    if (typeof tour !== 'string' || !(typeof id === 'string' || Number.isSafeInteger(id)) ||
+        Object.keys(corps).length !== 4 || !Object.hasOwn(corps, 'choix')) {
+      return refuser(reponse, 400, 'corps_invalide');
+    }
+    const resultat = await active.journal.repondre({ session, epoque, tour, id, choix },
+      (trame) => envoyer({ projet, session, epoque, tour }, trame));
+    terminer(reponse, statutConfirmation[resultat.verdict], resultat);
+  }
+
+  function traiterHttp(requete, reponse) {
+    traiter(requete, reponse).catch(() => {
+      if (reponse.destroyed) return;
+      if (reponse.headersSent) reponse.destroy();
+      else refuser(reponse, 500, 'erreur_interne');
+    });
+  }
+  const serveur = createServer(traiterHttp);
+  serveur.on('checkContinue', traiterHttp);
+  serveur.listen({ host: hote, port: 0 });
+  await once(serveur, 'listening');
+
+  function fermer() {
+    if (fermeture) return fermeture;
+    droits.clear();
+    for (const { journal } of sessions.values()) journal.clore();
+    fermeture = new Promise((resolve, reject) => {
+      serveur.close((erreur) => erreur ? reject(erreur) : resolve());
+      serveur.closeAllConnections();
+    });
+    return fermeture;
+  }
+
+  return { url: `http://${hote}:${serveur.address().port}`, autoriser, revoquer, ouvrirSession, fermer };
+}

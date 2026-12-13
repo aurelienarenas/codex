@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { request } from 'node:http';
+import { test } from 'node:test';
+import { demarrerPontLoopback } from './pont-loopback.mjs';
+
+const a = { projet: 'projet-A', session: 'session-A', epoque: 'app-1' };
+const b = { projet: 'projet-B', session: 'session-B', epoque: 'app-1' };
+const confirmation = { epoque: a.epoque, tour: 'tour-1', id: 0, choix: { remise: 'Annuler' } };
+const jetonA = 'jeton-synthetique-A';
+const jetonB = 'jeton-synthetique-B';
+
+function client(url, jeton) {
+  async function appeler(route, { projet, session }, { query, ...options } = {}) {
+    const cible = new URL(route, url);
+    cible.search = new URLSearchParams({ projet, session, ...query });
+    const headers = new Headers(options.headers);
+    if (jeton) headers.set('Authorization', `Bearer ${jeton}`);
+    const reponse = await fetch(cible, { signal: AbortSignal.timeout(5_000), ...options, headers });
+    return { statut: reponse.status, entetes: reponse.headers, corps: await reponse.json() };
+  }
+
+  return {
+    lire: (session, query) => appeler('/journal', session, { query }),
+    repondre: (session, corps) => appeler('/confirmation', session, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(corps),
+    }),
+    appeler,
+  };
+}
+
+function demander(journal, { session, epoque }, titre = 'Effectuer la remise fictive ?') {
+  journal.recevoir({
+    method: 'item/tool/requestUserInput', id: confirmation.id,
+    params: {
+      threadId: session, turnId: confirmation.tour,
+      questions: [{ id: 'remise', question: titre, options: [{ label: 'Oui' }, { label: 'Annuler' }] }],
+    },
+  }, epoque);
+}
+
+function verifier({ statut, corps }, statutAttendu, verdictAttendu) {
+  assert.equal(statut, statutAttendu);
+  assert.deepEqual(corps, { verdict: verdictAttendu });
+}
+
+test('deux clients HTTP sont isolés par projet et une révocation invalide une lecture antérieure', async (t) => {
+  const envois = [];
+  const pont = await demarrerPontLoopback({ envoyer: (...args) => envois.push(args) });
+  t.after(() => pont.fermer());
+  assert.equal(new URL(pont.url).hostname, '127.0.0.1');
+  assert.ok(Number(new URL(pont.url).port) > 0);
+  pont.autoriser({ jeton: jetonA, projet: a.projet });
+  pont.autoriser({ jeton: jetonB, projet: b.projet });
+  demander(pont.ouvrirSession(a), a, 'Question A');
+  demander(pont.ouvrirSession(b), b, 'Question B');
+  const clientA = client(pont.url, jetonA);
+  const clientB = client(pont.url, jetonB);
+
+  const [lectureA, lectureB] = await Promise.all([clientA.lire(a), clientB.lire(b)]);
+  for (const [resultat, question] of [[lectureA, 'Question A'], [lectureB, 'Question B']]) {
+    assert.equal(resultat.statut, 200);
+    assert.equal(resultat.entetes.get('cache-control'), 'no-store');
+    assert.equal(resultat.entetes.has('access-control-allow-origin'), false);
+    assert.equal(resultat.corps.elements.length, 1);
+    assert.equal(resultat.corps.elements[0].questions[0].question, question);
+    assert.equal(JSON.stringify(resultat.corps).includes('jeton-synthetique'), false);
+  }
+  for (const [clientCourant, autre] of [[clientA, b], [clientB, a]]) {
+    verifier(await clientCourant.lire(autre), 403, 'projet_interdit');
+    verifier(await clientCourant.repondre(autre, confirmation), 403, 'projet_interdit');
+  }
+  verifier(await clientA.lire({ ...a, session: b.session }), 404, 'session_inconnue');
+  verifier(await clientA.repondre({ ...a, session: b.session }, confirmation), 404, 'session_inconnue');
+  verifier(await client(pont.url).lire(a), 401, 'authentification_requise');
+  verifier(await clientA.appeler('/journal', a, { headers: { Origin: 'https://exemple.invalid' } }),
+    403, 'origine_interdite');
+
+  pont.autoriser({ jeton: jetonA, projet: b.projet });
+  pont.revoquer({ jeton: jetonA, projet: a.projet });
+  verifier(await clientA.lire(a), 403, 'projet_interdit');
+  verifier(await clientA.repondre(a, confirmation), 403, 'projet_interdit');
+  assert.deepEqual(envois, []);
+  assert.equal((await clientA.lire(b)).statut, 200);
+  verifier(await clientB.repondre(b, confirmation), 200, 'envoyee');
+  assert.deepEqual(envois, [[{ ...b, tour: confirmation.tour },
+    { id: 0, result: { answers: { remise: { answers: ['Annuler'] } } } }]]);
+});
+
+test('pendant le dispatch d’une première fenêtre, une seconde ne peut envoyer la même confirmation', async (t) => {
+  const debut = Promise.withResolvers();
+  const fin = Promise.withResolvers();
+  const envois = [];
+  const pont = await demarrerPontLoopback({
+    envoyer: async (...args) => {
+      envois.push(args);
+      debut.resolve();
+      await fin.promise;
+    },
+  });
+  t.after(() => pont.fermer());
+  for (const jeton of [jetonA, jetonB]) pont.autoriser({ jeton, projet: a.projet });
+  const journal = pont.ouvrirSession(a);
+  demander(journal, a);
+  const clientA = client(pont.url, jetonA);
+  const clientB = client(pont.url, jetonB);
+  const avant = (await clientB.lire(a)).corps;
+  verifier(await clientA.repondre(a, { ...confirmation, choix: { remise: 'Autre' } }), 400, 'choix_invalide');
+
+  const premierEnvoi = clientA.repondre(a, confirmation);
+  try {
+    await Promise.race([debut.promise, premierEnvoi]);
+    verifier(await clientB.repondre(a, confirmation), 409, 'demande_indisponible');
+    assert.equal(envois.length, 1);
+  } finally {
+    fin.resolve();
+    verifier(await premierEnvoi, 200, 'envoyee');
+  }
+
+  journal.recevoir({ method: 'serverRequest/resolved',
+    params: { threadId: a.session, requestId: confirmation.id } }, a.epoque);
+  const reprise = await clientB.lire(a, { epoque: avant.epoque, apres: avant.curseur });
+  assert.equal(reprise.statut, 200);
+  assert.equal(reprise.corps.verdict, 'reprise');
+  assert.equal(reprise.corps.curseur, avant.curseur + 2);
+  assert.deepEqual(reprise.corps.elements.map(({ etat, position }) => [etat, position]), [
+    ['envoi', 1], ['resolue', 1],
+  ]);
+});
+
+test('un identifiant RPC ambigu est bloqué et sa réutilisation exige l’époque active', async (t) => {
+  const envois = [];
+  const pont = await demarrerPontLoopback({ envoyer: (...args) => envois.push(args) });
+  t.after(() => pont.fermer());
+  pont.autoriser({ jeton: jetonA, projet: a.projet });
+  const fenetre = client(pont.url, jetonA);
+  const ancienne = pont.ouvrirSession(a);
+  demander(ancienne, a);
+  const avant = (await fenetre.lire(a)).corps;
+  demander(ancienne, a, 'Question contradictoire avec le même ID');
+  verifier(await fenetre.repondre(a, confirmation), 409, 'demande_indisponible');
+
+  const apres = { ...a, epoque: 'app-2' };
+  demander(pont.ouvrirSession(apres), apres);
+  assert.throws(() => pont.ouvrirSession(a), /Époque déjà utilisée/);
+  const lecture = await fenetre.lire(a, { epoque: avant.epoque, apres: avant.curseur });
+  assert.equal(lecture.statut, 200);
+  assert.equal(lecture.corps.verdict, 'instantane');
+  assert.equal(lecture.corps.epoque, apres.epoque);
+  assert.equal(lecture.corps.elements[0].etat, 'attente');
+  verifier(await fenetre.repondre(a, confirmation), 409, 'contexte_invalide');
+  assert.deepEqual(envois, []);
+  verifier(await fenetre.repondre(a, { ...confirmation, epoque: apres.epoque }), 200, 'envoyee');
+  assert.equal(envois.length, 1);
+  assert.deepEqual(envois[0][0], { ...apres, tour: confirmation.tour });
+});
+
+test('seuls les corps JSON valides et de taille bornée atteignent le journal', async (t) => {
+  const pont = await demarrerPontLoopback({ envoyer: assert.fail });
+  t.after(() => pont.fermer());
+  pont.autoriser({ jeton: jetonA, projet: a.projet });
+  demander(pont.ouvrirSession(a), a);
+  const fenetre = client(pont.url, jetonA);
+  const envoyer = (body, type = 'application/json') => fenetre.appeler('/confirmation', a, {
+    method: 'POST', headers: { 'Content-Type': type }, body,
+  });
+  verifier(await envoyer(JSON.stringify(confirmation), 'text/plain'), 415, 'type_invalide');
+  verifier(await envoyer('{'), 400, 'corps_invalide');
+  verifier(await envoyer(' '.repeat(16_385)), 413, 'corps_trop_grand');
+  assert.equal((await fenetre.lire(a)).corps.elements[0].etat, 'attente');
+});
+
+test('révoquer puis réaccorder un droit invalide la demande dont le corps est encore en transit', async (t) => {
+  const pont = await demarrerPontLoopback({ envoyer: assert.fail });
+  t.after(() => pont.fermer());
+  pont.autoriser({ jeton: jetonA, projet: a.projet });
+  demander(pont.ouvrirSession(a), a);
+  const cible = new URL('/confirmation', pont.url);
+  cible.search = new URLSearchParams({ projet: a.projet, session: a.session });
+  const corps = JSON.stringify(confirmation);
+  const requete = request(cible, {
+    method: 'POST', signal: AbortSignal.timeout(5000), headers: {
+      Expect: '100-continue', Authorization: 'Bearer ' + jetonA,
+      'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(corps),
+    },
+  });
+  const attenteCorps = once(requete, 'continue');
+  const resultat = once(requete, 'response');
+  requete.flushHeaders();
+  await attenteCorps;
+  pont.revoquer({ jeton: jetonA, projet: a.projet });
+  pont.autoriser({ jeton: jetonA, projet: a.projet });
+  requete.end(corps);
+  const [reponse] = await resultat;
+  const morceaux = [];
+  for await (const morceau of reponse) morceaux.push(morceau);
+  verifier({ statut: reponse.statusCode, corps: JSON.parse(Buffer.concat(morceaux)) }, 409, 'autorisation_modifiee');
+  assert.equal((await client(pont.url, jetonA).lire(a)).corps.elements[0].etat, 'attente');
+});
+
+test('les ressources de démonstration sont bornées et ne remplacent pas une route protégée', async (t) => {
+  const ressource = { type: 'application/json', corps: '{"labo":true}' };
+  const pont = await demarrerPontLoopback({ envoyer: assert.fail,
+    ressourcesDemo: new Map([['/configuration', ressource], ['/journal', ressource]]) });
+  t.after(() => pont.fermer());
+  const configuration = await fetch(new URL('/configuration', pont.url), { signal: AbortSignal.timeout(5000) });
+  assert.equal(configuration.status, 200);
+  assert.deepEqual(await configuration.json(), { labo: true });
+  assert.match(configuration.headers.get('content-security-policy'), /frame-ancestors 'none'/u);
+  verifier(await client(pont.url).lire(a), 401, 'authentification_requise');
+});
+
+test('les commandes de tour vérifient l’autorisation, l’époque et le format avant dispatch', async (t) => {
+  const appels = [];
+  const pont = await demarrerPontLoopback({ envoyer: assert.fail, tours: {
+    demarrer: (contexte, charge) => {
+      appels.push([contexte, charge]);
+      return { statut: 200, corps: { verdict: 'demarre', tour: 'tour-attendu' } };
+    },
+    interrompre: (contexte, tour) => {
+      appels.push([contexte, tour]);
+      return { statut: 200, corps: { verdict: 'interruption_demandee' } };
+    },
+  } });
+  t.after(() => pont.fermer());
+  pont.autoriser({ jeton: jetonA, projet: a.projet });
+  pont.ouvrirSession(a);
+  const envoyer = (jeton, route, corps) => client(pont.url, jeton).appeler(route, a, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(corps),
+  });
+  const charge = { texte: 'Tour synthétique', clientId: '00000000-0000-4000-8000-000000000001' };
+  verifier(await envoyer(jetonB, '/tour/demarrer', { ...charge, epoque: a.epoque }), 401, 'authentification_requise');
+  verifier(await envoyer(jetonA, '/tour/demarrer', { ...charge, epoque: 'ancien' }), 409, 'epoque_invalide');
+  verifier(await envoyer(jetonA, '/tour/demarrer', { ...charge, epoque: a.epoque, clientId: 'sans uuid' }),
+    400, 'corps_invalide');
+  const lance = await envoyer(jetonA, '/tour/demarrer', { ...charge, epoque: a.epoque });
+  assert.equal(lance.statut, 200);
+  assert.deepEqual(lance.corps, { verdict: 'demarre', tour: 'tour-attendu' });
+  verifier(await envoyer(jetonA, '/tour/interrompre', { epoque: a.epoque, tour: 'tour-attendu' }),
+    200, 'interruption_demandee');
+  assert.deepEqual(appels.map(([{ autorise, ...contexte }, objet]) => [contexte, objet]),
+    [[a, charge], [a, 'tour-attendu']]);
+  assert.ok(appels.every(([{ autorise }]) => autorise()));
+  pont.revoquer({ jeton: jetonA, projet: a.projet });
+  assert.ok(appels.every(([{ autorise }]) => !autorise()));
+});
+
+test('liste seulement les sessions du jeton courant', async (t) => {
+  const pont = await demarrerPontLoopback({ envoyer: assert.fail });
+  t.after(() => pont.fermer());
+  pont.ouvrirSession({ ...a, titre: 'Atelier A' });
+  pont.ouvrirSession({ ...b, titre: 'Atelier B' });
+  pont.autoriser({ jeton: jetonA, projet: a.projet });
+  const consulter = (jeton) => fetch(new URL('/sessions', pont.url), {
+    headers: jeton ? { Authorization: 'Bearer ' + jeton } : {},
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal((await consulter()).status, 401);
+  const lecture = await consulter(jetonA);
+  assert.equal(lecture.status, 200);
+  assert.deepEqual(await lecture.json(), { sessions: [{ projet: a.projet, session: a.session, titre: 'Atelier A' }] });
+  pont.revoquer({ jeton: jetonA, projet: a.projet });
+  assert.equal((await consulter(jetonA)).status, 401);
+});

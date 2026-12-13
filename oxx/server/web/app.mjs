@@ -1,0 +1,684 @@
+const sessions = document.querySelector('#sessions');
+const titre = document.querySelector('#session-title');
+const projet = document.querySelector('#session-project');
+const connexion = document.querySelector('#connexion');
+const attente = document.querySelector('#placeholder');
+const historiqueReconstruit = document.querySelector('#historique-reconstruit');
+const journal = document.querySelector('#entries');
+const reessayer = document.querySelector('#retry');
+const moteur = document.querySelector('#tour-moteur');
+const formulaireTour = document.querySelector('#tour-form');
+const champTour = document.querySelector('#tour-texte');
+const envoyerTour = document.querySelector('#tour-envoyer');
+const arreterTour = document.querySelector('#tour-arreter');
+const statutTour = document.querySelector('#tour-statut');
+const retourTour = document.querySelector('#tour-retour');
+
+const libellesTypes = {
+  userMessage: 'Utilisateur', agentMessage: 'Agent',
+  commandExecution: 'Commande', fileChange: 'Fichiers',
+  mcpToolCall: 'Outil MCP', dynamicToolCall: 'Outil',
+  confirmation: 'Confirmation',
+};
+const libellesEtats = {
+  en_cours: 'En cours', termine: 'Terminé', partiel: 'Partiel',
+  interrupted: 'Interrompu', failed: 'Échec', attente: 'En attente',
+  envoi: 'Transmission en cours', envoi_incertain: 'Envoi incertain',
+  resolue: 'Résolue', expiree: 'Expirée',
+};
+const libellesVerdicts = {
+  envoyee: 'Réponse transmise.',
+  contexte_invalide: 'Le contexte de cette demande a changé.',
+  demande_indisponible: 'Cette demande n’est plus disponible.',
+  choix_invalide: 'Les choix transmis ont été refusés.',
+  envoi_incertain: 'La transmission de la réponse reste incertaine.',
+};
+const refusTour = {
+  tour_actif: 'Un tour est déjà en cours. Votre message est conservé.',
+  epoque_invalide: 'La session a changé. Votre message est conservé.',
+  tour_inactif: 'Ce tour s’est déjà terminé.',
+};
+const heureLocale = new Intl.DateTimeFormat('fr-FR', { timeStyle: 'medium' });
+const dateLocale = new Intl.DateTimeFormat('fr-FR', { dateStyle: 'full', timeStyle: 'long' });
+
+let autorite;
+let accesExpire = false;
+let modeTours = false;
+let sessionActive;
+let amorcage = false;
+let minuterie;
+const cartes = new Map();
+const listeSessions = [];
+
+function noeud(balise, texte, classe) {
+  const element = document.createElement(balise);
+  if (texte !== undefined) element.textContent = texte;
+  if (classe) element.className = classe;
+  return element;
+}
+
+function afficherConnexion(etat, texte, action = false) {
+  connexion.dataset.state = etat;
+  if (connexion.textContent !== texte) connexion.textContent = texte;
+  reessayer.hidden = !action;
+}
+
+function urlSession(route, session) {
+  const url = new URL(route, location.origin);
+  url.searchParams.set('projet', session.projet);
+  url.searchParams.set('session', session.session);
+  return url;
+}
+
+function signalRequete(...signaux) {
+  return AbortSignal.any([...signaux, AbortSignal.timeout(6000)]);
+}
+
+async function initialiser() {
+  if (amorcage || autorite || accesExpire) return;
+  if (!navigator.onLine) {
+    afficherConnexion('offline', 'Hors ligne', true);
+    return;
+  }
+  amorcage = true;
+  afficherConnexion('loading', 'Connexion au banc…');
+  try {
+    const reponse = await fetch('/configuration', {
+      cache: 'no-store', signal: signalRequete(),
+    });
+    if (!reponse.ok) throw new Error('Configuration indisponible');
+    const configuration = await reponse.json();
+    autorite = { jeton: configuration.sessionJeton, controle: new AbortController() };
+    modeTours = configuration.tours === true;
+    moteur.hidden = !modeTours;
+    let premiere;
+    for (const description of configuration.sessions) {
+      const session = {
+        ...description, elements: new Map(), transmissions: new Map(),
+        selection: new Map(), echecs: 0, versionAcces: 0,
+        brouillon: '', envoisIncertains: new Map(), mutationTour: 0,
+      };
+      const bouton = noeud('button', undefined, 'session');
+      bouton.type = 'button';
+      bouton.dataset.testid = 'session';
+      bouton.addEventListener('click', () => ouvrir(session));
+      session.bouton = bouton;
+      afficherNomSession(session);
+      listeSessions.push(session);
+      sessions.append(bouton);
+      premiere ??= session;
+    }
+    if (premiere) ouvrir(premiere);
+    else {
+      afficherConnexion('online', 'Connecté');
+      attente.textContent = 'Aucune session disponible dans le banc.';
+    }
+  } catch {
+    afficherConnexion('offline', 'Connexion indisponible', true);
+    attente.textContent = 'Les sessions du banc sont indisponibles.';
+  } finally {
+    amorcage = false;
+  }
+}
+
+function afficherNomSession(session) {
+  if (session.inaccessible) {
+    session.bouton.textContent = 'Session inaccessible';
+    return;
+  }
+  session.bouton.replaceChildren(noeud('span', session.titre || session.session, 'session-name'),
+    noeud('span', session.projet, 'session-label'));
+}
+
+function ouvrir(session, revalidation = false) {
+  if (!autorite || (!revalidation && sessionActive?.session === session)) return;
+  clearTimeout(minuterie);
+  sessionActive?.controle.abort();
+  sessionActive?.session.bouton.removeAttribute('aria-current');
+  const contexte = { session, controle: new AbortController(), connecte: false, autorise: false };
+  sessionActive = contexte;
+  session.bouton.setAttribute('aria-current', 'true');
+  afficherJournal(contexte);
+  afficherConnexion('loading', 'Synchronisation…');
+  void lire(contexte);
+}
+
+function programmerLecture(contexte, delai) {
+  clearTimeout(minuterie);
+  if (!document.hidden && navigator.onLine) {
+    minuterie = setTimeout(() => void lire(contexte), delai);
+  }
+}
+
+function effacerSession(session) {
+  session.versionAcces++;
+  session.inaccessible = true;
+  session.historiqueReconstruit = false;
+  session.epoque = undefined;
+  session.curseur = undefined;
+  session.elements.clear();
+  session.selection.clear();
+  session.transmissions.clear();
+  session.brouillon = '';
+  session.tourActif = null;
+  session.moteurArrete = false;
+  session.actionTour = undefined;
+  session.arretDemande = undefined;
+  session.attenteTour = false;
+  session.envoisIncertains.clear();
+  afficherNomSession(session);
+}
+
+function effacerProjet(projetRefuse) {
+  for (const session of listeSessions) {
+    if (session.projet === projetRefuse) effacerSession(session);
+  }
+  if (sessionActive?.session.projet === projetRefuse) {
+    clearTimeout(minuterie);
+    sessionActive.controle.abort();
+    sessionActive.connecte = false;
+    sessionActive.autorise = false;
+    afficherConnexion('offline', 'Accès refusé', true);
+    afficherJournal(sessionActive);
+  }
+}
+
+function invaliderJeton() {
+  accesExpire = true;
+  const precedente = autorite;
+  autorite = undefined;
+  precedente.controle.abort();
+  clearTimeout(minuterie);
+  sessionActive?.controle.abort();
+  sessionActive = undefined;
+  for (const session of listeSessions) effacerSession(session);
+  listeSessions.length = 0;
+  sessions.replaceChildren();
+  moteur.hidden = true;
+  masquerJournal('Accès expiré', 'Rouvrez le démonstrateur pour ouvrir une nouvelle session.');
+  afficherConnexion('offline', 'Accès expiré');
+}
+
+function verifierAutorisation(reponse, autoriteRequete, session, versionAcces) {
+  if (autoriteRequete !== autorite) return false;
+  if (reponse.status === 401) {
+    invaliderJeton();
+    return false;
+  }
+  if (versionAcces !== session.versionAcces) return false;
+  if (reponse.status === 403) {
+    effacerProjet(session.projet);
+    return false;
+  }
+  return true;
+}
+
+async function lire(contexte) {
+  if (!autorite || !contexte || contexte !== sessionActive || contexte.lecture || contexte.controle.signal.aborted) return;
+  clearTimeout(minuterie);
+  if (!navigator.onLine) {
+    horsLigne();
+    return;
+  }
+  const { session, controle } = contexte;
+  const autoriteRequete = autorite;
+  const { versionAcces, mutationTour } = session;
+  contexte.lecture = true;
+  const url = urlSession('/journal', session);
+  if (session.epoque !== undefined) {
+    url.searchParams.set('epoque', session.epoque);
+    url.searchParams.set('apres', session.curseur);
+  }
+  let delai = 2000;
+  try {
+    const reponse = await fetch(url, {
+      headers: { Authorization: `Bearer ${autoriteRequete.jeton}` },
+      cache: 'no-store', signal: signalRequete(controle.signal, autoriteRequete.controle.signal),
+    });
+    if (contexte !== sessionActive || controle.signal.aborted) return;
+    if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) {
+      delai = undefined;
+      return;
+    }
+    if (!reponse.ok) {
+      if (reponse.status < 500) delai = undefined;
+      throw new Error('Journal indisponible');
+    }
+    const resultat = await reponse.json();
+    if (contexte !== sessionActive || controle.signal.aborted) return;
+    if (autoriteRequete !== autorite || versionAcces !== session.versionAcces) {
+      delai = undefined;
+      return;
+    }
+    if (!['instantane', 'reprise'].includes(resultat.verdict)) throw new Error('Lecture invalide');
+    if (resultat.verdict === 'instantane') {
+      session.elements.clear();
+      if (session.epoque !== resultat.epoque) {
+        session.selection.clear();
+        session.transmissions.clear();
+        session.arretDemande = undefined;
+        session.moteurArrete = false;
+      }
+    }
+    for (const ligne of resultat.elements) {
+      const precedente = session.elements.get(ligne.cle);
+      if (!precedente || ligne.revision > precedente.revision) {
+        session.elements.set(ligne.cle, ligne);
+        if (ligne.type === 'confirmation' && ligne.etat !== 'attente') {
+          session.selection.delete(ligne.cle);
+        }
+      }
+    }
+    session.epoque = resultat.epoque;
+    session.curseur = resultat.curseur;
+    session.historiqueReconstruit = resultat.historiqueReconstruit === true;
+    if (modeTours) {
+      session.tourActif = resultat.tourActif ?? null;
+      session.moteurArrete ||= resultat.moteurArrete === true;
+      if (session.arretDemande !== session.tourActif?.id) session.arretDemande = undefined;
+      if (mutationTour === session.mutationTour) session.attenteTour = false;
+      reconcilierEnvois(session, resultat.elements);
+      if (session.tourActif) delai = 1000;
+    }
+    if (session.inaccessible) {
+      session.inaccessible = false;
+      afficherNomSession(session);
+    }
+    session.echecs = 0;
+    contexte.connecte = navigator.onLine;
+    contexte.autorise = contexte.connecte;
+    if (contexte.connecte && session.moteurArrete) {
+      afficherConnexion('offline', 'Moteur arrêté');
+      delai = undefined;
+    } else if (contexte.connecte) afficherConnexion('online', 'Connecté');
+    else afficherConnexion('offline', 'Hors ligne', true);
+    afficherJournal(contexte);
+  } catch {
+    if (contexte !== sessionActive || controle.signal.aborted || autoriteRequete !== autorite ||
+        versionAcces !== session.versionAcces) return;
+    contexte.connecte = false;
+    contexte.autorise = false;
+    if (delai !== undefined) delai = Math.min(20_000, 1000 * 2 ** Math.min(++session.echecs, 5));
+    afficherConnexion('offline', navigator.onLine ? 'Connexion interrompue' : 'Hors ligne', true);
+    afficherJournal(contexte);
+  } finally {
+    contexte.lecture = false;
+    if (contexte === sessionActive && !controle.signal.aborted) {
+      if (contexte.relire) {
+        contexte.relire = false;
+        void lire(contexte);
+      } else if (delai !== undefined && !session.inaccessible) {
+        programmerLecture(contexte, delai);
+      }
+    }
+  }
+}
+
+function afficherJournal(contexte) {
+  const { session } = contexte;
+  if (!contexte.autorise) {
+    if (session.inaccessible) masquerJournal('Session inaccessible', 'L’accès au journal de cette session est refusé.');
+    else masquerJournal('Journal de conversation', 'Vérification de l’accès au journal…');
+    return;
+  }
+  titre.textContent = session.titre || session.session;
+  projet.textContent = session.projet;
+  projet.hidden = false;
+  journal.dataset.epoque = session.epoque ?? '';
+  journal.dataset.curseur = session.curseur ?? '';
+  historiqueReconstruit.hidden = !session.historiqueReconstruit;
+  const lignes = [...session.elements.values()].sort((a, b) => a.position - b.position);
+  attente.hidden = lignes.length > 0;
+  if (!attente.hidden) attente.textContent = 'Le journal de cette session est vide.';
+  for (const [cle, carte] of cartes) {
+    if (!session.elements.has(cle)) {
+      carte.element.remove();
+      cartes.delete(cle);
+    }
+  }
+  let suivant = journal.firstElementChild;
+  for (const ligne of lignes) {
+    let carte = cartes.get(ligne.cle);
+    if (!carte || carte.revision !== ligne.revision || carte.epoque !== session.epoque) {
+      const nouvelle = creerCarte(contexte, ligne);
+      if (carte) {
+        if (suivant === carte.element) suivant = nouvelle.element;
+        carte.element.replaceWith(nouvelle.element);
+      }
+      carte = nouvelle;
+      cartes.set(ligne.cle, carte);
+    }
+    if (carte.element !== suivant) journal.insertBefore(carte.element, suivant);
+    suivant = carte.element.nextElementSibling;
+    carte.actualiser?.(contexte.connecte && !session.moteurArrete);
+  }
+  if (modeTours) afficherTour(contexte);
+}
+
+function masquerJournal(entete, message) {
+  titre.textContent = entete;
+  projet.textContent = '';
+  projet.hidden = true;
+  cartes.clear();
+  journal.replaceChildren();
+  delete journal.dataset.epoque;
+  delete journal.dataset.curseur;
+  historiqueReconstruit.hidden = true;
+  attente.textContent = message;
+  attente.hidden = false;
+  formulaireTour.hidden = true;
+  champTour.value = '';
+  statutTour.textContent = '';
+  retourTour.textContent = '';
+  envoyerTour.disabled = true;
+  arreterTour.disabled = true;
+  arreterTour.hidden = true;
+}
+
+function brouillonIncertain(session) {
+  const texte = session.brouillon.trim();
+  return [...session.envoisIncertains.values()].some((action) => action.texte === texte);
+}
+
+function afficherTour({ session, connecte, autorise }) {
+  if (!autorise) return;
+  formulaireTour.hidden = false;
+  if (champTour.value !== session.brouillon) champTour.value = session.brouillon;
+  const { actionTour, tourActif } = session;
+  const arretEnCours = Boolean(tourActif && (
+    session.arretDemande === tourActif.id ||
+    ['interruption_demandee', 'interrupting', 'stopping'].includes(tourActif.statut)
+  ));
+  const disponible = connecte && !session.inaccessible && !session.moteurArrete && session.epoque !== undefined &&
+    !session.attenteTour && !actionTour?.encours;
+  const incertain = brouillonIncertain(session);
+  envoyerTour.disabled = !disponible || Boolean(tourActif) ||
+    !session.brouillon.trim() || incertain || session.brouillon.length > 2000;
+  arreterTour.hidden = !tourActif;
+  arreterTour.disabled = !disponible || arretEnCours;
+  const statut = arretEnCours ? 'Arrêt demandé' : tourActif ? 'Tour en cours' : '';
+  if (statutTour.textContent !== statut) statutTour.textContent = statut;
+  let message = actionTour?.message ?? '';
+  if (incertain) message = 'L’envoi de ce message reste à vérifier dans le journal.';
+  if (message === statut) message = '';
+  if (retourTour.textContent !== message) retourTour.textContent = message;
+}
+
+function reconcilierEnvois(session, lignes) {
+  if (session.envoisIncertains.size === 0) return;
+  for (const ligne of lignes) {
+    if (ligne.type !== 'userMessage') continue;
+    const action = session.envoisIncertains.get(ligne.clientId);
+    if (!action) continue;
+    session.envoisIncertains.delete(ligne.clientId);
+    if (session.brouillon.trim() === action.texte) session.brouillon = '';
+    action.message = 'Message envoyé.';
+  }
+}
+
+async function modifierTour(contexte, type, corps) {
+  const autoriteRequete = autorite;
+  if (!autoriteRequete || !contexte.autorise) return;
+  const { session } = contexte;
+  const { versionAcces, epoque } = session;
+  const demarrage = type === 'demarrer';
+  const action = {
+    encours: true, texte: corps.texte,
+    message: demarrage ? 'Envoi du message…' : 'Demande d’arrêt…',
+  };
+  session.actionTour = action;
+  afficherTour(contexte);
+  try {
+    const reponse = await fetch(urlSession(`/tour/${type}`, session), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${autoriteRequete.jeton}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ epoque, ...corps }),
+      signal: signalRequete(autoriteRequete.controle.signal),
+    });
+    if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) return;
+    const { verdict } = await reponse.json();
+    if (autoriteRequete !== autorite || versionAcces !== session.versionAcces) return;
+    if (verdict === 'moteur_arrete') {
+      session.moteurArrete = true;
+      action.message = 'Moteur arrêté.';
+      return;
+    }
+    if (reponse.status >= 500 && !['tour_refuse', 'interruption_refusee'].includes(verdict)) {
+      throw new Error('Résultat du tour indisponible');
+    }
+    if (verdict === 'demande_deja_traitee') throw new Error('Action déjà traitée');
+    if (demarrage && reponse.ok && verdict === 'demarre') {
+      if (session.brouillon.trim() === corps.texte) session.brouillon = '';
+      action.message = 'Message envoyé.';
+    } else if (!demarrage && ((reponse.ok && verdict === 'interruption_demandee') ||
+        verdict === 'interruption_deja_demandee')) {
+      if (session.epoque === epoque) session.arretDemande = corps.tour;
+      action.message = 'Arrêt demandé.';
+    } else if (!reponse.ok) {
+      action.message = refusTour[verdict] ??
+        (demarrage ? 'Message refusé. Votre brouillon est conservé.' : 'La demande d’arrêt a été refusée.');
+    } else {
+      throw new Error('Verdict du tour inattendu');
+    }
+  } catch {
+    if (autoriteRequete !== autorite || versionAcces !== session.versionAcces) return;
+    if (demarrage) {
+      action.message = 'L’envoi du message reste à vérifier dans le journal.';
+      session.envoisIncertains.set(corps.clientId, action);
+      reconcilierEnvois(session, session.elements.values());
+    } else {
+      action.message = 'Le résultat de la demande d’arrêt est inconnu.';
+      if (session.epoque === epoque) session.arretDemande = corps.tour;
+    }
+  } finally {
+    action.encours = false;
+    if (autoriteRequete === autorite && versionAcces === session.versionAcces) {
+      session.mutationTour++;
+      session.attenteTour = true;
+      if (sessionActive?.session === session) {
+        afficherTour(sessionActive);
+        synchroniser();
+      }
+    }
+  }
+}
+
+champTour.addEventListener('input', () => {
+  if (!sessionActive?.autorise) return;
+  sessionActive.session.brouillon = champTour.value;
+  afficherTour(sessionActive);
+});
+champTour.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    event.preventDefault();
+    if (!envoyerTour.disabled) formulaireTour.requestSubmit();
+  }
+});
+formulaireTour.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (!sessionActive || envoyerTour.disabled || !modeTours || !navigator.onLine) return;
+  const texte = sessionActive.session.brouillon.trim();
+  void modifierTour(sessionActive, 'demarrer', { texte, clientId: crypto.randomUUID() });
+});
+arreterTour.addEventListener('click', () => {
+  const tour = sessionActive?.session.tourActif?.id;
+  if (!tour || arreterTour.disabled || !modeTours || !navigator.onLine) return;
+  void modifierTour(sessionActive, 'interrompre', { tour });
+});
+
+function creerCarte(contexte, ligne) {
+  const element = noeud('li', undefined, 'entry');
+  element.dataset.type = ligne.type;
+  element.dataset.cle = ligne.cle;
+  element.dataset.position = ligne.position;
+  element.dataset.revision = ligne.revision;
+  const date = new Date(ligne.heure ?? NaN);
+  const position = Number.isFinite(date.getTime())
+    ? noeud('time', heureLocale.format(date), 'entry-position')
+    : noeud('span', '—', 'entry-position');
+  if (position.tagName === 'TIME') {
+    position.dateTime = date.toISOString();
+    position.title = dateLocale.format(date);
+  } else {
+    position.setAttribute('aria-label', 'Heure indisponible');
+  }
+  const article = noeud('article', undefined, 'entry-card');
+  const entete = noeud('div', undefined, 'entry-header');
+  const type = libellesTypes[ligne.type] ?? ligne.type;
+  entete.append(noeud('h2', type, 'entry-type'));
+  const etat = noeud('span', libellesEtats[ligne.etat] ?? ligne.etat, 'entry-state');
+  etat.dataset.state = ligne.etat;
+  entete.append(etat);
+  article.append(entete);
+  if (ligne.titre) article.append(noeud('p', ligne.titre, 'entry-title'));
+  if (ligne.texte) {
+    const message = ['userMessage', 'agentMessage'].includes(ligne.type);
+    article.append(noeud(message ? 'p' : 'pre', ligne.texte, message ? 'entry-text' : 'entry-output'));
+  }
+  const carte = { element, revision: ligne.revision, epoque: contexte.session.epoque };
+  if (ligne.type === 'confirmation') {
+    article.dataset.testid = 'confirmation';
+    const formulaire = creerConfirmation(contexte, ligne);
+    article.append(formulaire.element);
+    carte.actualiser = formulaire.actualiser;
+  }
+  element.append(position, article);
+  return carte;
+}
+
+function creerConfirmation(contexte, ligne) {
+  const { session } = contexte;
+  const epoqueDemande = session.epoque;
+  const formulaire = noeud('form', undefined, 'confirmation');
+  const choix = session.selection.get(ligne.cle) ?? new Map();
+  if (ligne.etat === 'attente') session.selection.set(ligne.cle, choix);
+  const questions = ligne.etat === 'attente' ? ligne.questions : [];
+  const groupes = questions.map((question, index) => {
+    const groupe = noeud('fieldset');
+    groupe.append(noeud('legend', question.question));
+    const options = noeud('div', undefined, 'options');
+    for (const option of question.options) {
+      const label = noeud('label', undefined, 'option');
+      const bouton = noeud('input');
+      bouton.type = 'radio';
+      bouton.name = `question-${index}`;
+      bouton.value = option.label;
+      bouton.required = true;
+      bouton.checked = choix.get(question.id) === option.label;
+      bouton.addEventListener('change', () => {
+        choix.set(question.id, option.label);
+        actualiser(contexte.connecte);
+      });
+      const description = noeud('span', undefined, 'option-description');
+      description.append(noeud('strong', option.label));
+      if (option.description) description.append(noeud('small', option.description));
+      label.append(bouton, description);
+      options.append(label);
+    }
+    groupe.append(options);
+    formulaire.append(groupe);
+    return groupe;
+  });
+  const actions = noeud('div', undefined, 'confirmation-actions');
+  const envoyer = noeud('button', 'Envoyer la réponse', 'send');
+  envoyer.type = 'submit';
+  const retour = noeud('p', undefined, 'confirmation-feedback');
+  retour.setAttribute('role', 'status');
+  actions.append(envoyer, retour);
+  formulaire.append(actions);
+
+  function actualiser(connecte) {
+    const transmission = session.transmissions.get(ligne.cle);
+    const demandeOuverte = ligne.etat === 'attente';
+    const occupe = transmission?.encours || transmission?.verdict === 'envoyee';
+    for (const groupe of groupes) groupe.disabled = !demandeOuverte || !connecte || occupe;
+    envoyer.hidden = !demandeOuverte;
+    envoyer.disabled = !connecte || occupe || choix.size < groupes.length;
+    let texte = transmission?.message ?? '';
+    if (demandeOuverte && !connecte && !transmission?.encours) {
+      texte = 'La réponse pourra être envoyée après synchronisation.';
+    }
+    if (retour.textContent !== texte) retour.textContent = texte;
+  }
+
+  formulaire.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (contexte !== sessionActive || !contexte.autorise || session.epoque !== epoqueDemande ||
+        session.elements.get(ligne.cle)?.revision !== ligne.revision || envoyer.disabled) return;
+    void confirmer(contexte, ligne, epoqueDemande, Object.fromEntries(choix));
+  });
+  return { element: formulaire, actualiser };
+}
+
+async function confirmer(contexte, ligne, epoqueDemande, choix) {
+  const autoriteRequete = autorite;
+  if (!autoriteRequete || !contexte.autorise) return;
+  const { session } = contexte;
+  const { versionAcces } = session;
+  const transmission = { encours: true, message: 'Envoi de la réponse…' };
+  session.transmissions.set(ligne.cle, transmission);
+  afficherJournal(contexte);
+  try {
+    const reponse = await fetch(urlSession('/confirmation', session), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${autoriteRequete.jeton}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ epoque: epoqueDemande, tour: ligne.tour, id: ligne.id, choix }),
+      signal: signalRequete(autoriteRequete.controle.signal),
+    });
+    if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) return;
+    const resultat = await reponse.json();
+    if (autoriteRequete !== autorite || versionAcces !== session.versionAcces) return;
+    transmission.verdict = resultat.verdict;
+    transmission.message = libellesVerdicts[resultat.verdict] ?? 'La réponse a été refusée.';
+  } catch {
+    if (autoriteRequete === autorite && versionAcces === session.versionAcces) {
+      transmission.message = 'Impossible de vérifier l’envoi de la réponse.';
+    }
+  } finally {
+    transmission.encours = false;
+    const actif = sessionActive;
+    if (actif?.session === session && autoriteRequete === autorite && versionAcces === session.versionAcces) {
+      actif.connecte = false;
+      afficherJournal(actif);
+      if (actif.lecture) actif.relire = true;
+      else void lire(actif);
+    }
+  }
+}
+
+function suspendreAffichage() {
+  clearTimeout(minuterie);
+  if (sessionActive) {
+    sessionActive.controle.abort();
+    sessionActive.connecte = false;
+    sessionActive.autorise = false;
+    afficherJournal(sessionActive);
+  }
+}
+
+function horsLigne() {
+  if (accesExpire) return;
+  suspendreAffichage();
+  afficherConnexion('offline', 'Hors ligne', true);
+}
+
+function synchroniser() {
+  if (sessionActive?.lecture) sessionActive.relire = true;
+  else void lire(sessionActive);
+}
+
+function revalider() {
+  if (!autorite) void initialiser();
+  else if (sessionActive) ouvrir(sessionActive.session, true);
+}
+
+reessayer.addEventListener('click', revalider);
+window.addEventListener('offline', horsLigne);
+window.addEventListener('online', revalider);
+window.addEventListener('pagehide', suspendreAffichage);
+window.addEventListener('pageshow', (event) => { if (event.persisted) revalider(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) suspendreAffichage();
+  else revalider();
+});
+void initialiser();

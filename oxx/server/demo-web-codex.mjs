@@ -1,0 +1,434 @@
+import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { demarrerPontLoopback } from './pont-loopback.mjs';
+import { chargerRessourcesWeb } from './ressources-web.mjs';
+import { ouvrirRegistreIntentions } from './registre-intentions.mjs';
+
+const [binaire, dossier, variante, ...extra] = process.argv.slice(2);
+const sondePanne = variante === '--sonde-panne';
+const sondeRegistre = variante === '--sonde-registre';
+const perteDemarrage = /^--sonde-demarrage=(perte|retard|inconnu)$/u.exec(variante ?? '')?.[1];
+if (extra.length || (variante && !sondePanne && !sondeRegistre && !perteDemarrage)
+    || !isAbsolute(binaire ?? '') || !isAbsolute(dossier ?? '')) {
+  throw new Error('Indiquer un binaire Codex et un dossier d’artefacts existant par leurs chemins absolus.');
+}
+const depot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
+const parent = await realpath(dossier);
+const chemin = relative(depot, parent);
+if (!isAbsolute(chemin) && chemin !== '..' && !chemin.startsWith('..' + sep)) {
+  throw new Error('Le dossier des artefacts doit être extérieur au dépôt.');
+}
+const passage = await mkdtemp(join(parent, 'web-codex-cpu-'));
+const maison = join(passage, 'codex');
+await mkdir(maison);
+const fichierRegistre = join(passage, 'intentions.sqlite');
+const cleRegistre = randomBytes(32);
+
+const modele = 'qwen4-35b-a3b';
+const cleSimulateur = randomUUID();
+const consigneArret = 'attends une interruption';
+const demande = { id: 'remise', header: 'Remise', question: 'Valider cette remise simulée ?', options: [
+  { label: 'Confirmer', description: 'Clôturer la remise fictive.' },
+  { label: 'Annuler', description: 'Conserver le brouillon.' },
+] };
+const appels = new Map();
+const statutsTerminaux = new Set(['completed', 'interrupted', 'failed']);
+const mesures = { requetes: 0, fluxInterrompus: 0, confirmations: 0, remisesJsonRpc: 0, proxy: 0 };
+const mesureRegistre = { lecturesNatives: 0, preuvesAcceptees: 0, departsRpc: 0, reouvertures: 0 };
+
+function emettre(res, numero, item, texte, attendre) {
+  const response = { id: 'resp_web_' + numero, object: 'response', model: modele,
+    usage: { input_tokens: 32, input_tokens_details: { cached_tokens: 0 }, output_tokens: 8,
+      output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 40 } };
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+  let sequence_number = 0;
+  const send = (type, params) => res.write('event: ' + type + '\ndata: ' +
+    JSON.stringify({ type, ...params, sequence_number: sequence_number++ }) + '\n\n');
+  send('response.created', { response: { ...response, output: [], status: 'in_progress' } });
+  const initial = item.type === 'message' ? { content: [] } : { arguments: '' };
+  send('response.output_item.added', { output_index: 0, item: { ...item, ...initial, status: 'in_progress' } });
+  if (item.type === 'message') {
+    send('response.output_text.delta', { item_id: item.id, output_index: 0, content_index: 0, delta: texte });
+  }
+  if (attendre) {
+    res.once('close', () => { if (!res.writableEnded) mesures.fluxInterrompus += 1; });
+    return;
+  }
+  send('response.output_item.done', { output_index: 0, item });
+  send('response.completed', { response: { ...response, output: [item], status: 'completed' } });
+  res.end();
+}
+
+const mock = createServer(async (req, res) => {
+  const demandeActive = actif;
+  try {
+    if (req.method !== 'POST' || req.url !== '/v1/responses' ||
+        req.headers.authorization !== 'Bearer ' + cleSimulateur) { res.writeHead(404).end(); return; }
+    let brut = '';
+    req.setEncoding('utf8');
+    for await (const partie of req) {
+      brut += partie;
+      if (brut.length > 512 * 1024) { res.writeHead(413).end(); return; }
+    }
+    const body = JSON.parse(brut);
+    if (body.model !== modele || body.stream !== true || !Array.isArray(body.input)) {
+      res.writeHead(422).end();
+      return;
+    }
+    const numero = ++mesures.requetes;
+    const debutTour = body.input.findLastIndex((item) => item.type === 'message' && item.role === 'user');
+    const texte = body.input[debutTour]?.content?.find((i) => i.type === 'input_text')?.text ?? '';
+    const derniers = body.input.slice(debutTour + 1);
+    const retours = derniers.filter((item) => item.type === 'function_call_output');
+    const [retour] = retours;
+    if (!demandeActive || actif !== demandeActive || retours.length > 1 ||
+        (retour && appels.get(retour.call_id) !== demandeActive)) {
+      res.writeHead(422).end();
+      return;
+    }
+    if (!retour && /confirmation/iu.test(texte)) {
+      if (!body.tools?.some(({ name }) => name === 'request_user_input')) { res.writeHead(422).end(); return; }
+      const call_id = 'confirm_web_' + numero;
+      appels.set(call_id, demandeActive);
+      emettre(res, numero, { type: 'function_call', id: call_id, call_id, name: 'request_user_input',
+        arguments: JSON.stringify({ questions: [demande] }), status: 'completed' });
+      return;
+    }
+    let reponse = 'Le message est arrivé dans le simulateur OXX.';
+    if (retour) {
+      const decision = JSON.parse(retour.output).answers.remise?.answers[0];
+      if (!['Confirmer', 'Annuler'].includes(decision)) { res.writeHead(422).end(); return; }
+      appels.delete(retour.call_id);
+      mesures.confirmations += 1;
+      reponse = decision === 'Confirmer' ? 'Remise fictive confirmée.' : 'Remise fictive annulée.';
+    }
+    const attente = texte.toLowerCase().includes(consigneArret);
+    if (attente) reponse = 'Le flux reste ouvert en attendant votre interruption.';
+    emettre(res, numero, { type: 'message', id: 'msg_web_' + numero, role: 'assistant', status: 'completed',
+      content: [{ type: 'output_text', text: reponse, annotations: [] }] }, reponse, attente);
+  } catch {
+    if (!res.headersSent) res.writeHead(400).end();
+    else res.end();
+  }
+});
+const proxy = createServer((_, res) => { mesures.proxy += 1; res.writeHead(403).end(); });
+proxy.on('connect', (_, socket) => { mesures.proxy += 1; socket.destroy(); });
+
+let pont;
+let enfant;
+let ferme = false;
+let moteurArrete = false;
+let arret;
+let registre;
+let reconciliation;
+let generationMoteur = randomUUID();
+const journaux = new Map();
+let ep = randomUUID();
+const pactes = new Map();
+const fins = new Map();
+let sequenceFin = 0;
+let rpcId = 0;
+let actif;
+let defautDemarrage;
+
+function reponse(statut, verdict, autres = {}) {
+  return { statut, corps: { verdict, ...autres } };
+}
+
+function envoyer(trame) {
+  if (ferme || moteurArrete || !enfant?.stdin.writable) throw new Error('App-server fermé.');
+  return new Promise((ok, echec) =>
+    enfant.stdin.write(JSON.stringify(trame) + '\n', (erreur) => erreur ? echec(erreur) : ok()));
+}
+
+function appeler(method, params) {
+  return new Promise((ok, echec) => {
+    const id = ++rpcId;
+    const avecDefaut = perteDemarrage && !defautDemarrage && method === 'turn/start';
+    if (avecDefaut) {
+      defautDemarrage = { id, session: params.threadId };
+      mesures.sondeDemarrage = { mode: perteDemarrage, reponsesInterceptees: 0, finNative: false };
+    }
+    const delai = setTimeout(() => {
+      pactes.delete(id);
+      echec(new Error('Délai JSON-RPC écoulé.'));
+    }, avecDefaut ? 800 : 5000);
+    const refuser = (erreur) => { pactes.delete(id); clearTimeout(delai); echec(erreur); };
+    pactes.set(id, { recevoir: (message) => { clearTimeout(delai); ok(message); }, refuser });
+    try { envoyer({ id, method, params }).catch(refuser); }
+    catch (erreur) { refuser(erreur); }
+  });
+}
+
+function libererTour(entree) {
+  if (actif !== entree) return;
+  for (const [id, appel] of appels) if (appel === entree) appels.delete(id);
+  actif = null;
+}
+
+function associerTour(entree, id) {
+  if (typeof id !== 'string' || !id || (entree.tour && entree.tour !== id)) return false;
+  const fin = fins.get(JSON.stringify([entree.session, id]));
+  if (fin !== undefined && fin <= entree.depuis) return false;
+  entree.tour = id;
+  if (fin !== undefined) libererTour(entree);
+  return true;
+}
+
+function recevoir(message) {
+  if (moteurArrete) return;
+  if (message.id !== undefined && !message.method) {
+    const attente = pactes.get(message.id);
+    pactes.delete(message.id);
+    attente?.recevoir(message);
+    return;
+  }
+  const { threadId: session, turn: tour, turnId, item } = message.params ?? {};
+  journaux.get(session)?.recevoir(message, ep);
+  if (actif && actif.session === session && ['item/started', 'item/completed'].includes(message.method)
+      && item?.type === 'userMessage' && item.clientId === actif.clientId
+      && item.content?.some(({ type, text }) => type === 'text' && text === actif.texte)) {
+    associerTour(actif, turnId);
+  }
+  if (message.method !== 'turn/completed' || typeof session !== 'string' ||
+      typeof tour?.id !== 'string' || !statutsTerminaux.has(tour.status)) return;
+  const cle = JSON.stringify([session, tour.id]);
+  if (!fins.has(cle)) fins.set(cle, ++sequenceFin);
+  if (actif?.session === session && actif.tour === tour.id) libererTour(actif);
+}
+
+function transmettre(message) {
+  // Le banc seul intercepte la réponse de la première demande. Les notifications viennent de l’app-server réel.
+  if (!defautDemarrage) return recevoir(message);
+  const controle = mesures.sondeDemarrage;
+  if (message.id === defautDemarrage.id && !message.method) {
+    controle.reponsesInterceptees++;
+    if (perteDemarrage === 'retard') {
+      if (controle.finNative) recevoir(message);
+      else defautDemarrage.reponse = message;
+    }
+    return;
+  }
+  if (message.params?.threadId !== defautDemarrage.session || controle.finNative) return recevoir(message);
+  if (perteDemarrage !== 'inconnu') recevoir(message);
+  if (message.method === 'turn/completed' && statutsTerminaux.has(message.params.turn?.status)) {
+    controle.finNative = true;
+    if (defautDemarrage.reponse) recevoir(defautDemarrage.reponse);
+  }
+}
+
+function constaterPanne(code, signal) {
+  if (ferme || moteurArrete) return;
+  moteurArrete = true;
+  mesures.panne = { code, signal };
+  actif = null;
+  appels.clear();
+  for (const pacte of pactes.values()) pacte.refuser(new Error('App-server arrêté.'));
+  for (const journal of journaux.values()) journal.clore({ moteurArrete: true });
+  console.error('App-server arrêté. Le journal reste consultable.');
+}
+
+function reconcilierIntention() {
+  if (reconciliation) return reconciliation;
+  const courant = registre;
+  const generation = generationMoteur;
+  const session = courant.lireSessionEnAttente();
+  if (!journaux.has(session)) return false;
+  const entree = actif;
+  reconciliation = (async () => {
+    try {
+      mesureRegistre.lecturesNatives++;
+      const { result } = await appeler('thread/read', { threadId: session, includeTurns: true });
+      if (courant !== registre || generation !== generationMoteur || moteurArrete || ferme) return false;
+      const { verdict } = courant.reconcilier({ generation, thread: result?.thread });
+      if (verdict !== 'reconciliee') return false;
+      mesureRegistre.preuvesAcceptees++;
+      if (entree?.session === session) libererTour(entree);
+      return true;
+    } catch { return false; }
+    finally { reconciliation = undefined; }
+  })();
+  return reconciliation;
+}
+
+async function fermer() {
+  if (arret) return arret;
+  ferme = true;
+  arret = (async () => {
+    process.stdin.pause();
+    await pont?.fermer();
+    if (enfant?.pid && enfant.exitCode === null && enfant.signalCode === null) {
+      const fin = once(enfant, 'exit', { signal: AbortSignal.timeout(3000) });
+      enfant.stdin.end();
+      try { await fin; }
+      catch {
+        if (enfant.exitCode === null && enfant.signalCode === null) {
+          const finForcee = once(enfant, 'exit', { signal: AbortSignal.timeout(3000) });
+          enfant.kill();
+          await finForcee;
+        }
+      }
+    }
+    for (const serveur of [mock, proxy]) { serveur.closeAllConnections(); serveur.close(); }
+    registre?.fermer();
+    if (sondeRegistre) mesures.registre = mesureRegistre;
+    await writeFile(join(passage, 'bilan.json'), JSON.stringify(mesures, null, 2) + '\n');
+  })();
+  return arret;
+}
+
+try {
+  for (const serveur of [mock, proxy]) {
+    const pret = once(serveur, 'listening');
+    serveur.listen(0, '127.0.0.1');
+    await pret;
+  }
+  const url = (serveur) => 'http://127.0.0.1:' + serveur.address().port;
+  const config = await readFile(new URL('config-labo.example.toml', import.meta.url), 'utf8');
+  const isolement = config
+    .replace('http://127.0.0.1:18081/v1', url(mock) + '/v1')
+    .replace('wire_api = "responses"', 'wire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 0')
+    .replace('sandbox_mode = "workspace-write"', 'sandbox_mode = "read-only"')
+    .replace('approval_policy = "on-request"', 'approval_policy = "never"')
+    .replace('[features]', '[features]\nshell_tool = false\nshell_snapshot = false\ndefault_mode_request_user_input = true');
+  for (const ligne of [`base_url = "${url(mock)}/v1"`, 'sandbox_mode = "read-only"',
+    'approval_policy = "never"', 'shell_tool = false', 'requires_openai_auth = false']) {
+    if (!isolement.split(/\r?\n/u).includes(ligne)) throw new Error('Profil synthétique incompatible.');
+  }
+  await writeFile(join(maison, 'config.toml'), isolement);
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([cle]) => /^(path|systemroot|windir|comspec|pathext|temp|tmp|systemdrive|processor_architecture)$/i.test(cle)));
+  Object.assign(env, { CODEX_HOME: maison, COREX_LAB_API_KEY: cleSimulateur, NO_PROXY: '127.0.0.1',
+    HTTP_PROXY: url(proxy), HTTPS_PROXY: url(proxy), ALL_PROXY: url(proxy) });
+  enfant = spawn(binaire, ['app-server', '--listen', 'stdio://', '--strict-config',
+    '-c', 'project_doc_max_bytes=0'], { cwd: passage, env, windowsHide: true });
+  enfant.stdin.on('error', () => {});
+  enfant.stderr.resume();
+  enfant.once('error', () => constaterPanne(null, null));
+  enfant.once('close', constaterPanne);
+  createInterface({ input: enfant.stdout }).on('line', (ligne) => {
+    try { transmettre(JSON.parse(ligne)); }
+    catch {
+      constaterPanne(null, null);
+      enfant.kill();
+    }
+  });
+  const init = await appeler('initialize', { clientInfo: { name: 'oxx_web_cpu', version: '0.1' },
+    capabilities: { experimentalApi: true } });
+  if (!init.result?.userAgent) throw new Error('Initialisation refusée.');
+  await envoyer({ method: 'initialized' });
+  const sessions = [];
+  for (const [projet, titre] of [['catalogue', 'Atelier catalogue'], ['stock', 'Atelier stock']]) {
+    const cwd = join(passage, projet);
+    await mkdir(cwd);
+    const thread = (await appeler('thread/start', { cwd, ephemeral: false, sandbox: 'read-only' })).result?.thread;
+    if (!thread?.id) throw new Error('Création de session refusée.');
+    sessions.push({ projet, titre, session: thread.id });
+  }
+  const sessionJeton = randomUUID();
+  const ressourcesDemo = await chargerRessourcesWeb({ sessions, sessionJeton, tours: true });
+  registre = ouvrirRegistreIntentions(fichierRegistre, cleRegistre);
+  let reouverture = false;
+  const configurationPont = { ressourcesDemo, envoyer: async (_, trame) => {
+    await envoyer(trame);
+    mesures.remisesJsonRpc++;
+  }, tours: {
+    async demarrer({ session, autorise }, { texte, clientId }) {
+      if (moteurArrete || ferme) return reponse(503, 'moteur_arrete');
+      if (reouverture) return reponse(503, 'pont_indisponible');
+      if (!autorise()) return reponse(403, 'projet_interdit');
+      const courant = registre;
+      const intention = { session, clientId, texte, generation: generationMoteur };
+      let admission;
+      try {
+        admission = courant.reserver(intention, { admettreNouvelle: !actif });
+        if (admission.verdict === 'intention_en_attente' && await reconcilierIntention()) {
+          if (moteurArrete || ferme) return reponse(503, 'moteur_arrete');
+          if (reouverture || courant !== registre || intention.generation !== generationMoteur) {
+            return reponse(503, 'pont_indisponible');
+          }
+          if (!autorise()) return reponse(403, 'projet_interdit');
+          admission = courant.reserver(intention, { admettreNouvelle: !actif });
+        }
+      } catch { return reponse(503, 'registre_indisponible'); }
+      if (admission.verdict === 'intention_deja_enregistree') return reponse(409, 'demande_deja_traitee');
+      if (admission.verdict === 'intention_conflictuelle') return reponse(409, 'demande_conflictuelle');
+      if (admission.verdict !== 'reservee') return reponse(409, 'tour_actif');
+      const entree = { session, clientId, texte, tour: null, depuis: sequenceFin };
+      actif = entree;
+      try {
+        mesureRegistre.departsRpc++;
+        const resultat = await appeler('turn/start', { threadId: session, clientUserMessageId: clientId,
+          input: [{ type: 'text', text: texte, text_elements: [] }] });
+        if (!resultat.error && associerTour(entree, resultat.result?.turn?.id)) {
+          return reponse(200, 'demarre', { tour: entree.tour });
+        }
+        return reponse(502, 'envoi_incertain');
+      } catch {
+        return entree.tour ? reponse(200, 'demarre', { tour: entree.tour }) : reponse(502, 'envoi_incertain');
+      }
+    },
+    async interrompre({ session, autorise }, tour) {
+      if (moteurArrete) return reponse(503, 'moteur_arrete');
+      if (!autorise()) return reponse(403, 'projet_interdit');
+      if (actif?.tour !== tour || actif.session !== session) return reponse(409, 'tour_inactif');
+      if (actif.interruption) return reponse(409, 'interruption_deja_demandee');
+      const entree = actif;
+      entree.interruption = true;
+      try {
+        const resultat = await appeler('turn/interrupt', { threadId: session, turnId: tour });
+        if (resultat.error && actif === entree) entree.interruption = false;
+        return resultat.error ? reponse(502, 'interruption_refusee') : reponse(200, 'interruption_demandee');
+      } catch {
+        return reponse(502, 'envoi_incertain');
+      }
+    },
+  } };
+  async function ouvrirPont() {
+    pont = await demarrerPontLoopback(configurationPont);
+    for (const session of sessions) {
+      pont.autoriser({ jeton: sessionJeton, projet: session.projet });
+      const journal = pont.ouvrirSession({ ...session, epoque: ep });
+      if (moteurArrete) journal.clore({ moteurArrete: true });
+      journaux.set(session.session, journal);
+    }
+    console.log(pont.url);
+  }
+  async function reouvrirPont(changerGeneration) {
+    if (actif || reouverture || moteurArrete || ferme) return;
+    reouverture = true;
+    try {
+      await pont.fermer();
+      const ancienRegistre = registre;
+      registre = undefined;
+      ancienRegistre.fermer();
+      registre = ouvrirRegistreIntentions(fichierRegistre, cleRegistre);
+      journaux.clear();
+      fins.clear();
+      ep = randomUUID();
+      if (changerGeneration) generationMoteur = randomUUID();
+      mesureRegistre.reouvertures++;
+      if (!ferme) await ouvrirPont();
+    } finally { reouverture = false; }
+  }
+  await ouvrirPont();
+  process.stdin.setEncoding('utf8');
+  createInterface({ input: process.stdin }).on('line', (ordre) => {
+    const commande = ordre.trim();
+    if (commande === 'q') void fermer();
+    if (sondePanne && commande === 'panne' && actif && !moteurArrete) enfant.kill('SIGKILL');
+    if (sondeRegistre && (commande === 'reouvrir' || commande === 'autre-generation')) {
+      reouvrirPont(commande === 'autre-generation').catch(() => { process.exitCode = 1; void fermer(); });
+    }
+  });
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { void fermer(); });
+} catch (erreur) {
+  await fermer();
+  throw erreur;
+}

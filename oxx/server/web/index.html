@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>OXX — Journal de conversation</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <a class="skip" href="#journal">Aller au journal</a>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">O<span>××</span></span>
+      <span class="brand-name">OXX<small>Core X</small></span>
+    </div>
+    <div class="network">
+      <p class="network-state" data-testid="connexion" role="status" id="connexion" data-state="loading">Connexion au banc…</p>
+      <button class="retry" id="retry" type="button" hidden>Réessayer</button>
+    </div>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar">
+      <nav aria-labelledby="sessions-title">
+        <h2 id="sessions-title" class="eyebrow">Sessions</h2>
+        <div class="sessions" id="sessions"></div>
+      </nav>
+    </aside>
+    <main id="journal" tabindex="-1">
+      <div class="main-content" data-testid="conversation">
+        <header class="journal-header">
+          <div>
+            <p class="eyebrow">Journal de conversation</p>
+            <h1 id="session-title">Sessions du banc</h1>
+            <p class="session-project" id="session-project" hidden></p>
+          </div>
+          <p class="engine-label" id="tour-moteur" hidden>Moteur simulé</p>
+        </header>
+        <p class="placeholder" id="historique-reconstruit" data-testid="historique-reconstruit" role="status" hidden>
+          Historique restauré. L’état des confirmations antérieures est inconnu.
+        </p>
+        <p class="placeholder" id="placeholder">Chargement des sessions…</p>
+        <ol class="timeline" id="entries"></ol>
+        <form class="composer" id="tour-form" data-testid="tour-form" hidden>
+          <div class="composer-heading">
+            <label for="tour-texte">Message</label>
+            <p class="composer-state" id="tour-statut" data-testid="tour-statut" role="status"></p>
+          </div>
+          <textarea id="tour-texte" data-testid="tour-texte" name="texte" rows="3" maxlength="2000"></textarea>
+          <div class="composer-footer">
+            <p class="composer-feedback" id="tour-retour" data-testid="tour-retour" role="status"></p>
+            <div class="composer-actions">
+              <button class="stop" type="button" id="tour-arreter" data-testid="tour-arreter" hidden>Arrêter</button>
+              <button class="send" type="submit" id="tour-envoyer" data-testid="tour-envoyer">Envoyer</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

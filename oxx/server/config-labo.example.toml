@@ -1,0 +1,42 @@
+# Prototype de laboratoire OXX — non déployé.
+# Validité des clés vérifiée dans le schéma Codex rust-v0.174.0.
+# Vérifier la version réellement installée avant usage.
+# Utiliser un CODEX_HOME neuf, hors des sessions du superviseur Codex.
+# Le port 18081 est exclusivement celui du laboratoire autorisé.
+# Ne pas pointer ce profil vers le moteur de production 8081.
+# COREX_LAB_API_KEY : secret local du serveur de test, fourni hors dépôt.
+# Si le serveur de test est explicitement sans authentification,
+# retirer env_key seulement dans ce profil de laboratoire.
+
+model = "qwen4-35b-a3b"
+model_provider = "corex_labo"
+model_context_window = 65536
+model_auto_compact_token_limit = 49152
+sandbox_mode = "workspace-write"
+approval_policy = "on-request"
+web_search = "disabled"
+
+[model_providers.corex_labo]
+name = "OXX Core X - laboratoire"
+base_url = "http://127.0.0.1:18081/v1"
+wire_api = "responses"
+requires_openai_auth = false
+env_key = "COREX_LAB_API_KEY"
+supports_websockets = false
+supports_standalone_web_search = false
+
+[sandbox_workspace_write]
+network_access = false
+
+[analytics]
+enabled = false
+
+[features]
+apps = false
+plugins = false
+remote_models = false
+remote_control = false
+remote_compaction_v2 = false
+daemon_auto_start = false
+daemon_updates = false
+memories = false
