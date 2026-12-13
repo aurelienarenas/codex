@@ -59,9 +59,10 @@ function cleSession(projet, session) {
 
 export async function demarrerPontLoopback({
   envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
-  authentification, origineHttps, moteur, attesterFinalesLocales = false,
+  authentification, origineHttps, moteur, attesterFinalesLocales = false, port = 0,
 } = {}) {
   if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
+  if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new TypeError('Port du pont invalide.');
   const externe = origineHttps && new URL(origineHttps);
   if (externe && (!authentification || externe.protocol !== 'https:' || externe.origin !== origineHttps)) {
     throw new TypeError('Origine HTTPS authentifiée requise.');
@@ -255,8 +256,12 @@ export async function demarrerPontLoopback({
   const serveur = createServer(traiterHttp);
   serveur.on('checkContinue', traiterHttp);
   authentification?.lier({ autoriser, revoquer });
-  serveur.listen({ host: hote, port: 0 });
-  await once(serveur, 'listening');
+  serveur.listen({ host: hote, port });
+  try { await once(serveur, 'listening'); }
+  catch (erreur) {
+    authentification?.fermer();
+    throw erreur;
+  }
 
   function fermer() {
     if (fermeture) return fermeture;

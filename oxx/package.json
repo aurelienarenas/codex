@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --test server/*.test.mjs cli/*.test.mjs",
+    "test": "node --test server/*.test.mjs cli/*.test.mjs deploiement/*.test.mjs",
     "demo": "node server/demo-web-codex.mjs"
   }
 }

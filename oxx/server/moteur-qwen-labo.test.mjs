@@ -6,6 +6,8 @@ import { demarrerRelaisQwenLabo, MODELE_QWEN_LABO, verifierMoteurQwenLabo } from
 
 const cle = 'cle-factice-qwen-labo';
 const env = { COREX_LAB_API_KEY: cle };
+const cleProd = 'cle-factice-qwen-prod';
+const envProd = { ...env, COREX_PROD_API_KEY: cleProd };
 
 test('la sonde interroge uniquement le catalogue labo authentifié et exige l’alias exact', async () => {
   const appels = [];
@@ -35,6 +37,29 @@ test('une clé absente ou invalide bloque la sonde avant toute requête', async 
     }), /Renseigner COREX_LAB_API_KEY/u);
   }
   assert.equal(appels, 0);
+});
+
+test('la sonde de production utilise son adresse fixe et exige sa propre clé', async () => {
+  const appels = [];
+  function fetchImpl(url, options) {
+    appels.push({ url, options });
+    return Response.json({ object: 'list', data: [{ id: MODELE_QWEN_LABO }] });
+  }
+  for (const valeur of [undefined, '', cleProd + '\n']) {
+    await assert.rejects(verifierMoteurQwenLabo({
+      production: true, env: { ...env, COREX_PROD_API_KEY: valeur }, fetchImpl,
+    }), /Renseigner COREX_PROD_API_KEY/u);
+  }
+  assert.equal(appels.length, 0);
+  assert.equal(await verifierMoteurQwenLabo({
+    production: true,
+    env: { ...envProd, COREX_PROD_BASE_URL: 'https://externe.invalid', HTTP_PROXY: 'http://externe.invalid' },
+    fetchImpl,
+  }), MODELE_QWEN_LABO);
+  assert.equal(appels.length, 1);
+  assert.equal(appels[0].url, 'http://127.0.0.1:8081/v1/models');
+  assert.equal(appels[0].options.redirect, 'error');
+  assert.equal(appels[0].options.headers.Authorization, 'Bearer ' + cleProd);
 });
 
 test('redirection, refus d’authentification et erreur réseau échouent sans repli ni donnée brute', async () => {
@@ -87,7 +112,7 @@ test('le même délai borne la requête et la lecture du catalogue', async () =>
 const cleApp = 'cle-factice-app-server';
 const corpsValide = JSON.stringify({ model: MODELE_QWEN_LABO, stream: true, input: 'Test' });
 
-async function ouvrirRelais(t, traiter, delaiInactiviteMs) {
+async function ouvrirRelais(t, traiter, optionsRelais = {}) {
   const moteur = createServer(traiter);
   const pret = once(moteur, 'listening');
   moteur.listen(0, '127.0.0.1');
@@ -98,7 +123,7 @@ async function ouvrirRelais(t, traiter, delaiInactiviteMs) {
   });
   const appels = [];
   const relais = await demarrerRelaisQwenLabo({
-    cleMoteur: cle, cleApp, delaiInactiviteMs,
+    cleMoteur: cle, cleApp, ...optionsRelais,
     ouvrirRequete(url, options) {
       appels.push({ url, options });
       return request('http://127.0.0.1:' + moteur.address().port + '/v1/responses', options);
@@ -134,14 +159,65 @@ test('le relais borne les routes et le corps, puis transmet le SSE au moteur fix
 });
 
 test('le relais refuse les redirections sans en transmettre la cible ou le corps', async (t) => {
-  const { publier, appels } = await ouvrirRelais(t, (_, res) => {
-    res.writeHead(307, { Location: 'https://externe.invalid/' + cle }).end(cle);
-  });
-  const reponse = await publier();
-  assert.equal(reponse.status, 502);
-  assert.equal(reponse.headers.has('location'), false);
-  assert.equal(await reponse.text(), '');
-  assert.equal(appels.length, 1);
+  for (const production of [false, true]) {
+    const { publier, appels } = await ouvrirRelais(t, (_, res) => {
+      res.writeHead(307, { Location: 'https://externe.invalid/' + cle }).end(cle);
+    }, { production, env: envProd });
+    const reponse = await publier();
+    assert.equal(reponse.status, 502);
+    assert.equal(reponse.headers.has('location'), false);
+    assert.equal(await reponse.text(), '');
+    assert.equal(appels.length, 1);
+  }
+});
+
+test('le relais de production refuse les pièces jointes et conserve le texte et les échanges de fonctions', async (t) => {
+  const recus = [];
+  const { publier, appels } = await ouvrirRelais(t, async (req, res) => {
+    const morceaux = [];
+    for await (const partie of req) morceaux.push(partie);
+    recus.push(Buffer.concat(morceaux).toString('utf8'));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end('data: témoin\n\n');
+  }, { production: true, env: envProd });
+  const corps = (input) => JSON.stringify({ model: MODELE_QWEN_LABO, stream: true, input });
+  for (const input of [
+    [{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,test' }] }],
+    [{ role: 'user', content: [{ type: 'input_file', file_id: 'file-test' }] }],
+    [{ type: 'input_audio', audio_url: 'data:audio/wav;base64,test' }],
+    [{ type: 'function_call_output', output: [{ type: 'input_image', image_url: 'test' }] }],
+    [{ type: 'custom_tool_call_output', output: [{ type: 'input_video', video_url: 'test' }] }],
+    [{ role: 'user', content: 'Texte', attachments: [{ file_id: 'file-test' }] }],
+    [{ role: 'user', content: [{ type: 'input_text', text: 'Texte', audio_id: 'audio-test' }] }],
+  ]) {
+    assert.equal((await publier(undefined, corps(input))).status, 400);
+  }
+  assert.equal(appels.length, 0);
+  const corpsTexte = corps([
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Mention de input_image.' }] },
+    { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Résumé' }] },
+    { type: 'function_call', name: 'recherche', call_id: 'call-test', arguments: '{"type":"input_image"}' },
+    { type: 'function_call_output', call_id: 'call-test', output: 'Réponse de la fonction' },
+    { type: 'custom_tool_call_output', call_id: 'custom-test', output: [{ type: 'input_text', text: 'Texte' }] },
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Réponse' }] },
+  ]);
+  for (const corpsRequete of [corpsValide, corpsTexte]) {
+    const reponse = await publier(undefined, corpsRequete);
+    assert.equal(reponse.status, 200);
+    assert.equal(await reponse.text(), 'data: témoin\n\n');
+  }
+  assert.equal(appels.length, 2);
+  for (const appel of appels) {
+    assert.equal(appel.url, 'http://127.0.0.1:8081/v1/responses');
+    assert.equal(appel.options.agent, false);
+    assert.equal(appel.options.headers.Authorization, 'Bearer ' + cleProd);
+  }
+  assert.deepEqual(recus, [corpsValide, corpsTexte]);
+});
+
+test('le relais de production exige sa clé dans l’environnement', async () => {
+  await assert.rejects(demarrerRelaisQwenLabo({
+    production: true, env, cleMoteur: cleProd, cleApp,
+  }), /Renseigner COREX_PROD_API_KEY/u);
 });
 
 test('la fermeture côté client interrompt le flux vers le moteur', { timeout: 5000 }, async (t) => {
@@ -161,7 +237,7 @@ test('la fermeture côté client interrompt le flux vers le moteur', { timeout: 
 test('le relais ferme un flux quand le moteur reste inactif', { timeout: 5000 }, async (t) => {
   const { publier } = await ouvrirRelais(t, (_, res) => {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' }).write('data: début\n\n');
-  }, 100);
+  }, { delaiInactiviteMs: 100 });
   const flux = await publier();
   assert.equal(flux.status, 200);
   await assert.rejects(flux.text());

@@ -16,14 +16,17 @@ const [binaire, dossier, variante, ...extra] = process.argv.slice(2);
 const sondePanne = variante === '--sonde-panne';
 const sondeRegistre = variante === '--sonde-registre';
 const qwenLabo = variante === '--qwen4-labo';
-const laboAuthentifie = variante === '--labo-authentifie' || qwenLabo;
+const service = variante === '--service';
+const moteurLocal = qwenLabo || service;
+const laboAuthentifie = variante === '--labo-authentifie' || moteurLocal;
+const nomProjet = service ? 'projets' : 'catalogue';
 const perteDemarrage = /^--sonde-demarrage=(perte|retard|inconnu)$/u.exec(variante ?? '')?.[1];
 if (extra.length || (variante && !sondePanne && !sondeRegistre && !laboAuthentifie && !perteDemarrage)
     || !isAbsolute(binaire ?? '') || !isAbsolute(dossier ?? '')) {
   throw new Error('Indiquer un binaire Codex et un dossier d’artefacts existant par leurs chemins absolus.');
 }
 const authentification = laboAuthentifie ? await creerAuthentification({
-  comptes: [{ identifiant: process.env.OXX_IDENTIFIANT, secret: process.env.OXX_SECRET, projets: ['catalogue'] }],
+  comptes: [{ identifiant: process.env.OXX_IDENTIFIANT, secret: process.env.OXX_SECRET, projets: [nomProjet] }],
   dureeAccesMs: process.env.OXX_DUREE_ACCES_MS === undefined ? undefined : Number(process.env.OXX_DUREE_ACCES_MS),
 }) : undefined;
 if (laboAuthentifie) delete process.env.OXX_SECRET;
@@ -37,7 +40,12 @@ const passage = await mkdtemp(join(parent, 'web-codex-cpu-'));
 let maison = join(passage, 'codex');
 const registrePartage = laboAuthentifie ? process.env.OXX_REGISTRE_ADMISSION_LABO : undefined;
 const cheminEtat = laboAuthentifie ? process.env.OXX_ETAT_LABO : undefined;
-if ((qwenLabo || cheminEtat) && !registrePartage) throw new Error('Un registre d’admission de laboratoire est requis.');
+const cheminProjet = service ? process.env.OXX_PROJET_SERVICE : undefined;
+if ((moteurLocal || cheminEtat) && !registrePartage) throw new Error('Un registre d’admission est requis.');
+if (service && (!cheminEtat || !isAbsolute(cheminProjet ?? '') || !process.env.OXX_ORIGINE_HTTPS)) {
+  throw new Error('Le service exige une origine HTTPS, un état durable et un projet local absolu.');
+}
+const projetService = service ? await realpath(cheminProjet) : undefined;
 let fichierRegistre = join(passage, 'intentions.sqlite');
 let cleRegistre = randomBytes(32);
 if (registrePartage) {
@@ -164,6 +172,12 @@ let defautDemarrage;
 
 function reponse(statut, verdict, autres = {}) {
   return { statut, corps: { verdict, ...autres } };
+}
+
+function verifierProfil(resultat, production) {
+  return resultat?.sandbox?.type === 'readOnly' && resultat.sandbox.networkAccess === false &&
+    resultat.approvalPolicy === 'never' &&
+    (!production || resultat.activePermissionProfile?.id === 'oxx_service');
 }
 
 function envoyer(trame) {
@@ -328,7 +342,7 @@ async function fermer() {
 }
 
 try {
-  const projets = new Map([['catalogue', 'Atelier catalogue']]);
+  const projets = new Map([[nomProjet, service ? 'Projets locaux' : 'Atelier catalogue']]);
   if (!cheminEtat) projets.set('stock', 'Atelier stock');
   if (cheminEtat) {
     const { ouvrirEtatLabo } = await import('./etat-labo.mjs');
@@ -338,34 +352,44 @@ try {
     await mkdir(maison);
   }
   registre = ouvrirRegistreIntentions(fichierRegistre, cleRegistre, { admissionPartagee: Boolean(registrePartage) });
-  for (const serveur of qwenLabo ? [proxy] : [mock, proxy]) {
+  for (const serveur of moteurLocal ? [proxy] : [mock, proxy]) {
     const pret = once(serveur, 'listening');
     serveur.listen(0, '127.0.0.1');
     await pret;
   }
   const url = (serveur) => 'http://127.0.0.1:' + serveur.address().port;
-  let urlMoteur = qwenLabo ? undefined : url(mock);
-  if (qwenLabo) {
+  let urlMoteur = moteurLocal ? undefined : url(mock);
+  if (moteurLocal) {
     const { verifierMoteurQwenLabo, demarrerRelaisQwenLabo } = await import('./moteur-qwen-labo.mjs');
-    await verifierMoteurQwenLabo();
-    relaisQwen = await demarrerRelaisQwenLabo({ cleMoteur: process.env.COREX_LAB_API_KEY, cleApp: cleSimulateur });
+    await verifierMoteurQwenLabo({ production: service });
+    relaisQwen = await demarrerRelaisQwenLabo({ cleMoteur: service ? undefined : process.env.COREX_LAB_API_KEY,
+      cleApp: cleSimulateur, production: service });
     urlMoteur = relaisQwen.url;
     delete process.env.COREX_LAB_API_KEY;
+    delete process.env.COREX_PROD_API_KEY;
   }
   const config = await readFile(new URL('config-labo.example.toml', import.meta.url), 'utf8');
-  const isolement = config
+  let isolement = config
     .replace('http://127.0.0.1:18081/v1', urlMoteur + '/v1')
     .replace('wire_api = "responses"', 'wire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 0')
     .replace('sandbox_mode = "workspace-write"', 'sandbox_mode = "read-only"')
     .replace('approval_policy = "on-request"', 'approval_policy = "never"')
     .replace('[features]', '[features]\nshell_tool = false\nshell_snapshot = false\ndefault_mode_request_user_input = true');
-  for (const ligne of [`base_url = "${urlMoteur}/v1"`, 'sandbox_mode = "read-only"',
+  if (service) {
+    isolement = isolement.replace('sandbox_mode = "read-only"', 'default_permissions = "oxx_service"')
+      .replace(/\[sandbox_workspace_write\]\r?\nnetwork_access = false/u, '[windows]\nsandbox = "mxc"\n\n' +
+        '[permissions.oxx_service.filesystem]\n":minimal" = "read"\n' +
+        JSON.stringify(projetService) + ' = "read"\n\n[permissions.oxx_service.network]\nenabled = false');
+  }
+  for (const ligne of [`base_url = "${urlMoteur}/v1"`, service ? 'default_permissions = "oxx_service"' : 'sandbox_mode = "read-only"',
     'approval_policy = "never"', 'shell_tool = false', 'requires_openai_auth = false']) {
     if (!isolement.split(/\r?\n/u).includes(ligne)) throw new Error('Profil synthétique incompatible.');
   }
   await writeFile(join(maison, 'config.toml'), isolement);
-  const env = Object.fromEntries(Object.entries(process.env)
-    .filter(([cle]) => /^(path|systemroot|windir|comspec|pathext|temp|tmp|systemdrive|processor_architecture)$/i.test(cle)));
+  const clesEnv = service
+    ? /^(path|systemroot|windir|comspec|pathext|temp|tmp|systemdrive|processor_architecture|localappdata|userprofile)$/iu
+    : /^(path|systemroot|windir|comspec|pathext|temp|tmp|systemdrive|processor_architecture)$/iu;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([cle]) => clesEnv.test(cle)));
   Object.assign(env, { CODEX_HOME: maison, COREX_LAB_API_KEY: cleSimulateur, NO_PROXY: '127.0.0.1',
     HTTP_PROXY: url(proxy), HTTPS_PROXY: url(proxy), ALL_PROXY: url(proxy) });
   enfant = spawn(binaire, ['app-server', '--listen', 'stdio://', '--strict-config',
@@ -385,16 +409,20 @@ try {
     capabilities: { experimentalApi: true } });
   if (!init.result?.userAgent) throw new Error('Initialisation refusée.');
   await envoyer({ method: 'initialized' });
+  if (service && (await appeler('windowsSandbox/readiness')).result?.status !== 'ready') {
+    throw new Error('Le bac à sable Windows MXC du service doit être prêt.');
+  }
   const sessions = [];
   const historiques = new Map();
   for (const [projet, titre] of projets) {
-    const cwd = etatLabo?.dossierProjet(projet) ?? join(passage, projet);
+    const cwd = projetService ?? etatLabo?.dossierProjet(projet) ?? join(passage, projet);
     if (!etatLabo) await mkdir(cwd);
+    const permissions = service ? { permissions: 'oxx_service' } : { sandbox: 'read-only' };
     const ancien = etatLabo?.sessions?.find((session) => session.projet === projet);
     if (ancien) {
-      const { result } = await appeler('thread/resume', { threadId: ancien.session, cwd, sandbox: 'read-only' });
+      const { result } = await appeler('thread/resume', { threadId: ancien.session, cwd, ...permissions });
       if (result?.thread?.id !== ancien.session || await realpath(result.thread.cwd) !== await realpath(cwd) ||
-          result.sandbox?.type !== 'readOnly' || result.sandbox.networkAccess !== false) {
+          !verifierProfil(result, service)) {
         throw new Error('Le fil persistant ne correspond plus à son projet de laboratoire.');
       }
       const lecture = await appeler('thread/read', { threadId: ancien.session, includeTurns: true });
@@ -406,8 +434,11 @@ try {
       sessions.push({ projet, titre, session: ancien.session });
       continue;
     }
-    const thread = (await appeler('thread/start', { cwd, ephemeral: false, sandbox: 'read-only' })).result?.thread;
-    if (!thread?.id) throw new Error('Création de session refusée.');
+    const { result } = await appeler('thread/start', { cwd, ephemeral: false, ...permissions });
+    const thread = result?.thread;
+    if (!thread?.id || !verifierProfil(result, service) || (service && await realpath(thread.cwd) !== projetService)) {
+      throw new Error('Création de session refusée.');
+    }
     sessions.push({ projet, titre, session: thread.id });
   }
   if (etatLabo && !etatLabo.sessions) {
@@ -471,8 +502,8 @@ try {
   };
   async function ouvrirPont() {
     pont = await demarrerPontLoopback({
-      ressourcesDemo, authentification, tours, moteur: qwenLabo ? 'Qwen4 · labo' : undefined,
-      attesterFinalesLocales: qwenLabo,
+      ressourcesDemo, authentification, tours, moteur: service ? 'Qwen4' : qwenLabo ? 'Qwen4 · labo' : undefined,
+      attesterFinalesLocales: moteurLocal, port: service ? 8507 : 0,
       origineHttps: laboAuthentifie ? process.env.OXX_ORIGINE_HTTPS : undefined,
       envoyer: async (_, trame) => {
         await envoyer(trame);

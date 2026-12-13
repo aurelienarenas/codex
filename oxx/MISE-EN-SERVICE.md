@@ -1,5 +1,17 @@
 # Mise en service d’OXX Codex
 
+## Service candidat sur Core X
+
+Le 13 décembre 2026, le backend OXX a démarré sur le port local 8507 avec le Qwen4 déjà chargé. Le lancement vérifie l’état prêt de Windows MXC, le profil nommé, le répertoire du projet et le mode lecture seule. Le compte est lié à un seul projet. Le contrôleur Windows charge la configuration privée et les secrets protégés par DPAPI. Le backend et la passerelle ont des commandes de démarrage et d’arrêt distinctes.
+
+| Accès | Résultat sur le Qwen4 de Core X |
+| --- | --- |
+| CLI | Un tour. Réponse exacte attestée par OXX et même fil après renouvellement des droits. 50,66 s jusqu’au verdict. |
+| Application Windows | La fenêtre WinForms s’authentifie et retrouve le message CLI suivi de la réponse exacte. |
+| Navigateur PC et mobile émulé | Chromium retrouve le même fil dans le bon ordre, restaure l’accès après actualisation et revient à la connexion après déconnexion. Les deux vues tiennent dans leur largeur. |
+
+La suite automatisée passe 82 tests, dont 5 sur la passerelle et le contrôle de ses entrées. Le contrôle automatique de la machine a bloqué le lancement de la passerelle de préparation sur le port 18504. Le frontal HTTPS réel, le téléphone réel et le workflow d’écriture de bout en bout avec Qwen4 restent à qualifier. Le port de service public garde sa route Pi Web et Bonsai. Le Qwen4 de référence tourne toujours.
+
 ## Vérification des clients
 
 Les quatre accès utilisent le même backend, le même moteur et les mêmes droits par projet. Le contrôle final se fait dans un projet de test avec un fil commun. Laisser Pi Web disponible jusqu’à la validation du retour arrière.

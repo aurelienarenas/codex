@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer, request } from 'node:http';
+import { createConnection } from 'node:net';
+import { test } from 'node:test';
+import { creerPasserelle } from './passerelle.mjs';
+
+const origineHttps = 'https://oxx.exemple.invalid';
+const emetteur = 'https://exemple.cloudflareaccess.com';
+const audience = 'a'.repeat(64);
+const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'valide', alg: 'RS256', use: 'sig' };
+
+function jeton(modifications = {}, entete = {}, cle = privateKey) {
+  function encoder(objet) { return Buffer.from(JSON.stringify(objet)).toString('base64url'); }
+  const enteteJwt = encoder({ alg: 'RS256', kid: jwk.kid, ...entete });
+  const charge = encoder({ iss: emetteur, aud: [audience], exp: Date.now() / 1000 + 300, ...modifications });
+  const donnees = enteteJwt + '.' + charge;
+  return donnees + '.' + sign('RSA-SHA256', Buffer.from(donnees), cle).toString('base64url');
+}
+
+async function ecouter(contexte, serveur) {
+  serveur.listen(0, '127.0.0.1');
+  contexte.after(() => new Promise((resolve) => {
+    serveur.close(resolve);
+    serveur.closeAllConnections();
+  }));
+  await once(serveur, 'listening');
+  return serveur.address().port;
+}
+
+async function monter(contexte, traiter, options) {
+  const portAmont = await ecouter(contexte, createServer(traiter));
+  const passerelle = creerPasserelle({
+    origineHttps, emetteur, audience,
+    appelerAmont(options, recevoir) {
+      assert.equal(options.hostname, '127.0.0.1');
+      assert.equal(options.port, 8507);
+      assert.equal(options.agent, false);
+      return request({ ...options, port: portAmont }, recevoir);
+    },
+    async chargerCles(url) {
+      assert.equal(url.href, emetteur + '/cdn-cgi/access/certs');
+      return { keys: [jwk] };
+    },
+    ...options,
+  });
+  const port = await ecouter(contexte, passerelle);
+  return {
+    port,
+    appeler(path, method = 'GET', headers = {}, corps) {
+      return new Promise((resolve, reject) => {
+        const appel = request({ hostname: '127.0.0.1', port, path, method, headers }, resolve);
+        appel.on('error', reject);
+        appel.end(corps);
+      });
+    },
+  };
+}
+
+async function lire(reponse) {
+  const morceaux = [];
+  for await (const morceau of reponse) morceaux.push(morceau);
+  return Buffer.concat(morceaux).toString('utf8');
+}
+
+test('relais local et public, identité Access et en-têtes HTTP', async (t) => {
+  const requetes = [];
+  const { appeler, port } = await monter(t, async (requete, reponse) => {
+    requetes.push({ path: requete.url, headers: requete.headers, corps: await lire(requete) });
+    reponse.writeHead(201, {
+      'set-cookie': ['oxx=jeton; HttpOnly; Secure', 'autre=2; Secure'],
+      'access-control-allow-origin': '*',
+      'connection': 'x-amont',
+      'x-amont': 'masqué',
+    });
+    reponse.end('OXX');
+  });
+  const autorisationOxx = { cookie: 'oxx=actif', authorization: 'Bearer oxx-app' };
+  const host = new URL(origineHttps).host;
+  for (const [origine, headers] of [
+    ['http://127.0.0.1:' + port, {}],
+    [origineHttps, {
+      host, 'cf-access-jwt-assertion': jeton(), 'x-forwarded-host': 'usurpe.exemple.invalid',
+      connection: 'x-secret', 'x-secret': 'masqué',
+    }],
+  ]) {
+    const reponse = await appeler('/tour/demarrer?projet=a%2Bb', 'POST', {
+      ...headers, ...autorisationOxx, origin: origine, 'content-type': 'application/json',
+    }, '{"texte":"bonjour"}');
+    assert.equal(reponse.statusCode, 201);
+    assert.deepEqual(reponse.headers['set-cookie'], ['oxx=jeton; HttpOnly; Secure', 'autre=2; Secure']);
+    assert.equal(reponse.headers['access-control-allow-origin'], undefined);
+    assert.equal(reponse.headers['x-amont'], undefined);
+    assert.equal(await lire(reponse), 'OXX');
+  }
+  assert.equal(requetes[0].headers.host, '127.0.0.1:8507');
+  assert.equal(requetes[0].headers.origin, 'http://127.0.0.1:8507');
+  assert.equal(requetes[1].headers.host, host);
+  assert.equal(requetes[1].headers.origin, origineHttps);
+  for (const { path, headers, corps } of requetes) {
+    assert.equal(path, '/tour/demarrer?projet=a%2Bb');
+    assert.equal(corps, '{"texte":"bonjour"}');
+    assert.equal(headers.cookie, autorisationOxx.cookie);
+    assert.equal(headers.authorization, autorisationOxx.authorization);
+    assert.equal(headers['cf-access-jwt-assertion'], undefined);
+    assert.equal(headers['x-forwarded-host'], undefined);
+    assert.equal(headers['x-secret'], undefined);
+  }
+  const viaCookie = await appeler('/', 'GET', { host, cookie: 'CF_Authorization=' + jeton() });
+  assert.equal(viaCookie.statusCode, 201);
+  await lire(viaCookie);
+});
+
+test('refuse avant le relais les hôtes, origines, cibles et jetons invalides', async (t) => {
+  let passages = 0;
+  let demandesCles = 0;
+  const { appeler } = await monter(t, (_requete, reponse) => { passages++; reponse.end(); }, {
+    async chargerCles() { demandesCles++; return { keys: [jwk] }; },
+  });
+  const host = new URL(origineHttps).host;
+  const autreCle = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+  for (const [cible, method, headers, attendu] of [
+    ['/', 'GET', { host: host + ':443' }, 403],
+    ['/', 'GET', { host: 'exemple.invalide', 'cf-access-jwt-assertion': jeton() }, 403],
+    ['/', 'GET', { host, origin: 'https://autre.exemple.invalid', 'cf-access-jwt-assertion': jeton() }, 403],
+    ['/', 'GET', { 'cf-ray': 'exemple' }, 403],
+    ['/', 'GET', { 'x-forwarded-host': host }, 403],
+    ['/', 'GET', { host }, 403],
+    ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({}, { alg: 'none' }) }, 403],
+    ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({ exp: 1 }) }, 403],
+    ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({ nbf: Date.now() / 1000 + 300 }) }, 403],
+    ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({ iss: 'https://autre.cloudflareaccess.com' }) }, 403],
+    ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({ aud: 'autre' }) }, 403],
+    ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({}, { kid: 'inconnu' }) }, 403],
+    ['/', 'GET', { host, 'cf-access-jwt-assertion': jeton({}, {}, autreCle) }, 403],
+    ['http://127.0.0.1:8081/', 'GET', {}, 400],
+    ['//127.0.0.1:8081/', 'GET', {}, 400],
+    ['/', 'OPTIONS', {}, 405],
+  ]) {
+    const reponse = await appeler(cible, method, headers);
+    assert.equal(reponse.statusCode, attendu);
+    assert.equal(reponse.headers['access-control-allow-origin'], undefined);
+    await lire(reponse);
+  }
+  assert.equal(passages, 0);
+  assert.equal(demandesCles, 1);
+});
+
+test('health sonde uniquement la configuration authentifiée, sans transmettre les identifiants', async (t) => {
+  let configuration = { authentification: true };
+  const { appeler } = await monter(t, (requete, reponse) => {
+    assert.equal(requete.url, '/configuration');
+    assert.equal(requete.method, 'GET');
+    assert.equal(requete.headers.cookie, undefined);
+    assert.equal(requete.headers.authorization, undefined);
+    reponse.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+    reponse.end(JSON.stringify(configuration));
+  });
+  const headers = { cookie: 'oxx=actif', authorization: 'Bearer oxx-app' };
+  const pret = await appeler('/health', 'GET', headers);
+  assert.equal(pret.statusCode, 200);
+  assert.equal(await lire(pret), '{"verdict":"pret"}');
+  configuration = { authentification: false };
+  const indisponible = await appeler('/health', 'GET', headers);
+  assert.equal(indisponible.statusCode, 503);
+  assert.equal(await lire(indisponible), '{"verdict":"oxx_indisponible"}');
+});
+
+test('flux transmis avant la fin et POST interrompu jamais rejoué', async (t) => {
+  let terminerFlux;
+  let post = 0;
+  const { appeler } = await monter(t, (requete, reponse) => {
+    if (requete.method === 'POST') {
+      post++;
+      requete.resume();
+      return;
+    }
+    reponse.write('premier');
+    terminerFlux = () => reponse.end('second');
+  }, { delaiMs: 200 });
+  const flux = await appeler('/');
+  const morceaux = flux[Symbol.asyncIterator]();
+  assert.equal((await morceaux.next()).value.toString(), 'premier');
+  terminerFlux();
+  assert.equal((await morceaux.next()).value.toString(), 'second');
+  assert.equal((await morceaux.next()).done, true);
+
+  const interrompu = await appeler('/confirmation', 'POST', {}, '{}');
+  assert.equal(interrompu.statusCode, 503);
+  assert.equal(await lire(interrompu), '{"verdict":"oxx_indisponible"}');
+  assert.equal(post, 1);
+});
+
+test('refuse CONNECT et Upgrade sans atteindre OXX', async (t) => {
+  let passages = 0;
+  const { port } = await monter(t, (_requete, reponse) => { passages++; reponse.end(); });
+  for (const requete of [
+    'CONNECT 127.0.0.1:8081 HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\n\r\n',
+    'GET / HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+  ]) {
+    const socket = createConnection({ port, host: '127.0.0.1' });
+    socket.setTimeout(1_000, () => socket.destroy(new Error('Délai du test écoulé.')));
+    socket.write(requete);
+    assert.match(await lire(socket), /^HTTP\/1\.1 405 /u);
+  }
+  assert.equal(passages, 0);
+});
