@@ -217,6 +217,8 @@ La sonde du journal reproduit le défaut sur quatre voies. Les quatre témoins c
 node --test oxx/deploiement/eprouver-plafond-journal.mjs
 ```
 
+La copie CPU confirme que `--n-predict 48` fournit ici le défaut de génération. Une demande explicite à 64 produit 64 jetons. Les terminaux JSON et SSE déclarent tous une réponse achevée, y compris au plafond et après un arrêt demandé au point à 13 jetons sur 48. Les 42 cas de la matrice et les six témoins concordent. La preuve attendue du relais doit garder le budget de la requête et le nombre de jetons de la réponse liés au même tour. [Mesures b13083](https://github.com/aurelienarenas/veille-ia-locale/blob/925882d3a5a2d721711712b3da0859f2966b32bd/recherches/corex-agent-qualite/codex-oxx/README.md#limite-de-g%C3%A9n%C3%A9ration-sur-b13083-en-copie-cpu)
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
