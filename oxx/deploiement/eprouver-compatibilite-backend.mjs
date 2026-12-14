@@ -15,8 +15,10 @@ import { creerPasserelle } from './passerelle.mjs';
 import { examinerEtatReprise } from './verifier-etat-reprise.mjs';
 
 const [binaire, option, ...extra] = process.argv.slice(2);
-assert.ok(isAbsolute(binaire ?? '') && !extra.length && [undefined, '--migration', '--transfert-passerelle'].includes(option),
-  'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX [--migration|--transfert-passerelle]');
+const repriseFermee = option === '--reprise-fermee';
+assert.ok(isAbsolute(binaire ?? '') && !extra.length &&
+  [undefined, '--migration', '--transfert-passerelle', '--reprise-fermee'].includes(option),
+  'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX [--migration|--transfert-passerelle|--reprise-fermee]');
 
 const hote = '127.0.0.1';
 const portService = 8507;
@@ -130,7 +132,7 @@ async function verifierEtat(statut, verdict, lecture) {
   assert.deepEqual(health.corps, { verdict, lecture });
   if (!portBackend) return;
   const disponibilite = await appeler('/disponibilite');
-  if (statut === 503) {
+  if (statut === 503 && verdict === 'inconnu') {
     assert.equal(disponibilite.statut, 404);
     assert.deepEqual(disponibilite.corps, { verdict: 'route_inconnue' });
     return;
@@ -163,6 +165,18 @@ function lirePreuves() {
       SELECT client, session, tour, phase, statut_terminal, preuves_finales.empreinte
       FROM intentions LEFT JOIN preuves_finales USING (client) ORDER BY client
     `).all();
+  } finally { db.close(); }
+}
+
+function basculerAdmissionTemoin(phaseOrigine, phaseCible) {
+  const db = new DatabaseSync(registre);
+  try {
+    // Le fichier temporaire n’est accessible à aucun moteur réel. Cette bascule simule l’autorité de maintenance.
+    const changement = db.prepare(`
+      UPDATE admission SET phase = ?, generation = generation + 1
+      WHERE singleton = 1 AND phase = ? AND NOT EXISTS (SELECT 1 FROM travaux_ouverts)
+    `).run(phaseCible, phaseOrigine);
+    assert.equal(changement.changes, 1);
   } finally { db.close(); }
 }
 
@@ -341,6 +355,24 @@ campagne: try {
     return { acces, epoque: journal.epoque };
   }
 
+  async function verifierFermeture(acces, epoque) {
+    await verifierEtat(503, 'indisponible', true);
+    const lecture = await lireJournal(cible, acces);
+    assert.equal(lecture.epoque, epoque);
+    assert.deepEqual(selectionnerHistorique(lecture), historique);
+    const depart = await appeler(demarrageTour, {
+      ...acces, donnees: { epoque, texte: 'Tour interdit pendant la maintenance de copie.', clientId: randomUUID() },
+    });
+    assert.equal(depart.statut, 409);
+    assert.deepEqual(depart.corps, { verdict: 'corex_occupe' });
+    assert.deepEqual(lirePreuves(), preuves);
+  }
+
+  if (repriseFermee) {
+    basculerAdmissionTemoin('ouverte', 'reservee');
+    await verifierFermeture(accesAvant, avant.epoque);
+  }
+
   const arret = performance.now();
   await arreterBackend();
   const arretMs = mesurer(arret);
@@ -350,12 +382,20 @@ campagne: try {
   assert.equal(etatArrete.profilVerrouille, false);
   assert.equal(etatArrete.tracesLocales, 1);
   assert.equal(etatArrete.registre.preuvesFinales, 1);
+  if (repriseFermee) assert.equal(etatArrete.registre.phase, 'reservee');
   await verifierEtat(503, 'inconnu', false);
   await demarrerBackend();
-  await verifierEtat(200, 'pret', true);
+  if (repriseFermee) await verifierEtat(503, 'indisponible', true);
+  else await verifierEtat(200, 'pret', true);
   const repriseMs = mesurer(reprise);
   const apres = await verifierContinuite(accesAvant, avant.epoque);
   const compteEtJournalMs = mesurer(reprise);
+  if (repriseFermee) {
+    await verifierFermeture(apres.acces, apres.epoque);
+    basculerAdmissionTemoin('reservee', 'ouverte');
+    await verifierEtat(200, 'pret', true);
+    assert.deepEqual(selectionnerHistorique(await lireJournal(cible, apres.acces)), historique);
+  }
 
   let retourHistorique;
   if (historiqueDemo) {
@@ -380,7 +420,9 @@ campagne: try {
     assert.equal(panne, undefined);
   }
   bilan = { version, ...(historiqueDemo && { revisionHistorique, disponibiliteBackendHistorique: 404, retourHistorique }),
-    disponibilite: [historiqueDemo ? 503 : 200, 503, 200], disponibiliteBackend: 'pret', compteReauthentifie: true,
+    disponibilite: repriseFermee ? [200, 503, 503, 503, 200] : [historiqueDemo ? 503 : 200, 503, 200],
+    ...(repriseFermee && { maintenance: { lecturesAuthentifiees: 2, refusAvantAdmission: 2, requetesAjoutees: 0 } }),
+    disponibiliteBackend: 'pret', compteReauthentifie: true,
     memeSession: true, journalAtteste: true, empreinteFinaleConservee: true, entreesJournal: historique.length,
     requetesSimulateur: 1, etatArrete,
     refus: { anonyme: 401, horsProjet: 403, ancienJeton: 401, ancienCookie: 401, ancienneEpoque: 409, doublon: 409 },
