@@ -889,8 +889,12 @@ function creerCarte(contexte, ligne) {
   const entete = noeud('div', undefined, 'entry-header');
   const type = libellesTypes[ligne.type] ?? ligne.type;
   entete.append(noeud('h2', type, 'entry-type'));
-  const etat = noeud('span', libellesEtats[ligne.etat] ?? ligne.etat, 'entry-state');
-  etat.dataset.state = ligne.etat;
+  // Classement natif : seulement pour un agentMessage dont classement et attestation concordent.
+  const complete = ligne.type === 'agentMessage' && ligne.classementNatif === 'complete' && ligne.finaleAttestee === true;
+  const partielle = ligne.type === 'agentMessage' && ligne.classementNatif === 'partielle' && ligne.finaleAttestee === false;
+  const etat = noeud('span', complete ? 'Réponse complète' : partielle ? 'Réponse partielle'
+    : libellesEtats[ligne.etat] ?? ligne.etat, 'entry-state');
+  etat.dataset.state = complete ? 'termine' : partielle ? 'partiel' : ligne.etat;
   entete.append(etat);
   article.append(entete);
   if (ligne.titre) article.append(noeud('p', ligne.titre, 'entry-title'));
