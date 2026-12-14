@@ -319,24 +319,36 @@ export async function demarrerPontLoopback({
         const ancrage = journal.ancrageConfirmationRestauree(tourPreuve);
         if (!ancrage) return terminer(reponse, 200, journal.lire({ session }));
         const { tour, position } = ancrage;
-        const revision = lireLiaisonFilsLabo(projet)?.revision;
-        let clePreuve;
+        const lireLiaisonCourante = () => {
+          const liaison = lireLiaisonFilsLabo(projet);
+          if (sessions.get(cle) === active && filVisible(projet, session, () => liaison)) return liaison;
+        };
+        const revision = lireLiaisonCourante()?.revision;
+        let portee;
+        let preuve;
         if (Number.isSafeInteger(revision) && revision > 0) {
-          const portee = Object.freeze({ projet, session, epoque, epoqueOrigine, revision, tour });
-          try { clePreuve = rapprocherConfirmationNative(portee, await lirePreuve(portee)); }
+          portee = Object.freeze({ projet, session, epoque, epoqueOrigine, revision, tour });
+          let lectureActive = true;
+          const peutLire = () => lectureActive && !fermeture && !reponse.destroyed &&
+            projetsCourants()?.get(projet) === autorisation && lireLiaisonCourante()?.revision === revision;
+          try { preuve = await lirePreuve(portee, peutLire); }
           catch { /* La lecture ordinaire reste disponible si la copie manque. */ }
+          finally { lectureActive = false; }
         }
         if (fermeture || reponse.destroyed) return;
         const actuelle = verifierDroits(reponse, projetsCourants(), projet);
         if (!actuelle) return;
         if (actuelle !== autorisation) return refuser(reponse, 409, 'autorisation_modifiee');
-        const liaison = lireLiaisonFilsLabo(projet);
-        if (sessions.get(cle) !== active || !filVisible(projet, session, () => liaison)) {
-          return refuser(reponse, 404, 'session_inconnue');
+        const liaison = lireLiaisonCourante();
+        if (!liaison) return refuser(reponse, 404, 'session_inconnue');
+        let clePreuve;
+        if (preuve && revision === liaison.revision && journal.ancrageConfirmationRestauree(tourPreuve) === ancrage) {
+          try { clePreuve = rapprocherConfirmationNative(portee, preuve); }
+          catch { /* La lecture ordinaire reste disponible si la copie est invalide. */ }
         }
         const instantane = journal.lire({ session });
         // Un instantané complet efface une projection devenue indisponible sur la copie.
-        if (clePreuve && revision === liaison.revision && journal.ancrageConfirmationRestauree(tourPreuve) === ancrage) {
+        if (clePreuve) {
           const index = instantane.elements.findIndex((ligne) => ligne.position > position);
           instantane.elements.splice(index < 0 ? instantane.elements.length : index, 0,
             { ...ancrage, cle: clePreuve, heure: null, type: 'confirmation', etat: 'resolue',

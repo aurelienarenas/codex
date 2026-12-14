@@ -59,7 +59,8 @@ async function ouvrirBanc(t) {
   const historique = { id: cible.session, tours: [{ id: tour, status: 'interrupted', itemsView: 'full', items: [
     { id: randomUUID(), type: 'userMessage', content: [{ type: 'text', text: 'Question synthétique' }] },
   ] }] };
-  const lireCopie = async () => {
+  const lireCopie = async (_portee, peutLire = () => true) => {
+    if (!peutLire()) return;
     lectures++;
     return {
       trace: new TextDecoder('utf-8', { fatal: true }).decode(await readFile(copie)),
@@ -238,21 +239,48 @@ for (const [cas, arreter, statut, verdict] of [
     const banc = await ouvrirBanc(t);
     const debut = Promise.withResolvers();
     const reprise = Promise.withResolvers();
+    let rapprochements = 0;
     banc.restaurer(async () => {
       const preuve = await banc.lireCopie();
       debut.resolve();
       await reprise.promise;
-      return preuve;
+      return { tentative: preuve.tentative, get trace() { rapprochements++; return preuve.trace; } };
     });
     const lecture = banc.appeler();
     await Promise.race([debut.promise, lecture.then(() => assert.fail('La lecture doit atteindre la preuve.'))]);
     arreter(banc);
     reprise.resolve();
     assert.deepEqual(await lecture, { statut, corps: { verdict } });
+    assert.equal(rapprochements, 0);
     assert.deepEqual(confirmations(await banc.appeler({ contexte: banc.voisin })), []);
     assert.equal(banc.dispatchs(), 0);
   });
 }
+
+test('un retrait suivi de la réattribution du jeton empêche la lecture différée de la preuve', async (t) => {
+  const banc = await ouvrirBanc(t);
+  const debut = Promise.withResolvers();
+  const reprise = Promise.withResolvers();
+  let verifier;
+  banc.restaurer(async (portee, peutLire) => {
+    debut.resolve(peutLire());
+    await reprise.promise;
+    verifier = peutLire;
+    return banc.lireCopie(portee, peutLire);
+  });
+  const lecture = banc.appeler();
+  assert.equal(await Promise.race([debut.promise, lecture.then(() => assert.fail('La lecture doit atteindre la preuve.'))]), true);
+  banc.pont.revoquer({ jeton, projet: banc.cible.projet });
+  banc.pont.autoriser({ jeton, projet: banc.cible.projet });
+  reprise.resolve();
+  assert.deepEqual(await lecture, { statut: 409, corps: { verdict: 'autorisation_modifiee' } });
+  assert.equal(banc.lectures(), 0);
+  assert.equal(verifier(), false);
+  assert.equal(confirmations(await banc.appeler()).length, 1);
+  assert.equal(verifier(), false);
+  assert.equal(banc.lectures(), 1);
+  assert.equal(banc.dispatchs(), 0);
+});
 
 test('l’option de preuve exige une liaison locale de laboratoire et une époque antérieure', async (t) => {
   const envoyer = () => {};
