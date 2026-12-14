@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -16,7 +16,9 @@ import { creerVerificationAccess } from './acces-cloudflare.mjs';
 const [binaire, dossier, variante, ...extra] = process.argv.slice(2);
 const sondePanne = variante === '--sonde-panne';
 const sondeRegistre = variante === '--sonde-registre';
-const qwenLabo = variante === '--qwen4-labo';
+// Variante exacte, strictement dérivée de --qwen4-labo (relais labo fixe 127.0.0.1:18081).
+const preuveNative = variante === '--qwen4-labo-preuve-native';
+const qwenLabo = variante === '--qwen4-labo' || preuveNative;
 const service = variante === '--service';
 const moteurLocal = qwenLabo || service;
 const laboAuthentifie = variante === '--labo-authentifie' || moteurLocal;
@@ -51,6 +53,12 @@ const cheminEtat = laboAuthentifie ? process.env.OXX_ETAT_LABO : undefined;
 const preuveFinaleDurable = moteurLocal || Boolean(cheminEtat);
 const cheminProjet = service ? process.env.OXX_PROJET_SERVICE : undefined;
 if ((moteurLocal || cheminEtat) && !registrePartage) throw new Error('Un registre d’admission est requis.');
+const budgetBrut = preuveNative ? process.env.OXX_BUDGET_PREUVE_NATIVE_LABO : undefined;
+const budgetPreuveNative = /^[1-9][0-9]{0,5}$/u.test(budgetBrut ?? '') ? Number(budgetBrut) : undefined;
+if (preuveNative && (service || !cheminEtat || !registrePartage || !budgetPreuveNative || budgetPreuveNative > 131_072)) {
+  throw new Error('La preuve native de laboratoire exige OXX_ETAT_LABO, OXX_REGISTRE_ADMISSION_LABO et ' +
+    'OXX_BUDGET_PREUVE_NATIVE_LABO entier explicite entre 1 et 131072.');
+}
 if (service && (!cheminEtat || !isAbsolute(cheminProjet ?? '') || !process.env.OXX_ORIGINE_HTTPS)) {
   throw new Error('Le service exige une origine HTTPS, un état durable et un projet local absolu.');
 }
@@ -82,6 +90,16 @@ const appels = new Map();
 const statutsTerminaux = new Set(['completed', 'interrupted', 'failed']);
 const mesures = { requetes: 0, fluxInterrompus: 0, confirmations: 0, remisesJsonRpc: 0, proxy: 0 };
 const mesureRegistre = { lecturesNatives: 0, preuvesAcceptees: 0, departsRpc: 0, reouvertures: 0 };
+// Reçus natifs v2 : mémoire bornée en nombre de reçus et de contextes de tour, jamais d’attente indéfinie.
+const delaiRecuNatifMs = 240_000;
+const recusNatifsMax = 32;
+const contextesNatifsMax = 8;
+const recusNatifs = new Map();
+const contextesNatifs = new Map();
+const orphelinsNatifs = new Map();
+const filsNatifs = new Map();
+let sequenceRecus = 0;
+const mesurePreuveNative = { recus: 0, ecartes: 0, sansTour: 0, enregistrees: 0, classees: 0, refus: {} };
 
 function emettre(res, numero, item, texte, attendre) {
   const response = { id: 'resp_web_' + numero, object: 'response', model: modele,
@@ -262,6 +280,11 @@ function recevoir(message) {
   if (candidate && actif?.session === session && (!actif.tour || actif.tour === candidate.tour)) {
     actif.finale = candidate;
   }
+  if (preuveNative && message.method === 'turn/completed' && typeof tour?.id === 'string') {
+    // Reçu déjà scellé alors que le journal n’avait pas encore clos le tour : classer maintenant.
+    const contexte = contextesNatifs.get(JSON.stringify([session, tour.id]));
+    if (contexte?.etat === 'scelle') classerPreuveNative(contexte);
+  }
   if (actif && actif.session === session && ['item/started', 'item/completed'].includes(message.method)
       && item?.type === 'userMessage' && item.clientId === actif.clientId
       && item.content?.some(({ type, text }) => type === 'text' && text === actif.texte)) {
@@ -326,12 +349,179 @@ function reconcilierIntention() {
       if (verdict !== 'reconciliee') return false;
       if (finalePersistee) candidate.publier();
       mesureRegistre.preuvesAcceptees++;
+      // Fin et admission déjà closes par le registre ; le reçu natif ne fait que s’y joindre ensuite.
+      if (preuveNative) {
+        try { ouvrirContextePreuveNative(entree, session, generation, courant, result.thread); }
+        catch { noterRefusNatif('contexte_impossible'); }
+      }
       if (entree?.session === session) libererTour(entree);
       return true;
     } catch { return false; }
     finally { reconciliation = undefined; }
   })();
   return reconciliation;
+}
+
+function empreinteTexte(texte) {
+  return 'sha256:' + createHash('sha256').update(texte, 'utf8').digest('hex');
+}
+
+function noterRefusNatif(motif, scelle = false) {
+  mesurePreuveNative.refus[motif] = (mesurePreuveNative.refus[motif] ?? 0) + 1;
+  console.error(scelle
+    ? `Reçu natif scellé, classement reporté (${motif}) : la restauration durable le reclassera.`
+    : `Fin native non prouvée (${motif}) : la réponse reste visible, sans classement ni rejeu.`);
+}
+
+// Projection EXACTE attendue par le registre ; undefined : étape non finale ignorée ; null : reçu douteux.
+function projeterRecuNatif(recu) {
+  if (recu.concluante !== true) return null;
+  const partielle = recu.finAttestable === false &&
+    (recu.issue === 'troncature_native' || recu.issue === 'troncature_contexte');
+  if (recu.finAttestable !== true && !partielle) return undefined;
+  const motif = recu.motifNatif;
+  if (typeof recu.tourId !== 'string' || typeof recu.reponseId !== 'string' || typeof recu.itemIdNatif !== 'string' ||
+      typeof recu.empreinteMessage !== 'string' || motif === null || typeof motif !== 'object' ||
+      typeof motif.type !== 'string' || typeof motif.truncated !== 'boolean') return null;
+  return Object.freeze({
+    concluante: true, finAttestable: recu.finAttestable, threadId: recu.threadId, tourId: recu.tourId,
+    reponseId: recu.reponseId, itemIdNatif: recu.itemIdNatif, empreinteMessage: recu.empreinteMessage,
+    motifNatif: Object.freeze({ type: motif.type, truncated: motif.truncated }),
+    issue: recu.finAttestable ? 'complete' : 'partielle',
+  });
+}
+
+function conclurePreuveNative(contexte, motif) {
+  if (contexte.etat === 'close') return;
+  const scelle = contexte.etat === 'scelle';
+  contexte.etat = 'close';
+  contexte.thread = undefined;
+  clearTimeout(contexte.minuterie);
+  if (contextesNatifs.get(contexte.cle) === contexte) contextesNatifs.delete(contexte.cle);
+  recusNatifs.delete(contexte.cle);
+  if (motif === 'classee') mesurePreuveNative.classees++;
+  else noterRefusNatif(motif, scelle);
+}
+
+function classerPreuveNative(contexte) {
+  if (contexte.etat !== 'scelle') return;
+  const journal = journaux.get(contexte.session);
+  if (ferme || journal !== contexte.journal || ep !== contexte.epoque || typeof journal?.classerReponseNative !== 'function') {
+    return conclurePreuveNative(contexte, 'journal_renouvele');
+  }
+  let verdict;
+  try {
+    ({ verdict } = journal.classerReponseNative({ session: contexte.session, epoque: contexte.epoque,
+      tour: contexte.tour, itemId: contexte.itemId, issue: contexte.issue }));
+  } catch { verdict = 'impossible'; }
+  if (verdict === 'classee' || verdict === 'deja_classee') return conclurePreuveNative(contexte, 'classee');
+  // tour_ouvert : le turn/completed du journal reprendra le classement, sous la même échéance.
+  if (verdict !== 'tour_ouvert') conclurePreuveNative(contexte, 'classement_' + verdict);
+}
+
+function tenterPreuveNative(contexte) {
+  if (contexte.etat !== 'attente') return;
+  if (ferme || registre !== contexte.registre || generationMoteur !== contexte.generation) {
+    return conclurePreuveNative(contexte, 'contexte_perime');
+  }
+  if ((orphelinsNatifs.get(contexte.session) ?? 0) > contexte.debutRecus) {
+    return conclurePreuveNative(contexte, 'recu_sans_tour');
+  }
+  const seau = recusNatifs.get(contexte.cle);
+  if (!seau) return;
+  if (seau.douteux || seau.generation !== contexte.generation || seau.projetables.length > 1) {
+    return conclurePreuveNative(contexte, 'recu_ambigu');
+  }
+  const [preuve] = seau.projetables;
+  if (!preuve) return;
+  if (preuve.threadId !== contexte.session || preuve.tourId !== contexte.tour || filsNatifs.get(preuve.threadId) !== contexte.projet ||
+      preuve.itemIdNatif !== contexte.itemId || preuve.empreinteMessage !== contexte.empreinte) {
+    return conclurePreuveNative(contexte, 'recu_discordant');
+  }
+  let verdict;
+  try {
+    ({ verdict } = contexte.registre.attesterPreuveNativeLabo({ clientId: contexte.clientId,
+      generation: contexte.generation, thread: contexte.thread, preuve }));
+  } catch { verdict = 'indisponible'; }
+  if (verdict !== 'preuve_enregistree' && verdict !== 'preuve_deja_enregistree') {
+    return conclurePreuveNative(contexte, 'registre_' + verdict);
+  }
+  mesurePreuveNative.enregistrees++;
+  contexte.etat = 'scelle';
+  contexte.issue = preuve.issue;
+  contexte.thread = undefined;
+  classerPreuveNative(contexte);
+}
+
+// Observateur passif du relais : filtre fil connu, tour, génération ; ne touche jamais au flux ni aux tours.
+function recevoirRecuNatif(recu) {
+  mesurePreuveNative.recus++;
+  const sequence = ++sequenceRecus;
+  const session = recu?.threadId;
+  if (ferme || recu?.version !== 2 || typeof session !== 'string' || !filsNatifs.has(session)) {
+    mesurePreuveNative.ecartes++;
+    return;
+  }
+  if (typeof recu.tourId !== 'string') {
+    // Reçu non attribuable sur ce fil : tout tour en attente du même fil devient ambigu.
+    mesurePreuveNative.sansTour++;
+    orphelinsNatifs.set(session, sequence);
+    for (const contexte of [...contextesNatifs.values()]) {
+      if (contexte.session === session && contexte.etat === 'attente') conclurePreuveNative(contexte, 'recu_sans_tour');
+    }
+    return;
+  }
+  const instant = performance.now();
+  const cle = JSON.stringify([session, recu.tourId]);
+  let seau = recusNatifs.get(cle);
+  if (!seau) {
+    for (const [ancienne, autre] of recusNatifs) {
+      if (recusNatifs.size < recusNatifsMax && instant - autre.instant < delaiRecuNatifMs) break;
+      recusNatifs.delete(ancienne);
+      const lie = contextesNatifs.get(ancienne);
+      if (lie?.etat === 'attente') conclurePreuveNative(lie, 'memoire_recus_saturee');
+    }
+    seau = { instant, generation: generationMoteur, projetables: [], douteux: false };
+    recusNatifs.set(cle, seau);
+  }
+  if (seau.generation !== generationMoteur) seau.douteux = true;
+  const projection = projeterRecuNatif(recu);
+  if (projection === null) seau.douteux = true;
+  else if (projection && seau.projetables.length < 2) seau.projetables.push(projection);
+  const contexte = contextesNatifs.get(cle);
+  if (contexte) tenterPreuveNative(contexte);
+}
+
+function ouvrirContextePreuveNative(entree, session, generation, courant, thread) {
+  if (entree?.session !== session || typeof entree.clientId !== 'string') return noterRefusNatif('intention_hors_contexte');
+  const candidats = Array.isArray(thread?.turns) ? thread.turns.filter((tour) => Array.isArray(tour?.items) &&
+    tour.items.some((item) => item?.type === 'userMessage' && item.clientId === entree.clientId)) : [];
+  const [tour] = candidats;
+  if (candidats.length !== 1 || typeof tour.id !== 'string' || (entree.tour && entree.tour !== tour.id)) {
+    return noterRefusNatif('relecture_ambigue');
+  }
+  const cle = JSON.stringify([session, tour.id]);
+  if (contextesNatifs.has(cle)) return;
+  const contexte = { cle, projet: entree.projet, session, tour: tour.id, clientId: entree.clientId, generation,
+    registre: courant, thread, journal: journaux.get(session), epoque: ep, debutRecus: entree.debutRecus ?? 0,
+    etat: 'attente' };
+  const dernier = tour.items.at(-1);
+  if (thread.historyMode !== 'paginated') return conclurePreuveNative(contexte, 'historique_non_pagine');
+  if (filsNatifs.get(session) !== entree.projet) return conclurePreuveNative(contexte, 'projet_discordant');
+  if (tour.status !== 'completed' && tour.status !== 'failed') return conclurePreuveNative(contexte, 'tour_' + tour.status);
+  if (dernier?.type !== 'agentMessage' || typeof dernier.id !== 'string' || typeof dernier.text !== 'string' ||
+      !dernier.text.trim()) return conclurePreuveNative(contexte, 'message_natif_absent');
+  contexte.itemId = dernier.id;
+  contexte.empreinte = empreinteTexte(dernier.text);
+  for (const ancien of [...contextesNatifs.values()]) {
+    if (contextesNatifs.size < contextesNatifsMax) break;
+    conclurePreuveNative(ancien, 'memoire_contextes_saturee');
+  }
+  contexte.minuterie = setTimeout(() => conclurePreuveNative(contexte,
+    contexte.etat === 'scelle' ? 'classement_hors_delai' : 'delai_recu_depasse'), delaiRecuNatifMs);
+  contexte.minuterie.unref?.();
+  contextesNatifs.set(cle, contexte);
+  tenterPreuveNative(contexte);
 }
 
 async function verifierFilsCharges(sessions) {
@@ -391,6 +581,8 @@ async function fermer() {
     registre?.fermer();
     await etatLabo?.fermer();
     if (sondeRegistre || registrePartage) mesures.registre = mesureRegistre;
+    for (const contexte of contextesNatifs.values()) clearTimeout(contexte.minuterie);
+    if (preuveNative) mesures.preuveNative = { ...mesurePreuveNative, enAttente: contextesNatifs.size };
     await writeFile(join(passage, 'bilan.json'), JSON.stringify(mesures, null, 2) + '\n');
   })();
   return arret;
@@ -406,7 +598,12 @@ try {
   } else {
     await mkdir(maison);
   }
-  registre = ouvrirRegistreIntentions(fichierRegistre, cleRegistre, { admissionPartagee: Boolean(registrePartage) });
+  registre = ouvrirRegistreIntentions(fichierRegistre, cleRegistre, { admissionPartagee: Boolean(registrePartage),
+    ...(preuveNative && { preuveNativeStricteLabo: true }) });
+  if (preuveNative && (typeof registre.attesterPreuveNativeLabo !== 'function' ||
+      typeof registre.verifierPreuveNativeLabo !== 'function')) {
+    throw new Error('Le registre de laboratoire n’offre pas la preuve native stricte.');
+  }
   for (const serveur of moteurLocal ? [proxy] : [mock, proxy]) {
     const pret = once(serveur, 'listening');
     serveur.listen(0, '127.0.0.1');
@@ -417,7 +614,9 @@ try {
   if (moteurLocal) {
     const { demarrerRelaisQwenLabo } = await import('./moteur-qwen-labo.mjs');
     relaisQwen = await demarrerRelaisQwenLabo({ cleMoteur: service ? undefined : process.env.COREX_LAB_API_KEY,
-      cleApp: cleSimulateur, production: service });
+      cleApp: cleSimulateur, production: service,
+      ...(preuveNative && { preuveBudgetLabo: { maximum: budgetPreuveNative, observer: recevoirRecuNatif,
+        exigerMotifNatif: true } }) });
     await relaisQwen.verifierMoteur();
     urlMoteur = relaisQwen.url;
     delete process.env.COREX_LAB_API_KEY;
@@ -497,6 +696,7 @@ try {
     }
     sessions.push({ projet, titre, session: thread.id });
   }
+  for (const { projet, session } of sessions) filsNatifs.set(session, projet);
   if (etatLabo && !etatLabo.sessions) {
     await etatLabo.enregistrerSessions(sessions.map(({ projet, session }) => ({ projet, session })));
   }
@@ -559,7 +759,7 @@ try {
       if (admission.verdict === 'intention_conflictuelle') return reponse(409, 'demande_conflictuelle');
       if (admission.verdict === 'admission_indisponible') return reponse(409, 'corex_occupe');
       if (admission.verdict !== 'reservee') return reponse(409, 'tour_actif');
-      const entree = { projet, session, clientId, texte, tour: null, depuis: sequenceFin };
+      const entree = { projet, session, clientId, texte, tour: null, depuis: sequenceFin, debutRecus: sequenceRecus };
       actif = entree;
       try {
         mesureRegistre.departsRpc++;
@@ -593,7 +793,11 @@ try {
     pont = await demarrerPontLoopback({
       ressourcesDemo, authentification, accesCloudflare, tours, sondeDisponibilite: sonderDisponibilite,
       moteur: service ? 'Qwen4' : qwenLabo ? 'Qwen4 · labo' : undefined,
-      attesterFinalesLocales: preuveFinaleDurable, preuveFinaleDurable, port: service ? 8507 : 0,
+      // Voie stricte : historique paginé conservé, mais aucune attestation locale ; seul le registre classe.
+      attesterFinalesLocales: preuveFinaleDurable && !preuveNative,
+      preuveFinaleDurable: preuveFinaleDurable && !preuveNative, port: service ? 8507 : 0,
+      ...(preuveNative && { preuveNativeStricte: true,
+        verifierPreuveNative: (requete) => registre?.verifierPreuveNativeLabo(requete) ?? null }),
       origineHttps: laboAuthentifie ? process.env.OXX_ORIGINE_HTTPS : undefined,
       envoyer: async (_, trame) => {
         await envoyer(trame);

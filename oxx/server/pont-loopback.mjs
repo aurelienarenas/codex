@@ -81,9 +81,16 @@ export async function demarrerPontLoopback({
   envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
   authentification, origineHttps, accesCloudflare, moteur,
   attesterFinalesLocales = false, preuveFinaleDurable = false, port = 0, sondeDisponibilite,
-  lireLiaisonFilsLabo, preparerConfirmationLabo,
+  lireLiaisonFilsLabo, preparerConfirmationLabo, preuveNativeStricte = false, verifierPreuveNative,
 } = {}) {
   if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
+  // Opt-in de laboratoire : journaux stricts classés par le seul registre, jamais par une attestation locale.
+  if (typeof preuveNativeStricte !== 'boolean' ||
+      (preuveNativeStricte && (typeof verifierPreuveNative !== 'function' || attesterFinalesLocales ||
+        preuveFinaleDurable || port !== 0 || accesCloudflare !== undefined)) ||
+      (!preuveNativeStricte && verifierPreuveNative !== undefined)) {
+    throw new TypeError('La preuve native stricte exige un pont de laboratoire éphémère et le seul vérificateur du registre.');
+  }
   if (sondeDisponibilite !== undefined && typeof sondeDisponibilite !== 'function') {
     throw new TypeError('Sonde de disponibilité invalide.');
   }
@@ -165,6 +172,7 @@ export async function demarrerPontLoopback({
     if (epoques.has(epoque)) throw new Error('Époque déjà utilisée pour cette session.');
     const journal = creerJournalConversation(session, epoque, profondeur, {
       attesterFinalesLocales, preuveFinaleDurable, fichierEcrivable,
+      ...(preuveNativeStricte && { preuveNativeStricte, verifierPreuveNative }),
       refuserModification: (tour, trame) => envoyer({ projet, session, epoque, tour }, trame),
     });
     ancienne?.journal.clore();
