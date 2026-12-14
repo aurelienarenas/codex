@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { on, once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setTimeout as patienter } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { ouvrirLiaisonFilsLabo } from './liaison-fils-labo.mjs';
 
@@ -39,21 +41,48 @@ async function enfant(t, fichier) {
     if (processus.exitCode === null && processus.signalCode === null) processus.kill('SIGKILL');
     await fin;
   });
-  const recevoir = async () => {
-    const [reponse] = await once(processus, 'message', { signal: AbortSignal.timeout(6000) });
-    return reponse;
-  };
+  const messages = on(processus, 'message', { signal: AbortSignal.timeout(8000), close: ['exit'] });
+  async function recevoir() {
+    const message = await messages.next();
+    assert.ok(!message.done, 'Fin du processus avant sa réponse.');
+    return message.value[0];
+  }
   assert.equal(await recevoir(), 'pret');
+  function envoyer(method, params) {
+    processus.send({ method, params });
+  }
   async function executer(method, params) {
     const resultat = recevoir();
-    processus.send({ method, params });
+    envoyer(method, params);
     return (await resultat).resultat;
   }
   async function couper() {
-    assert.ok(processus.kill('SIGKILL'));
+    if (processus.exitCode === null && processus.signalCode === null) assert.ok(processus.kill('SIGKILL'));
     assert.deepEqual(await fin, [null, 'SIGKILL']);
   }
-  return { executer, couper };
+  return { executer, envoyer, recevoir, couper };
+}
+
+function verrouEcriturePris(db) {
+  try { db.exec('BEGIN IMMEDIATE'); }
+  catch (erreur) {
+    assert.equal(erreur.code, 'ERR_SQLITE_ERROR');
+    assert.equal(erreur.errcode & 0xff, 5);
+    return true;
+  }
+  db.exec('ROLLBACK');
+  return false;
+}
+
+async function attendreVerrouEcriture(fichier) {
+  const sonde = new DatabaseSync(fichier, { timeout: 0 });
+  const debut = performance.now();
+  try {
+    while (!verrouEcriturePris(sonde)) {
+      assert.ok(performance.now() - debut < 2000, 'Le concurrent doit acquérir le verrou d’écriture.');
+      await patienter(4);
+    }
+  } finally { sonde.close(); }
 }
 
 if (process.argv[2] === '--acteur') {
@@ -71,12 +100,113 @@ if (process.argv[2] === '--acteur') {
     process.send({ resultat: 'transaction ouverte' });
     await once(process, 'disconnect');
     db.close();
+  } else if (method === 'suspension-course') {
+    process.send({ etape: 'suspension-lancee' });
+    const debut = performance.now();
+    const resultat = liaisons.suspendre(params);
+    process.send({ etape: 'suspension-terminee', resultat, ms: performance.now() - debut });
+    await once(process, 'disconnect');
+  } else if (method === 'remise-course') {
+    const accuse = once(process, 'message');
+    process.send({ etape: 'remise-lancee' });
+    const debut = performance.now();
+    const enfilee = liaisons.ordonnerRemise(params.cible, () => {
+      process.send({ etape: 'trame-enfilee', trame: params.trame });
+      if (params.liberee) {
+        const attente = new Int32Array(new SharedArrayBuffer(4));
+        while (!existsSync(params.liberee)) {
+          assert.ok(performance.now() - debut < 3500, 'La barrière du test doit libérer le callback.');
+          Atomics.wait(attente, 0, 0, 4);
+        }
+      }
+      return true;
+    });
+    process.send({ etape: 'remise-terminee', enfilee, ms: performance.now() - debut });
+    if (enfilee) {
+      await accuse;
+    }
+    await once(process, 'disconnect');
   } else {
     process.send({ resultat: liaisons[method](params) });
     await once(process, 'disconnect');
   }
   liaisons.fermer();
 } else {
+  test('une remise relit les trois identifiants et une erreur ne retire pas la trame déjà enfilée', async (t) => {
+    const { liaisons, ancienFil, filVoisin } = await preparer(t);
+    const cible = { projet, revision: 1, fil: ancienFil };
+    for (const ancienne of [{ projet: voisin }, { revision: 2 }, { fil: filVoisin }]) {
+      assert.equal(liaisons.ordonnerRemise({ ...cible, ...ancienne }, assert.fail), false);
+    }
+    assert.throws(() => liaisons.ordonnerRemise(cible, () => Promise.resolve(true)), /immédiatement/u);
+    const trames = [];
+    assert.throws(() => liaisons.ordonnerRemise(cible, () => {
+      trames.push('trame déjà remise');
+      throw new Error('Résultat du transport perdu.');
+    }), /transport perdu/u);
+    assert.deepEqual(trames, ['trame déjà remise']);
+    assert.deepEqual(liaisons.suspendre({ projet, revision: 1, ancienFil }), suspendu(2));
+    assert.equal(liaisons.ordonnerRemise(cible, assert.fail), false);
+  });
+
+  test('la suspension prioritaire dans un processus empêche tout enfilement dans l’autre', async (t) => {
+    const { fichier, liaisons, ancienFil } = await preparer(t);
+    const [suspension, remise] = await Promise.all([enfant(t, fichier), enfant(t, fichier)]);
+    // Ce lecteur rend observable la réservation d’écriture de suspendre avant son COMMIT.
+    const lecteur = new DatabaseSync(fichier);
+    const debut = performance.now();
+    try {
+      lecteur.exec('BEGIN; SELECT fil FROM liaisons_fils_labo;');
+      suspension.envoyer('suspension-course', { projet, revision: 1, ancienFil });
+      assert.equal((await suspension.recevoir()).etape, 'suspension-lancee');
+      await attendreVerrouEcriture(fichier);
+      remise.envoyer('remise-course', { cible: { projet, revision: 1, fil: ancienFil }, trame: { id: 1 } });
+      assert.equal((await remise.recevoir()).etape, 'remise-lancee');
+      await patienter(12);
+      lecteur.exec('COMMIT');
+      const retrait = await suspension.recevoir();
+      assert.equal(retrait.etape, 'suspension-terminee');
+      assert.deepEqual(retrait.resultat, suspendu(2));
+      const enfilement = await remise.recevoir();
+      assert.equal(enfilement.etape, 'remise-terminee');
+      assert.equal(enfilement.enfilee, false);
+      assert.deepEqual(liaisons.lire(projet), suspendu(2));
+      t.diagnostic(`Suspension prioritaire ${(performance.now() - debut).toFixed(2)} ms, remise refusée ${enfilement.ms.toFixed(2)} ms`);
+    } finally {
+      lecteur.close();
+      await Promise.all([suspension.couper(), remise.couper()]);
+    }
+  });
+
+  test('une remise prioritaire libère la suspension avant la perte de l’accusé IPC', async (t) => {
+    const { fichier, liaisons, ancienFil } = await preparer(t);
+    const [suspension, remise] = await Promise.all([enfant(t, fichier), enfant(t, fichier)]);
+    const liberee = fichier + '.liberer';
+    const trame = { id: 1, result: { synthetic: true } };
+    const debut = performance.now();
+    try {
+      remise.envoyer('remise-course', { cible: { projet, revision: 1, fil: ancienFil }, trame, liberee });
+      assert.equal((await remise.recevoir()).etape, 'remise-lancee');
+      assert.deepEqual(await remise.recevoir(), { etape: 'trame-enfilee', trame });
+      await attendreVerrouEcriture(fichier);
+      suspension.envoyer('suspension-course', { projet, revision: 1, ancienFil });
+      assert.equal((await suspension.recevoir()).etape, 'suspension-lancee');
+      await patienter(12);
+      await writeFile(liberee, 'libérer');
+      const enfilement = await remise.recevoir();
+      assert.equal(enfilement.etape, 'remise-terminee');
+      assert.equal(enfilement.enfilee, true);
+      const retrait = await suspension.recevoir();
+      assert.equal(retrait.etape, 'suspension-terminee');
+      assert.deepEqual(retrait.resultat, suspendu(2));
+      assert.deepEqual(liaisons.lire(projet), suspendu(2));
+      // Le destinataire a reçu la trame. L’émetteur meurt avant de recevoir un accusé.
+      await remise.couper();
+      assert.equal(liaisons.ordonnerRemise({ projet, revision: 1, fil: ancienFil }, assert.fail), false);
+      t.diagnostic(`Remise prioritaire ${(performance.now() - debut).toFixed(2)} ms, suspension ${retrait.ms.toFixed(2)} ms avant la perte de l’accusé`);
+    } finally { await Promise.all([suspension.couper(), remise.couper()]); }
+  });
+
   test('la suspension vérifie le fil et la révision, puis retire le fil exposable', async (t) => {
     const { liaisons, ancienFil, filVoisin } = await preparer(t);
     assert.equal(liaisons.lire('absent'), null);

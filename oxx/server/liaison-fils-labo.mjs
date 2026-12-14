@@ -93,6 +93,23 @@ export function ouvrirLiaisonFilsLabo(fichier) {
     });
   }
 
+  // Le callback de laboratoire enfile la trame immédiatement et rend un booléen.
+  // L’accusé du transport est traité par l’appelant après la libération du verrou.
+  // SQLite ne peut pas annuler un enfilement déjà effectué si la transaction échoue.
+  function ordonnerRemise({ projet, revision, fil }, enfiler) {
+    verifierProjet(projet);
+    verifierRevision(revision);
+    verifierFil(fil);
+    if (typeof enfiler !== 'function') throw new TypeError('Callback synchrone de remise requis.');
+    return transaction(() => {
+      const liaison = lire(projet);
+      if (liaison?.etat !== 'actif' || liaison.fil !== fil || liaison.revision !== revision) return false;
+      const enfilee = enfiler();
+      if (typeof enfilee !== 'boolean') throw new TypeError('La remise doit retourner immédiatement un booléen.');
+      return enfilee;
+    });
+  }
+
   function publier({ projet, revision, nouveauFil, reconstruction }) {
     verifierProjet(projet);
     verifierRevision(revision);
@@ -110,5 +127,5 @@ export function ouvrirLiaisonFilsLabo(fichier) {
     });
   }
 
-  return { initialiser, lire, suspendre, publier, fermer: () => db.close() };
+  return { initialiser, lire, suspendre, ordonnerRemise, publier, fermer: () => db.close() };
 }

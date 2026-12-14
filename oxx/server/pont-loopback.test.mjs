@@ -51,6 +51,10 @@ function verifier({ statut, corps }, statutAttendu, verdictAttendu) {
   assert.deepEqual(corps, { verdict: verdictAttendu });
 }
 
+function ordonnerConfirmationLabo(liaisons, { projet, session: fil, revision }, remettre) {
+  return liaisons.ordonnerRemise({ projet, fil, revision }, remettre);
+}
+
 async function ouvrirBancConfirmationLabo(t, { envoyer, preparerConfirmationLabo }) {
   const dossier = await mkdtemp(join(tmpdir(), 'oxx-confirmation-liaison-'));
   const fichier = join(dossier, 'fils.sqlite');
@@ -105,7 +109,7 @@ test('la remise gardée autorise une confirmation valide et refuse la capacité 
   let capacite;
   await assert.rejects(demarrerPontLoopback({ envoyer: assert.fail, preparerConfirmationLabo: assert.fail }),
     /liaison des fils de laboratoire/u);
-  const { cible, fenetreA, fenetreB, journal } = await ouvrirBancConfirmationLabo(t, {
+  const { pont, cible, fenetreA, fenetreB, journal, liaisons } = await ouvrirBancConfirmationLabo(t, {
     envoyer(contexte, trame) {
       envois.push({ contexte, trame });
       assert.equal(capacite(), false, 'La capacité ne peut pas renvoyer pendant la remise synchrone.');
@@ -114,10 +118,11 @@ test('la remise gardée autorise une confirmation valide et refuse la capacité 
       preparatifs++;
       assert.deepEqual(contexte, { ...cible, tour: confirmation.tour, revision: 1 });
       capacite = remettre;
-      assert.equal(remettre(), true);
+      assert.equal(ordonnerConfirmationLabo(liaisons, contexte, remettre), true);
       assert.equal(remettre(), false);
     },
   });
+  verifier(await client(pont.url, 'jeton-sans-droit').repondre(cible, confirmation), 401, 'authentification_requise');
   verifier(await fenetreB.repondre(cible, { ...confirmation, epoque: 'ancienne-epoque' }), 409, 'contexte_invalide');
   assert.equal(preparatifs, 0);
   verifier(await fenetreA.repondre(cible, confirmation), 200, 'envoyee');
@@ -142,7 +147,7 @@ for (const remplacer of [false, true]) {
         async preparerConfirmationLabo(contexte, remettre) {
           attend.resolve({ contexte, remettre });
           await liberer.promise;
-          remisePossible = remettre();
+          remisePossible = ordonnerConfirmationLabo(liaisons, contexte, remettre);
         },
       });
     const tentative = fenetreA.repondre(cible, confirmation);
@@ -179,16 +184,16 @@ test('une suspension après le début de la remise garde l’issue incertaine sa
   const echeance = Promise.withResolvers();
   let envois = 0;
   let capacite;
-  const { cible, journal, suspendreDansUnAutreProcessus, fenetreA, fenetreB } = await ouvrirBancConfirmationLabo(t, {
+  const { cible, journal, liaisons, suspendreDansUnAutreProcessus, fenetreA, fenetreB } = await ouvrirBancConfirmationLabo(t, {
     async envoyer() {
       envois++;
       commence.resolve();
       await echeance.promise;
       throw new Error('Résultat du transport perdu.');
     },
-    preparerConfirmationLabo(_contexte, remettre) {
+    preparerConfirmationLabo(contexte, remettre) {
       capacite = remettre;
-      assert.equal(remettre(), true);
+      assert.equal(ordonnerConfirmationLabo(liaisons, contexte, remettre), true);
     },
   });
   const tentative = fenetreA.repondre(cible, confirmation);

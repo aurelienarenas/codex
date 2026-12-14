@@ -14,6 +14,10 @@ export function attacherAdmissionPartagee(db) {
       client TEXT PRIMARY KEY NOT NULL REFERENCES intentions(client),
       travail TEXT NOT NULL UNIQUE REFERENCES travaux_ouverts(id)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS drainages_intentions_oxx (
+      client TEXT PRIMARY KEY NOT NULL REFERENCES intentions(client),
+      arret_atteste INTEGER NOT NULL DEFAULT 0 CHECK (arret_atteste IN (0, 1))
+    ) STRICT;
   `);
   const sansTravail = db.prepare(`
     SELECT 1 FROM intentions
@@ -24,6 +28,9 @@ export function attacherAdmissionPartagee(db) {
   const associer = db.prepare('INSERT INTO travaux_intentions_oxx (client, travail) VALUES (?, ?)');
   const lireAssociation = db.prepare('SELECT travail FROM travaux_intentions_oxx WHERE client = ?');
   const detacher = db.prepare('DELETE FROM travaux_intentions_oxx WHERE client = ?');
+  const exigerDrainage = db.prepare('INSERT INTO drainages_intentions_oxx (client) VALUES (?)');
+  const lireDrainage = db.prepare('SELECT arret_atteste FROM drainages_intentions_oxx WHERE client = ?');
+  const noterArret = db.prepare('UPDATE drainages_intentions_oxx SET arret_atteste = 1 WHERE client = ?');
   const invalider = () => db.exec(
     'UPDATE admission SET generation = generation + 1 WHERE singleton = 1; DELETE FROM preparations;',
   );
@@ -33,14 +40,23 @@ export function attacherAdmissionPartagee(db) {
       if (phase.get()?.phase !== 'ouverte') return 'admissions_fermees';
       return occupe.get() ? 'travail_ouvert' : undefined;
     },
-    inscrire(clientId) {
+    inscrire(clientId, drainageRequis = false) {
       const travail = randomUUID();
       ouvrirTravail.run(travail);
       prendreExclusivite.run(travail);
       associer.run(clientId, travail);
+      if (drainageRequis) exigerDrainage.run(clientId);
       invalider();
     },
+    attesterDrainage(clientId, verifier) {
+      const { travail } = lireAssociation.get(clientId) ?? {};
+      if (!travail || lireDrainage.get(clientId)?.arret_atteste !== 0 || verifier(travail) !== true) return false;
+      noterArret.run(clientId);
+      return true;
+    },
     finir(clientId) {
+      // L’association conserve sa clé étrangère restrictive tant que le drainage manque.
+      if (lireDrainage.get(clientId)?.arret_atteste === 0) return;
       const { travail } = lireAssociation.get(clientId) ?? {};
       if (!travail) throw new Error('Travail associé à l’intention introuvable.');
       detacher.run(clientId);

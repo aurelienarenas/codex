@@ -28,9 +28,15 @@ function finaleConcordante(finale, tour) {
     !tour.items.some((item) => item?.type === 'agentMessage' && item.phase === 'final_answer');
 }
 
-export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartagee = false } = {}) {
+export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
+  admissionPartagee = false, verifierPreuveDrainageLabo,
+} = {}) {
   if (typeof chemin !== 'string' || !isAbsolute(chemin) || !Buffer.isBuffer(cleEmpreinte) || cleEmpreinte.length !== 32) {
     throw new TypeError('Fichier SQLite local absolu et clé stable de 32 octets requis.');
+  }
+  if (verifierPreuveDrainageLabo !== undefined &&
+      (!admissionPartagee || typeof verifierPreuveDrainageLabo !== 'function')) {
+    throw new TypeError('La preuve de drainage exige le registre partagé et un vérificateur de laboratoire.');
   }
   const db = new DatabaseSync(chemin);
   const cle = Buffer.from(cleEmpreinte);
@@ -125,9 +131,14 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
     }
   }
 
-  function reserver({ clientId, session, generation, texte }, { admettreNouvelle = true } = {}) {
+  function reserver({ clientId, session, generation, texte }, {
+    admettreNouvelle = true, exigerDrainageLabo = false,
+  } = {}) {
     verifierIdentites(clientId, session, generation);
     if (typeof texte !== 'string' || !texte.trim() || texte.length > 2000) throw new TypeError('Texte invalide.');
+    if (typeof exigerDrainageLabo !== 'boolean' || (exigerDrainageLabo && !verifierPreuveDrainageLabo)) {
+      throw new TypeError('Vérificateur de drainage de laboratoire requis.');
+    }
     const empreinte = hacher(session, texte);
     return transaction(() => {
       const ancienne = lire.get(clientId);
@@ -139,7 +150,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
       const motif = admission?.motifRefus();
       if (motif) return { verdict: 'admission_indisponible', motif };
       reserverLigne.run(clientId, session, generation, empreinte);
-      admission?.inscrire(clientId);
+      admission?.inscrire(clientId, exigerDrainageLabo);
       return { verdict: 'reservee' };
     });
   }
@@ -244,6 +255,20 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, { admissionPartag
     });
   }
 
+  function attesterDrainageLabo({ clientId, session, generation, tour, preuve }) {
+    verifierIdentites(clientId, session, generation, tour);
+    if (!verifierPreuveDrainageLabo) return false;
+    return transaction(() => {
+      const ligne = lire.get(clientId);
+      if (!ligne || ligne.session !== session || ligne.generation !== generation || ligne.tour !== tour) return false;
+      // Le vérificateur de laboratoire doit lire la preuve de façon synchrone.
+      const valide = admission.attesterDrainage(clientId, (travail) =>
+        verifierPreuveDrainageLabo({ clientId, session, generation, tour, travail }, preuve));
+      if (valide && ligne.phase === 'terminee') admission.finir(clientId);
+      return valide;
+    });
+  }
+
   return { reserver, attesterDepart, attesterFin, lireSessionEnAttente, lireDisponibilite, verifierHistorique,
-    reconcilier, verifierFinale, fermer: () => db.close() };
+    reconcilier, attesterDrainageLabo, verifierFinale, fermer: () => db.close() };
 }
