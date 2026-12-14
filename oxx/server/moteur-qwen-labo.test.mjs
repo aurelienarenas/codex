@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import { test } from 'node:test';
+import { setTimeout as pause } from 'node:timers/promises';
 import { demarrerRelaisQwenLabo, MODELE_QWEN_LABO, verifierMoteurQwenLabo } from './moteur-qwen-labo.mjs';
 
 const cle = 'cle-factice-qwen-labo';
@@ -161,8 +163,9 @@ async function ouvrirRelais(t, traiter, optionsRelais = {}) {
     },
   });
   t.after(() => relais.fermer());
-  const publier = (route = '/v1/responses', corps = corpsValide, jeton = cleApp) => fetch(relais.url + route, {
-    method: 'POST', headers: { Authorization: 'Bearer ' + jeton }, body: corps, signal: AbortSignal.timeout(3000),
+  const publier = (route = '/v1/responses', corps = corpsValide, jeton = cleApp, entetes = []) => fetch(relais.url + route, {
+    method: 'POST', headers: new Headers([['Authorization', 'Bearer ' + jeton], ...entetes]), body: corps,
+    signal: AbortSignal.timeout(3000),
   });
   return { publier, appels };
 }
@@ -318,4 +321,263 @@ test('le relais de production refuse l’adaptateur apply_patch de laboratoire',
       flux: () => assert.fail('Adaptation hors laboratoire.') },
     ouvrirRequete: () => assert.fail('Aucune connexion de production attendue.'),
   }), /réservé au relais de laboratoire/u);
+});
+
+// --- Preuve de budget de laboratoire (option inactive par défaut) ---
+
+const texteFactice = 'Réponse témoin é€ 😀';
+const empreinteAttendue = 'sha256:' + createHash('sha256').update(texteFactice, 'utf8').digest('hex');
+const correlation = (fil, req) => [['thread-id', fil], ['x-client-request-id', req]];
+
+function trame(type, donnees, fin) {
+  return `event: ${type}${fin}data: ${JSON.stringify({ type, ...donnees })}${fin}${fin}`;
+}
+
+function sseFactice(mode, id, budget) {
+  const fin = mode === 'crlf' ? '\r\n' : mode === 'cr' ? '\r' : '\n';
+  const sortie = mode === 'arret' ? 13 : mode === 'excede' ? budget + 1 : budget;
+  const reponse = {
+    id: mode === 'autreid' ? id + '_autre' : id, object: 'response',
+    model: mode === 'modele' ? 'autre-modele' : MODELE_QWEN_LABO,
+    status: mode === 'coupe' ? 'incomplete' : 'completed',
+    ...(['coupe', 'details'].includes(mode) ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
+    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: texteFactice }] }],
+    usage: { input_tokens: 9, output_tokens: sortie, total_tokens: 9 + sortie },
+  };
+  const debut = trame('response.created', { response: { id, model: MODELE_QWEN_LABO, status: 'in_progress' } }, fin)
+    + (mode === 'brut' ? `data: ${texteFactice}${fin}${fin}` : '')
+    + trame('response.output_text.delta', { delta: texteFactice }, fin);
+  let terminal = trame(mode === 'coupe' ? 'response.incomplete' : 'response.completed', { response: reponse }, fin);
+  if (mode === 'double') terminal += terminal;
+  if (mode === 'incomplet') terminal = terminal.slice(0, -fin.length);
+  if (mode === 'suffixe') terminal += 'data: {"type":"response.';
+  return { debut, terminal };
+}
+
+function moteurPreuve(recus, portes) {
+  return async (req, res) => {
+    const morceaux = [];
+    for await (const partie of req) morceaux.push(partie);
+    const brut = Buffer.concat(morceaux).toString('utf8');
+    const demande = JSON.parse(brut);
+    const [modeComplet, id] = demande.input.split(':');
+    const attente = modeComplet.startsWith('attente-');
+    const mode = attente ? modeComplet.slice('attente-'.length) : modeComplet;
+    const { debut, terminal } = sseFactice(mode, id, demande.max_output_tokens);
+    recus.push({ brut, entetes: { ...req.headers }, envoye: debut + terminal });
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    if (mode === 'interrompu') {
+      res.write(debut);
+      await pause(20);
+      res.destroy();
+      return;
+    }
+    if (mode === 'crlf') {
+      // Fragments de 3 octets : coupe les lignes, les CRLF et les caractères UTF-8 multi-octets.
+      const octets = Buffer.from(debut + terminal);
+      for (let i = 0; i < octets.length; i += 3) {
+        res.write(octets.subarray(i, i + 3));
+        await new Promise(setImmediate);
+      }
+      res.end();
+      return;
+    }
+    res.write(debut);
+    if (attente) {
+      const porte = Promise.withResolvers();
+      portes.set(id, porte);
+      await porte.promise;
+    }
+    res.end(terminal);
+  };
+}
+
+async function ouvrirPreuve(t, preuveBudgetLabo = {}) {
+  const recus = [];
+  const portes = new Map();
+  const preuves = [];
+  const options = preuveBudgetLabo === null ? {} : {
+    preuveBudgetLabo: { maximum: 48, observer: (preuve) => { preuves.push(preuve); }, ...preuveBudgetLabo },
+  };
+  const { publier, appels } = await ouvrirRelais(t, moteurPreuve(recus, portes), options);
+  const envoyer = (input, entetes = [], budget) => publier(undefined, JSON.stringify({
+    model: MODELE_QWEN_LABO, stream: true, input, ...(budget === undefined ? {} : { max_output_tokens: budget }),
+  }), cleApp, entetes);
+  const attendre = async (nombre) => { while (preuves.length < nombre) await pause(5); };
+  return { publier, envoyer, attendre, appels, preuves, recus, portes };
+}
+
+function sansDuree(preuve) {
+  const { dureeMs, ...reste } = preuve;
+  assert.ok(Number.isSafeInteger(dureeMs) && dureeMs >= 0);
+  return reste;
+}
+
+function sansDonneeBrute(preuves) {
+  assert.doesNotMatch(JSON.stringify(preuves), /témoin|😀|cle-factice|Bearer|autre-modele/u);
+}
+
+function preuvePositive(fil, req, reponseId, sortie, issue, { statut = 'completed', origine = 'injecte', transmis = 48 } = {}) {
+  return {
+    version: 1, concluante: true, motif: 'ok', threadId: fil, requeteClientId: req,
+    budget: { origine, transmis, maximum: 48 }, issue, statut, reponseId, modele: MODELE_QWEN_LABO,
+    usage: { entree: 9, sortie, total: 9 + sortie }, empreinteMessage: empreinteAttendue,
+  };
+}
+
+test('la preuve de budget reste réservée au laboratoire, sans adaptateur ni configuration invalide', async () => {
+  const observer = () => assert.fail('Aucune preuve attendue.');
+  const ouvrirRequete = () => assert.fail('Aucune connexion attendue.');
+  const adaptateurPatchLabo = { demande: (demande) => demande, flux: async () => '' };
+  for (const options of [
+    { production: true, env: envProd, preuveBudgetLabo: { maximum: 48, observer } },
+    { cleMoteur: cle, adaptateurPatchLabo, preuveBudgetLabo: { maximum: 48, observer } },
+    ...[0, -1, 1.5, '48', undefined, 131_073].map((maximum) => ({ cleMoteur: cle, preuveBudgetLabo: { maximum, observer } })),
+    { cleMoteur: cle, preuveBudgetLabo: { maximum: 48 } },
+    { cleMoteur: cle, preuveBudgetLabo: null },
+  ]) {
+    await assert.rejects(demarrerRelaisQwenLabo({ cleApp, ouvrirRequete, ...options }),
+      /preuve de budget est réservée au relais de laboratoire/u);
+  }
+});
+
+test('sans option, le relais ne touche ni au budget ni aux identifiants et ne publie rien', async (t) => {
+  const { envoyer, recus } = await ouvrirPreuve(t, null);
+  const reponse = await envoyer('arret:resp_defaut', correlation('fil-defaut', 'req-defaut'));
+  assert.equal(reponse.status, 200);
+  assert.equal(await reponse.text(), recus[0].envoye);
+  assert.deepEqual(JSON.parse(recus[0].brut), { model: MODELE_QWEN_LABO, stream: true, input: 'arret:resp_defaut' });
+  assert.equal(Object.hasOwn(recus[0].entetes, 'thread-id'), false);
+  assert.equal(Object.hasOwn(recus[0].entetes, 'x-client-request-id'), false);
+});
+
+test('la preuve injecte le maximum absent, garde le budget déclaré exact et refuse les budgets invalides', async (t) => {
+  const { publier, envoyer, attendre, appels, preuves, recus } = await ouvrirPreuve(t);
+  for (const budget of [0, -3, 49, 1.5, '23', null, true]) {
+    assert.equal((await envoyer('arret:resp_refus', correlation('fil-r', 'req-r'), budget)).status, 400);
+  }
+  assert.equal(appels.length, 0);
+  const sans = await envoyer('plein:resp_sans', correlation('fil-sans', 'req-sans'));
+  assert.equal(await sans.text(), recus[0].envoye);
+  const corpsDeclare = '{"model":"qwen4-35b-a3b",  "stream":true,"input":"arret:resp_dec","max_output_tokens":23}';
+  const declare = await publier(undefined, corpsDeclare, cleApp, correlation('fil-dec', 'req-dec'));
+  assert.equal(await declare.text(), recus[1].envoye);
+  assert.deepEqual(JSON.parse(recus[0].brut),
+    { model: MODELE_QWEN_LABO, stream: true, input: 'plein:resp_sans', max_output_tokens: 48 });
+  assert.equal(recus[1].brut, corpsDeclare);
+  await attendre(2);
+  const parFil = (fil) => sansDuree(preuves.find((preuve) => preuve.threadId === fil));
+  assert.deepEqual(parFil('fil-sans'), preuvePositive('fil-sans', 'req-sans', 'resp_sans', 48, 'plafond_atteint'));
+  assert.deepEqual(parFil('fil-dec'), preuvePositive('fil-dec', 'req-dec', 'resp_dec', 13, 'sous_plafond',
+    { origine: 'declare', transmis: 23 }));
+  sansDonneeBrute(preuves);
+});
+
+test('paire 13/48 et 48/48 completed, troncature native, flux identique et identifiants non transmis', async (t) => {
+  const { envoyer, attendre, preuves, recus, appels } = await ouvrirPreuve(t);
+  const cas = [
+    ['arret', 'fil-13', 'req-13', 13, 'sous_plafond', 'completed'],
+    ['plein', 'fil-48', 'req-48', 48, 'plafond_atteint', 'completed'],
+    ['coupe', 'fil-coupe', 'req-coupe', 48, 'troncature_native', 'incomplete'],
+    ['crlf', 'fil-crlf', 'req-crlf', 48, 'plafond_atteint', 'completed'],
+    ['cr', 'fil-cr', 'req-cr', 48, 'plafond_atteint', 'completed'],
+  ];
+  for (const [index, [mode, fil, req]] of cas.entries()) {
+    const reponse = await envoyer(`${mode}:resp_${mode}`, correlation(fil, req));
+    assert.equal(reponse.status, 200);
+    assert.deepEqual(Buffer.from(await reponse.arrayBuffer()), Buffer.from(recus[index].envoye));
+  }
+  await attendre(cas.length);
+  for (const [mode, fil, req, sortie, issue, statut] of cas) {
+    assert.deepEqual(sansDuree(preuves.find((preuve) => preuve.threadId === fil)),
+      preuvePositive(fil, req, `resp_${mode}`, sortie, issue, { statut }));
+  }
+  for (const [index, recu] of recus.entries()) {
+    assert.equal(Object.hasOwn(recu.entetes, 'thread-id'), false);
+    assert.equal(Object.hasOwn(recu.entetes, 'x-client-request-id'), false);
+    assert.equal(recu.entetes.authorization, 'Bearer ' + cle);
+    assert.equal(appels[index].options.headers['thread-id'], undefined);
+  }
+  assert.equal(preuves.length, cas.length);
+  sansDonneeBrute(preuves);
+});
+
+test('deux requêtes concurrentes alternées produisent chacune sa preuve sans mélange', { timeout: 5000 }, async (t) => {
+  const { envoyer, attendre, preuves, recus, portes } = await ouvrirPreuve(t);
+  const [reponseA, reponseB] = await Promise.all([
+    envoyer('attente-arret:resp_a', correlation('fil-a', 'req-a')),
+    envoyer('attente-plein:resp_b', correlation('fil-b', 'req-b')),
+  ]);
+  while (portes.size < 2) await pause(5);
+  portes.get('resp_b').resolve();
+  const texteB = await reponseB.text();
+  await attendre(1);
+  assert.equal(preuves[0].threadId, 'fil-b');
+  portes.get('resp_a').resolve();
+  const texteA = await reponseA.text();
+  await attendre(2);
+  const envoye = (id) => recus.find((recu) => recu.brut.includes(id)).envoye;
+  assert.equal(texteA, envoye('resp_a'));
+  assert.equal(texteB, envoye('resp_b'));
+  assert.deepEqual(sansDuree(preuves[0]), preuvePositive('fil-b', 'req-b', 'resp_b', 48, 'plafond_atteint'));
+  assert.deepEqual(sansDuree(preuves[1]), preuvePositive('fil-a', 'req-a', 'resp_a', 13, 'sous_plafond'));
+  sansDonneeBrute(preuves);
+});
+
+test('identifiants absents, invalides ou ambigus laissent la preuve non concluante', async (t) => {
+  const { envoyer, attendre, preuves } = await ouvrirPreuve(t);
+  const cas = [
+    [[], null, null],
+    [[['thread-id', 'fil-seul']], 'fil-seul', null],
+    [[['x-client-request-id', 'req-seule']], null, 'req-seule'],
+    [correlation('fil ok', 'req-1'), null, 'req-1'],
+    [correlation('a,b', 'req-2'), null, 'req-2'],
+    [correlation('x'.repeat(129), 'req-3'), null, 'req-3'],
+    [[['thread-id', 'fil-1'], ['thread-id', 'fil-2'], ['x-client-request-id', 'req-4']], null, 'req-4'],
+  ];
+  for (const [index, [entetes, fil, req]] of cas.entries()) {
+    const reponse = await envoyer('arret:resp_c' + index, entetes);
+    assert.equal(reponse.status, 200);
+    await reponse.text();
+    await attendre(index + 1);
+    assert.deepEqual(sansDuree(preuves[index]), {
+      ...preuvePositive(fil, req, 'resp_c' + index, 13, 'sous_plafond'), concluante: false, motif: 'correlation_absente',
+    });
+  }
+  sansDonneeBrute(preuves);
+});
+
+test('terminal incomplet, dupliqué, incohérent ou trame illisible : aucune preuve positive', async (t) => {
+  const { envoyer, attendre, preuves, recus } = await ouvrirPreuve(t);
+  const cas = [
+    ['incomplet', 'flux_illisible'], ['double', 'terminal_duplique'], ['modele', 'terminal_incoherent'],
+    ['details', 'terminal_incoherent'], ['suffixe', 'flux_illisible'],
+    ['excede', 'terminal_incoherent'], ['autreid', 'terminal_incoherent'], ['brut', 'flux_illisible'],
+  ];
+  for (const [index, [mode, motif]] of cas.entries()) {
+    const reponse = await envoyer(`${mode}:resp_${mode}`, correlation('fil-' + mode, 'req-' + mode));
+    assert.equal(reponse.status, 200);
+    assert.equal(await reponse.text(), recus[index].envoye);
+    await attendre(index + 1);
+    assert.deepEqual(sansDuree(preuves[index]), {
+      version: 1, concluante: false, motif, threadId: 'fil-' + mode, requeteClientId: 'req-' + mode,
+      budget: { origine: 'injecte', transmis: 48, maximum: 48 }, issue: 'indeterminee', statut: null,
+      reponseId: null, modele: null, usage: null, empreinteMessage: null,
+    });
+  }
+  sansDonneeBrute(preuves);
+});
+
+test('un flux interrompu ne publie rien et un observateur fautif ne touche pas au flux', { timeout: 5000 }, async (t) => {
+  const { envoyer, preuves } = await ouvrirPreuve(t);
+  const interrompu = await envoyer('interrompu:resp_i', correlation('fil-i', 'req-i'));
+  await assert.rejects(interrompu.text());
+  await pause(100);
+  assert.equal(preuves.length, 0);
+  for (const observer of [() => { throw new Error('Observateur fautif.'); }, () => Promise.reject(new Error('Rejet.'))]) {
+    const fautif = await ouvrirPreuve(t, { observer });
+    const reponse = await fautif.envoyer('plein:resp_f', correlation('fil-f', 'req-f'));
+    assert.equal(reponse.status, 200);
+    assert.equal(await reponse.text(), fautif.recus[0].envoye);
+  }
 });

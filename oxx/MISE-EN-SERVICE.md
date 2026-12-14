@@ -219,6 +219,8 @@ node --test oxx/deploiement/eprouver-plafond-journal.mjs
 
 La copie CPU confirme que `--n-predict 48` fournit ici le défaut de génération. Une demande explicite à 64 produit 64 jetons. Les terminaux JSON et SSE déclarent tous une réponse achevée, y compris au plafond et après un arrêt demandé au point à 13 jetons sur 48. Les 42 cas de la matrice et les six témoins concordent. La preuve attendue du relais doit garder le budget de la requête et le nombre de jetons de la réponse liés au même tour. [Mesures b13083](https://github.com/aurelienarenas/veille-ia-locale/blob/925882d3a5a2d721711712b3da0859f2966b32bd/recherches/corex-agent-qualite/codex-oxx/README.md#limite-de-g%C3%A9n%C3%A9ration-sur-b13083-en-copie-cpu)
 
+L’option `preuveBudgetLabo` du relais injecte le plafond configuré si la demande n’en déclare aucun. Elle garde les budgets valides plus bas et refuse les autres avant envoi. Elle observe le terminal sans modifier le flux livré, puis rapproche le budget, l’usage, l’identifiant de la réponse et, pour un unique message textuel, son empreinte. Les deux identifiants de transport viennent de la même requête app-server authentifiée. Les réponses concurrentes restent séparées. La copie native confirme trois couples de réponses à 13/48 et 48/48, en 15 à 50 ms par requête. Les 170 tests du fork passent en 6,16 s. L’option est réservée au laboratoire. La publication dans le journal et l’écriture d’une preuve durable restent à raccorder au tour.
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
