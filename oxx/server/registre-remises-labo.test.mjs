@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { on, once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ouvrirLiaisonFilsLabo } from './liaison-fils-labo.mjs';
@@ -18,8 +19,29 @@ function signer(cle, { identite: { projet, revision, fil, generation, tour, id }
   ])).digest('hex');
 }
 
-function ouvrir(fichier, cle) {
+const sha = (valeur) => createHash('sha256').update(valeur).digest('hex');
+function intentionTemoin({ id, ...identite }, variantes = {}) {
+  return { ...identite, requestId: id, epoqueOrigine: randomUUID(), generationMoteur: randomUUID(), appel: 'call_' + randomUUID(),
+    argumentsSha256: sha('{"question":"Remise synthétique ?"}'),
+    sortieSha256: sha('{"answers":{"remise":{"answers":["Annuler"]}}}'), ...variantes };
+}
+
+function certifierIntention(cle, { projet, fil, revision, generation, tour, epoqueOrigine, requestId, appel,
+  argumentsSha256, sortieSha256, generationMoteur }) {
+  return createHmac('sha256', cle).update(JSON.stringify([
+    'oxx/fournisseur-fictif-intention', projet, fil, revision, generation, tour, epoqueOrigine, requestId,
+    appel, argumentsSha256, sortieSha256, generationMoteur ?? null,
+  ])).digest('hex');
+}
+
+function ouvrir(fichier, cle, avecIntention = false) {
   return ouvrirRegistreRemisesLabo(fichier, {
+    ...(avecIntention && {
+      verifierIntention(intention, certificat) {
+        return typeof certificat === 'string' && /^[a-f0-9]{64}$/u.test(certificat) &&
+          timingSafeEqual(Buffer.from(certificat, 'hex'), Buffer.from(certifierIntention(cle, intention), 'hex'));
+      },
+    }),
     verifierPreuveAval(_identite, preuve) {
       return preuve.decision === 'Annuler' && typeof preuve.signature === 'string' && /^[0-9a-f]{64}$/u.test(preuve.signature) &&
         timingSafeEqual(Buffer.from(preuve.signature, 'hex'), Buffer.from(signer(cle, preuve), 'hex'));
@@ -51,8 +73,8 @@ async function banc(t) {
   try { assert.equal(liaisons.initialiser({ projet: identite.projet, fil: identite.fil }).revision, 1); }
   finally { liaisons.fermer(); }
 
-  async function lancer() {
-    const processus = fork(fichierTest, ['--acteur-remise', fichier, cle.toString('hex')], {
+  async function lancer(avecIntention = false) {
+    const processus = fork(fichierTest, ['--acteur-remise', fichier, cle.toString('hex'), ...(avecIntention ? ['intention'] : [])], {
       execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true,
     });
     const fin = once(processus, 'exit');
@@ -81,9 +103,9 @@ async function banc(t) {
 }
 
 if (process.argv[2] === '--acteur-remise') {
-  const [, , , fichier, cleHex] = process.argv;
+  const [, , , fichier, cleHex, mode] = process.argv;
   const messages = on(process, 'message', { close: ['disconnect'] });
-  const registre = ouvrir(fichier, Buffer.from(cleHex, 'hex'));
+  const registre = ouvrir(fichier, Buffer.from(cleHex, 'hex'), mode === 'intention');
   const liaisons = ouvrirLiaisonFilsLabo(fichier);
   const attendreCoupure = () => {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3500);
@@ -91,24 +113,35 @@ if (process.argv[2] === '--acteur-remise') {
   };
   let reservation;
   let identite;
+  let jetonCourant = 'jeton-synthetique-initial';
+  let epoqueCourante;
   try {
     process.send('pret');
     for await (const [{ action, params }] of messages) {
       if (action === 'preparer') {
         identite = params.identite;
-        reservation = registre.preparer(identite);
+        const { intention, preuveSource, jeton } = params;
+        const options = intention && { intention, preuveSource,
+          autoriser: ({ epoqueOrigine }) => jeton === jetonCourant && (epoqueCourante === undefined || epoqueCourante === epoqueOrigine) };
+        reservation = registre.preparer(identite, options);
         process.send({ verdict: reservation.verdict, ...(reservation.etat && { etat: reservation.etat }) });
+      } else if (action === 'renouvelerJeton') {
+        jetonCourant = params.jeton;
+        process.send('jeton-remplace');
+      } else if (action === 'changerEpoque') {
+        epoqueCourante = params.epoque;
+        process.send('epoque-remplacee');
       } else if (action === 'remettre') {
         if (!reservation?.remettre) {
           process.send({ etape: 'retour', enfilee: false });
           continue;
         }
-        const enfilee = reservation.remettre((reference) => {
+        const enfilee = reservation.remettre((reference, intentionRemise) => {
           if (params.panne === 'avant') {
             process.send({ etape: 'avant-trame' });
             attendreCoupure();
           }
-          process.send({ etape: 'trame', identite, reference, decision: 'Annuler' });
+          process.send({ etape: 'trame', identite, reference, decision: 'Annuler', ...(intentionRemise && { intentionRemise }) });
           if (params.panne === 'apres') attendreCoupure();
           return true;
         });
@@ -121,6 +154,155 @@ if (process.argv[2] === '--acteur-remise') {
     }
   } finally { registre.fermer(); liaisons.fermer(); }
 } else {
+  test('l’intention certifiée survit à la coupure avant IPC et interdit le rejeu sous une autre demande', async (t) => {
+    const { fichier, cle, identite, lancer } = await banc(t);
+    const intention = intentionTemoin(identite);
+    const preuveSource = certifierIntention(cle, intention);
+    const tentative = { identite, intention, preuveSource, jeton: 'jeton-synthetique-initial' };
+    const premier = await lancer(true);
+    const debut = performance.now();
+    assert.deepEqual(await premier.appeler('preparer', tentative), { verdict: 'reservee' });
+    const lectureAvant = ouvrir(fichier, cle);
+    try {
+      assert.deepEqual(lectureAvant.lireIntention(identite), intention);
+      assert.deepEqual(Object.keys(lectureAvant.lire(identite)).sort(), ['etat', 'reference']);
+    } finally { lectureAvant.fermer(); }
+    premier.envoyer('remettre', { panne: 'avant' });
+    assert.deepEqual(await premier.recevoir(), { etape: 'avant-trame' });
+    await premier.couper();
+
+    const successeur = await lancer(true);
+    const lectureApres = ouvrir(fichier, cle);
+    try {
+      assert.deepEqual(lectureApres.lireIntention(identite), intention);
+      assert.equal(lectureApres.lire(identite).etat, 'incertaine');
+      assert.equal(lectureApres.lireIntention({ ...identite, id: String(identite.id) }), null);
+      assert.deepEqual(await successeur.appeler('preparer', tentative),
+        { verdict: 'remise_deja_enregistree', etat: 'incertaine' });
+      assert.deepEqual(await successeur.appeler('remettre'), { etape: 'retour', enfilee: false });
+      const autreDemande = { ...intention, requestId: String(identite.id) };
+      assert.deepEqual(await successeur.appeler('preparer', { ...tentative, identite: { ...identite, id: autreDemande.requestId },
+        intention: autreDemande, preuveSource: certifierIntention(cle, autreDemande) }), { verdict: 'intention_conflictuelle' });
+      const autreEpoque = { ...intention, epoqueOrigine: randomUUID() };
+      assert.deepEqual(await successeur.appeler('preparer', { ...tentative, intention: autreEpoque,
+        preuveSource: certifierIntention(cle, autreEpoque) }), { verdict: 'intention_conflictuelle' });
+    } finally { lectureApres.fermer(); }
+    t.diagnostic('Intention relue avant et après SIGKILL, zéro trame IPC, ' + (performance.now() - debut).toFixed(2) + ' ms');
+  });
+
+  test('le consentement courant est contrôlé à la réservation puis au moment de la remise', async (t) => {
+    const { fichier, cle, identite, lancer } = await banc(t);
+    const acteur = await lancer(true);
+    const jeton = 'jeton-synthetique-initial';
+    const suivant = 'jeton-synthetique-renouvele';
+    const intention = intentionTemoin(identite, { generationMoteur: undefined });
+    const preuveSource = certifierIntention(cle, intention);
+    assert.equal(await acteur.appeler('changerEpoque', { epoque: randomUUID() }), 'epoque-remplacee');
+    assert.deepEqual(await acteur.appeler('preparer', { identite, intention, preuveSource, jeton }),
+      { verdict: 'autorisation_inactive' });
+    assert.equal(await acteur.appeler('changerEpoque', { epoque: intention.epoqueOrigine }), 'epoque-remplacee');
+    assert.deepEqual(await acteur.appeler('preparer', { identite, intention, preuveSource, jeton: suivant }),
+      { verdict: 'autorisation_inactive' });
+    assert.deepEqual(await acteur.appeler('preparer', { identite, intention, preuveSource, jeton }), { verdict: 'reservee' });
+    assert.equal(await acteur.appeler('renouvelerJeton', { jeton: suivant }), 'jeton-remplace');
+    assert.deepEqual(await acteur.appeler('remettre'), { etape: 'retour', enfilee: false });
+    assert.deepEqual(await acteur.appeler('remettre'), { etape: 'retour', enfilee: false });
+    assert.deepEqual(await acteur.appeler('preparer', { identite, intention, preuveSource, jeton: suivant }),
+      { verdict: 'remise_deja_enregistree', etat: 'incertaine' });
+    const lecture = ouvrir(fichier, cle);
+    try {
+      const { generationMoteur, ...persistante } = intention;
+      assert.equal(generationMoteur, undefined);
+      assert.deepEqual(lecture.lireIntention(identite), persistante);
+    } finally { lecture.fermer(); }
+  });
+
+  test('le registre opt-in refuse les intentions de portée divergente et les certificats non concordants', async (t) => {
+    const { fichier, cle, identite } = await banc(t);
+    const intention = intentionTemoin(identite);
+    const preuveSource = certifierIntention(cle, intention);
+    const registre = ouvrir(fichier, cle, true);
+    const options = { intention, preuveSource, autoriser: () => true };
+    try {
+      assert.deepEqual(registre.preparer(identite), { verdict: 'intention_invalide' });
+      for (const [champ, valeur] of Object.entries({ projet: 'autre-projet', fil: randomUUID(), revision: 2,
+        generation: randomUUID(), tour: randomUUID(), requestId: String(identite.id) })) {
+        const divergente = { ...intention, [champ]: valeur };
+        assert.deepEqual(registre.preparer(identite, { ...options, intention: divergente,
+          preuveSource: certifierIntention(cle, divergente) }), { verdict: 'intention_invalide' }, champ);
+      }
+      for (const [champ, valeur] of Object.entries({ epoqueOrigine: randomUUID(), appel: 'appel-divergent',
+        argumentsSha256: sha('Arguments divergents'), sortieSha256: sha('Sortie divergente'), generationMoteur: randomUUID() })) {
+        assert.deepEqual(registre.preparer(identite, { ...options, intention: { ...intention, [champ]: valeur } }),
+          { verdict: 'intention_invalide' }, champ);
+      }
+      assert.deepEqual(registre.preparer(identite, { ...options, autoriser: async () => true }),
+        { verdict: 'autorisation_inactive' });
+      assert.deepEqual(registre.preparer(identite, { ...options, autoriser: async () => { throw new Error('Droit distant'); } }),
+        { verdict: 'autorisation_inactive' });
+      assert.equal(registre.lire(identite), null);
+      assert.equal(registre.lireIntention(identite), null);
+      const reservation = registre.preparer(identite, options);
+      assert.equal(reservation.verdict, 'reservee');
+      assert.equal(reservation.remettre((reference, prete) => {
+        assert.equal(reference, registre.lire(identite).reference);
+        assert.deepEqual(prete, intention);
+        assert.equal(Object.isFrozen(prete), true);
+        return true;
+      }), true);
+      assert.equal(reservation.remettre(() => assert.fail('Aucune remise bis.')), false);
+    } finally { registre.fermer(); }
+  });
+
+  test('deux acteurs certifiés pour le même appel et des IDs RPC différents ne produisent qu’une trame', async (t) => {
+    const { fichier, cle, identite, lancer } = await banc(t);
+    const intention = intentionTemoin(identite);
+    const deuxDemandes = [identite, { ...identite, id: String(identite.id) }].map((cible) => {
+      const preuve = { ...intention, requestId: cible.id };
+      return { identite: cible, intention: preuve, preuveSource: certifierIntention(cle, preuve), jeton: 'jeton-synthetique-initial' };
+    });
+    const acteurs = await Promise.all([lancer(true), lancer(true)]);
+    const verdicts = await Promise.all(acteurs.map((acteur, index) => acteur.appeler('preparer', deuxDemandes[index])));
+    assert.deepEqual(verdicts.map(({ verdict }) => verdict).sort(), ['intention_conflictuelle', 'reservee']);
+    const gagnant = verdicts.findIndex(({ verdict }) => verdict === 'reservee');
+    const perdant = 1 - gagnant;
+    acteurs[gagnant].envoyer('remettre');
+    const trame = await acteurs[gagnant].recevoir();
+    assert.equal(trame.etape, 'trame');
+    assert.deepEqual(trame.intentionRemise, deuxDemandes[gagnant].intention);
+    assert.deepEqual(await acteurs[gagnant].recevoir(), { etape: 'retour', enfilee: true });
+    assert.deepEqual(await acteurs[gagnant].appeler('remettre'), { etape: 'retour', enfilee: false });
+    assert.deepEqual(await acteurs[perdant].appeler('remettre'), { etape: 'retour', enfilee: false });
+    const lecture = ouvrir(fichier, cle);
+    try {
+      assert.equal(lecture.lire(deuxDemandes[perdant].identite), null);
+      assert.deepEqual(lecture.lireIntention(deuxDemandes[gagnant].identite), deuxDemandes[gagnant].intention);
+    } finally { lecture.fermer(); }
+  });
+
+  test('un échec SQLite d’écriture de l’intention annule aussi la réservation', async (t) => {
+    const { fichier, cle, identite } = await banc(t);
+    const intention = intentionTemoin(identite);
+    const options = { intention, preuveSource: certifierIntention(cle, intention), autoriser: () => true };
+    const registre = ouvrir(fichier, cle, true);
+    const controle = new DatabaseSync(fichier);
+    try {
+      controle.exec(`
+        CREATE TRIGGER refuser_intention BEFORE INSERT ON intentions_confirmations_labo
+        BEGIN SELECT RAISE(ABORT, 'echec synthétique'); END;
+      `);
+      assert.throws(() => registre.preparer(identite, options), /echec synthétique/u);
+      assert.equal(registre.lire(identite), null);
+      assert.equal(registre.lireIntention(identite), null);
+      controle.exec('DROP TRIGGER refuser_intention');
+      assert.equal(registre.preparer(identite, options).verdict, 'reservee');
+      assert.deepEqual(registre.lireIntention(identite), intention);
+    } finally {
+      controle.close();
+      registre.fermer();
+    }
+  });
+
   test('la suspension gagne entre la réservation durable et l’enfilement dans un autre processus', async (t) => {
     const { fichier, cle, identite, lancer } = await banc(t);
     const [remise, retrait] = await Promise.all([lancer(), lancer()]);
