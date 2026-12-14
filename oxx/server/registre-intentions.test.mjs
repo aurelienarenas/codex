@@ -314,6 +314,18 @@ if (process.argv[2] === '--enfant') {
     try {
       assert.equal(registre.verifierFinale(verification), true);
       assert.equal(registre.verifierHistorique(thread), true);
+      assert.equal(registre.verifierHistorique({ ...thread, turns: [] }), false);
+      assert.equal(registre.verifierHistorique({ id: randomUUID(), turns: [] }), true);
+      const suivante = { ...intention, clientId: randomUUID(), generation: randomUUID(), texte: conflit };
+      const secondTour = { ...structuredClone(thread.turns[0]), id: randomUUID() };
+      Object.assign(secondTour.items[0], { clientId: suivante.clientId, content: [{ type: 'text', text: conflit }] });
+      assert.equal(registre.reserver(suivante).verdict, 'reservee');
+      const depart = { ...suivante, tour: secondTour.id };
+      assert.equal(registre.attesterDepart(depart), true);
+      assert.equal(registre.attesterFin({ ...depart, statut: secondTour.status }), true);
+      assert.equal(registre.verifierHistorique(thread), false);
+      assert.equal(registre.verifierHistorique({ ...thread, turns: [...thread.turns, secondTour] }), true);
+      assert.equal(registre.verifierHistorique({ ...thread, turns: [thread.turns[0], thread.turns[0]] }), false);
       assert.equal(registre.verifierFinale(null), false);
       for (const [champ, valeur] of Object.entries({
         projet: 'projet-B', session: randomUUID(), tour: randomUUID(), itemId: 'autre-item', texte: finale.texte + ' ',

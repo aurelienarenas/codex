@@ -99,6 +99,9 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
   const lire = db.prepare('SELECT * FROM intentions WHERE client = ?');
   const intentionOuverte = db.prepare("SELECT * FROM intentions WHERE phase <> 'terminee' LIMIT 1");
   const tourExistant = db.prepare('SELECT 1 FROM intentions WHERE session = ? AND generation = ? AND tour = ?');
+  const compterToursTermines = db.prepare(`
+    SELECT count(*) AS total FROM intentions WHERE session = ? AND tour IS NOT NULL AND phase = 'terminee'
+  `);
   const reserverLigne = db.prepare(`
     INSERT INTO intentions (client, session, generation, empreinte, phase) VALUES (?, ?, ?, ?, 'reservee')
   `);
@@ -191,9 +194,12 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
 
   function verifierHistorique({ id, turns } = {}) {
     verifierIdentites(id);
-    if (!Array.isArray(turns)) return false;
+    if (!Array.isArray(turns) || turns.length !== compterToursTermines.get(id).total) return false;
+    const toursVus = new Set();
     return turns.every((tour) => {
-      if (!statutsTerminaux.has(tour?.status) || tour.itemsView !== 'full' || !Array.isArray(tour.items)) return false;
+      if (!statutsTerminaux.has(tour?.status) || tour.itemsView !== 'full' || !Array.isArray(tour.items) ||
+          toursVus.has(tour.id)) return false;
+      toursVus.add(tour.id);
       const entrees = tour.items.filter((item) => item?.type === 'userMessage');
       if (entrees.length !== 1) return false;
       const [{ clientId, content }] = entrees;
