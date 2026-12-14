@@ -131,6 +131,8 @@ Le relevé consulte la passerelle, le backend, le registre local OXX et les slot
 
 Le 14 décembre à 08 h 43, le relevé indique `pret` sur la passerelle, HTTP 404 sur `/disponibilite`, zéro travail dans le registre OXX, zéro connexion moteur établie et un slot inactif. Qwen4 écoute aussi hors boucle locale sur 8081. Le résultat décrit un instant d’observation. Avant une permutation, la fermeture des départs doit inclure OXX, les secours et les accès qui peuvent joindre directement le moteur. Le repli Pi Web/Bonsai reste séparé du portail OXX public.
 
+Le relevé compare maintenant le propriétaire unique en boucle locale avant et après chaque GET OXX. Il vérifie l’heure de création du processus, le parent PowerShell, le marqueur de lancement et, si Windows expose les arguments, le point d’entrée prévu. À 09 h 54, les deux propriétaires et leurs marqueurs concordent. Le backend annonce encore 404 et son point d’entrée est visible. La passerelle annonce `pret` et ses arguments restent inaccessibles au compte non élevé. La version effectivement chargée et l’arrêt piloté doivent être confirmés depuis le terminal propriétaire avant transfert. Les contrôles de comparaison passent 4/4 en 105 ms, dont la réutilisation d’un PID et une commande inaccessible. Le relevé réel aboutit en moins de quatre secondes sans lancer de tour. Il n’affiche ni arguments bruts ni métadonnées privées du marqueur.
+
 ## Vérification des clients
 
 Les quatre accès utilisent le même backend, le même moteur et les mêmes droits par projet. Le contrôle final se fait dans un projet de test avec un fil commun. La procédure de retour arrière désigne Pi Web et Bonsai comme secours locaux.

@@ -14,6 +14,43 @@ function Lire-RouteOxx([string]$Adresse) {
     } catch { return [pscustomobject]@{ Statut = $null; Corps = $null } }
 }
 
+function Lire-ProprietaireOxx([string]$Composant, [int]$Port, [string]$Entree) {
+    try {
+        $ecoutes = @(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $Port)
+        if ($ecoutes.Count -ne 1 -or $ecoutes[0].LocalAddress -ne '127.0.0.1') { return }
+        $serveur = Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $ecoutes[0].OwningProcess)
+        if ($serveur.Name -ne 'node.exe' -or !$serveur.CreationDate) { return }
+        $parent = Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $serveur.ParentProcessId)
+        $controleur = $parent.Name -eq 'pwsh.exe' -and $parent.CreationDate -and $parent.CreationDate -lt $serveur.CreationDate
+        $fichier = Get-Item -LiteralPath (Join-Path $Etat ($Composant.ToLowerInvariant() + '-processus.json')) `
+            -ErrorAction SilentlyContinue
+        $etatConcordant = $false
+        if ($fichier -and !$fichier.PSIsContainer -and !$fichier.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -and
+            $fichier.Length -le 4096 -and
+            $fichier.LastWriteTimeUtc -ge $serveur.CreationDate.ToUniversalTime()) {
+            $marqueur = Get-Content -LiteralPath $fichier.FullName -Raw | ConvertFrom-Json
+            $etatConcordant = $marqueur.pid -eq $serveur.ProcessId -and $marqueur.composant -ceq $Composant -and
+                $marqueur.port -eq $Port -and $marqueur.nonce -is [string] -and $marqueur.nonce -match '^[0-9a-f-]{36}$'
+        }
+        $cible = [regex]::Escape([IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Entree)))
+        return [pscustomobject]@{
+            Pid = $serveur.ProcessId; Creation = $serveur.CreationDate
+            Controleur = $controleur; Marqueur = $etatConcordant
+            Entree = if ($serveur.CommandLine) { $serveur.CommandLine -match ('\s(?:"{0}"|{0})(?:\s|$)' -f $cible) }
+        }
+    } catch { return }
+}
+
+function Comparer-ProprietaireOxx($Avant, $Apres) {
+    $stable = $Avant -and $Apres -and $Avant.Pid -eq $Apres.Pid -and $Avant.Creation -eq $Apres.Creation
+    return [ordered]@{
+        proprietaireStable = [bool]$stable
+        controleurPowerShell = if ($stable) { $Avant.Controleur -and $Apres.Controleur }
+        marqueurConcordant = if ($stable) { $Avant.Marqueur -and $Apres.Marqueur }
+        pointEntreeConcordant = if ($stable -and $null -ne $Avant.Entree -and $Avant.Entree -eq $Apres.Entree) { $Apres.Entree }
+    }
+}
+
 function Lire-ProprietaireMoteur {
     $ecoutes = @(Get-NetTCPConnection -State Listen -LocalPort 8081 -ErrorAction SilentlyContinue)
     if ($ecoutes.Count -ne 1) { return }
@@ -51,8 +88,12 @@ function Lire-SlotsMoteur($Moteur) {
     return $etatSlots
 }
 
+$avantPasserelle = Lire-ProprietaireOxx 'Passerelle' 18504 'passerelle.mjs'
 $passerelle = Lire-RouteOxx 'http://127.0.0.1:18504/health'
+$identitePasserelle = Comparer-ProprietaireOxx $avantPasserelle (Lire-ProprietaireOxx 'Passerelle' 18504 'passerelle.mjs')
+$avantBackend = Lire-ProprietaireOxx 'Backend' 8507 '../server/demo-web-codex.mjs'
 $backend = Lire-RouteOxx 'http://127.0.0.1:8507/disponibilite'
+$identiteBackend = Comparer-ProprietaireOxx $avantBackend (Lire-ProprietaireOxx 'Backend' 8507 '../server/demo-web-codex.mjs')
 $registre = & node (Join-Path $PSScriptRoot 'verifier-etat-reprise.mjs') $Etat | ConvertFrom-Json -AsHashtable
 $avant = Lire-ProprietaireMoteur
 $slots = Lire-SlotsMoteur $avant
@@ -64,9 +105,10 @@ if (!$stable) { $slots = [ordered]@{ http = $null; total = $null; actifs = $null
 
 [ordered]@{
     dateUtc = [DateTime]::UtcNow.ToString('o')
-    passerelle = @{ http = $passerelle.Statut; verdict = $passerelle.Corps?.verdict }
+    passerelle = @{ http = $passerelle.Statut; verdict = $passerelle.Corps?.verdict; identite = $identitePasserelle }
     backend = @{
         http = $backend.Statut
+        identite = $identiteBackend
         contrat = $backend.Corps?.service -eq 'oxx' -and $backend.Corps?.version -eq 1 -and
             $backend.Corps?.lecture -is [bool] -and $backend.Corps?.tours -in @('pret', 'occupe', 'inconnu', 'indisponible')
     }
