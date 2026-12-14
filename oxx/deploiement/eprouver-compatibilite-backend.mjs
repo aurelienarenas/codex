@@ -1,0 +1,322 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as attendre } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { creerPasserelle } from './passerelle.mjs';
+
+const [binaire, option, ...extra] = process.argv.slice(2);
+assert.ok(isAbsolute(binaire ?? '') && !extra.length && (option === undefined || option === '--migration'),
+  'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX [--migration]');
+
+const hote = '127.0.0.1';
+const portService = 8507;
+const autoriteService = `${hote}:${portService}`;
+const demo = fileURLToPath(new URL('../server/demo-web-codex.mjs', import.meta.url));
+const depot = fileURLToPath(new URL('../../', import.meta.url));
+const revisionHistorique = '54a85d5c9844486979dc69fc9dec9be34d581112';
+const parent = await realpath(tmpdir());
+const dossier = await mkdtemp(join(parent, 'oxx-compatibilite-'));
+const etat = join(dossier, 'etat');
+const registre = join(dossier, 'admission.sqlite');
+const compte = { identifiant: 'compatibilite', secret: randomBytes(32).toString('hex') };
+const envSysteme = Object.fromEntries(Object.entries(process.env).filter(([cle]) =>
+  /^(path|systemroot|windir|comspec|pathext|systemdrive|processor_architecture)$/iu.test(cle)));
+Object.assign(envSysteme, { TMP: dossier, TEMP: dossier, TMPDIR: dossier, CODEX_HOME: dossier });
+const env = { ...envSysteme, OXX_IDENTIFIANT: compte.identifiant, OXX_SECRET: compte.secret,
+  OXX_ETAT_LABO: etat, OXX_REGISTRE_ADMISSION_LABO: registre, OXX_CLE_INTENTIONS_LABO: randomBytes(32).toString('hex') };
+
+let portBackend;
+let backend;
+const interruption = new AbortController();
+const interrompre = () => interruption.abort(new Error('Banc interrompu.'));
+const passerelle = creerPasserelle({
+  origineHttps: 'https://compatibilite.example.invalid', emetteur: 'https://exemple.cloudflareaccess.com',
+  audience: 'a'.repeat(64), chargerCles: () => assert.fail('Le banc local ne consulte pas Cloudflare.'),
+  appelerAmont(options, recevoir) {
+    assert.equal(options.hostname, hote);
+    assert.equal(options.port, portService);
+    // Pendant l’arrêt, ne pas joindre un port déjà rendu au système.
+    if (!portBackend) throw new Error('Backend de laboratoire arrêté.');
+    const headers = { ...options.headers };
+    // Raccorder le transport et l’autorité HTTP au même port éphémère.
+    if (headers.host === autoriteService) headers.host = `${hote}:${portBackend}`;
+    if (headers.origin === `http://${autoriteService}`) headers.origin = `http://${hote}:${portBackend}`;
+    return request({ ...options, port: portBackend, headers }, recevoir);
+  },
+});
+
+async function extraireBackendHistorique() {
+  const racine = join(dossier, 'revision-historique');
+  const archive = join(dossier, 'oxx-historique.tar');
+  await mkdir(racine);
+  const options = { cwd: depot, env: envSysteme, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 10_000 };
+  execFileSync('git', ['archive', '--format=tar', `--output=${archive}`, revisionHistorique, 'oxx'], options);
+  execFileSync('tar', ['-xf', archive, '-C', racine], options);
+  return join(racine, 'oxx', 'server', 'demo-web-codex.mjs');
+}
+
+async function demarrerBackend(script = demo) {
+  const lancement = spawn(process.execPath, [script, binaire, dossier, '--labo-authentifie'],
+    { windowsHide: true, cwd: dossier, env });
+  const fin = once(lancement, 'close');
+  const lignes = createInterface({ input: lancement.stdout });
+  backend = { lancement, fin, lignes, diagnostic: '' };
+  const courant = backend;
+  lancement.stderr.on('data', (data) => { courant.diagnostic += data.toString('utf8'); });
+  lancement.stdin.on('error', () => {});
+  const [url] = await Promise.race([
+    once(lignes, 'line', { signal: AbortSignal.any([interruption.signal, AbortSignal.timeout(10_000)]) }),
+    fin.then(() => assert.fail('Arrêt avant écoute du backend. ' + courant.diagnostic)),
+  ]);
+  assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+$/u);
+  const port = Number(new URL(url).port);
+  assert.ok(port > 0 && ![8504, portService, passerelle.address().port].includes(port));
+  portBackend = port;
+}
+
+async function arreterBackend() {
+  if (!backend) return;
+  const { lancement, fin, lignes } = backend;
+  const delai = setTimeout(() => lancement.kill(), 8000);
+  lancement.stdin.end('q\n');
+  try {
+    const [code, signal] = await fin;
+    assert.equal(signal, null);
+    assert.equal(code, 0, backend.diagnostic);
+  } finally {
+    clearTimeout(delai);
+    lignes.close();
+    portBackend = undefined;
+    backend = undefined;
+  }
+}
+
+function mesurer(debut) { return Math.round(performance.now() - debut); }
+
+async function appeler(route, { jeton, cookie, donnees } = {}) {
+  const origine = `http://${hote}:${passerelle.address().port}`;
+  const headers = { Origin: origine };
+  if (jeton) headers.Authorization = 'Bearer ' + jeton;
+  if (cookie) headers.Cookie = cookie;
+  if (donnees) headers['Content-Type'] = 'application/json';
+  const reponse = await fetch(origine + route, { headers, method: donnees ? 'POST' : 'GET',
+    body: donnees && JSON.stringify(donnees), redirect: 'error',
+    signal: AbortSignal.any([interruption.signal, AbortSignal.timeout(5000)]) });
+  return { statut: reponse.status, corps: await reponse.json(), cookie: reponse.headers.get('set-cookie')?.split(';')[0] };
+}
+
+async function connecter() {
+  const connexion = await appeler('/auth/connexion', { donnees: compte });
+  assert.equal(connexion.statut, 200);
+  assert.equal(connexion.corps.identifiant, compte.identifiant);
+  assert.match(connexion.corps.jeton, /^[A-Za-z0-9_-]{43}$/u);
+  assert.match(connexion.cookie, /^oxx_renouvellement=[A-Za-z0-9_-]{43}$/u);
+  return { jeton: connexion.corps.jeton, cookie: connexion.cookie };
+}
+
+async function verifierEtat(statut, verdict, lecture) {
+  const health = await appeler('/health');
+  assert.equal(health.statut, statut);
+  assert.deepEqual(health.corps, { verdict, lecture });
+  if (!portBackend) return;
+  const disponibilite = await appeler('/disponibilite');
+  if (statut === 503) {
+    assert.equal(disponibilite.statut, 404);
+    assert.deepEqual(disponibilite.corps, { verdict: 'route_inconnue' });
+    return;
+  }
+  assert.equal(disponibilite.statut, 200);
+  assert.deepEqual(disponibilite.corps, { service: 'oxx', version: 1, lecture, tours: verdict });
+}
+
+function cibler(route, { projet, session }) { return route + '?' + new URLSearchParams({ projet, session }); }
+
+async function verifierRefus(cible, acces) {
+  const anonyme = await appeler(cibler('/journal', cible));
+  assert.equal(anonyme.statut, 401);
+  assert.deepEqual(anonyme.corps, { verdict: 'authentification_requise' });
+  const interdit = await appeler(cibler('/journal', { ...cible, projet: 'stock' }), acces);
+  assert.equal(interdit.statut, 403);
+  assert.deepEqual(interdit.corps, { verdict: 'projet_interdit' });
+}
+
+async function lireJournal(cible, acces) {
+  const journal = await appeler(cibler('/journal', cible), acces);
+  assert.equal(journal.statut, 200);
+  return journal.corps;
+}
+
+function lirePreuves() {
+  const db = new DatabaseSync(registre, { readOnly: true });
+  try {
+    return db.prepare(`
+      SELECT client, session, tour, phase, statut_terminal, preuves_finales.empreinte
+      FROM intentions LEFT JOIN preuves_finales USING (client) ORDER BY client
+    `).all();
+  } finally { db.close(); }
+}
+
+const selectionnerHistorique = (journal) => journal.elements.map(({ cle, tour, type, texte, statutTour,
+  finaleAttestee }) => ({ cle, tour, type, texte, statutTour, finaleAttestee: Boolean(finaleAttestee) }));
+
+const debut = performance.now();
+let bilan;
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, interrompre);
+try {
+  const version = execFileSync(binaire, ['--version'], { cwd: dossier, env: envSysteme, encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 5000 }).trim();
+  assert.equal(version, 'codex-cli 0.174.0');
+  const historiqueDemo = option === '--migration' ? await extraireBackendHistorique() : undefined;
+  const verifierEtatInitial = () => historiqueDemo ? verifierEtat(503, 'inconnu', false) : verifierEtat(200, 'pret', true);
+  await mkdir(etat);
+  const db = new DatabaseSync(registre);
+  try {
+    db.exec(`
+      CREATE TABLE admission (singleton INTEGER PRIMARY KEY, phase TEXT, generation INTEGER);
+      INSERT INTO admission VALUES (1, 'ouverte', 0);
+      CREATE TABLE preparations (id TEXT PRIMARY KEY);
+      CREATE TABLE travaux_ouverts (id TEXT PRIMARY KEY);
+      CREATE TABLE travail_exclusif (
+        singleton INTEGER PRIMARY KEY, id TEXT REFERENCES travaux_ouverts (id) ON DELETE CASCADE
+      );
+    `);
+  } finally { db.close(); }
+
+  passerelle.listen(0, hote);
+  await once(passerelle, 'listening');
+  const ecoute = passerelle.address();
+  assert.equal(ecoute.address, hote);
+  assert.ok(ecoute.port > 0 && ![8504, portService].includes(ecoute.port));
+  const lancement = performance.now();
+  await demarrerBackend(historiqueDemo);
+  await verifierEtatInitial();
+  const demarrageMs = mesurer(lancement);
+
+  const accesAvant = await connecter();
+  const sessionsAvant = await appeler('/sessions', accesAvant);
+  assert.equal(sessionsAvant.statut, 200);
+  assert.equal(sessionsAvant.corps.sessions.length, 1);
+  const [cible] = sessionsAvant.corps.sessions;
+  assert.equal(cible.projet, 'catalogue');
+  await verifierRefus(cible, accesAvant);
+  const initial = await lireJournal(cible, accesAvant);
+  assert.deepEqual(initial.elements, []);
+  const intention = { epoque: initial.epoque, texte: 'Tour synthétique de compatibilité OXX.', clientId: randomUUID() };
+  const demarrageTour = cibler('/tour/demarrer', cible);
+  const tour = await appeler(demarrageTour, { ...accesAvant, donnees: intention });
+  assert.equal(tour.statut, 200);
+  assert.equal(tour.corps.verdict, 'demarre');
+  const attente = performance.now();
+  let avant;
+  for (;;) {
+    avant = await lireJournal(cible, accesAvant);
+    if (avant.elements.some((ligne) => ligne.tour === tour.corps.tour && ligne.finaleAttestee)) break;
+    assert.ok(mesurer(attente) < 8000, 'Le journal du simulateur doit présenter une réponse attestée.');
+    await attendre(35);
+  }
+  const historique = selectionnerHistorique(avant);
+  assert.ok(historique.some((ligne) => ligne.type === 'userMessage' && ligne.texte === intention.texte));
+  assert.ok(historique.some((ligne) => ligne.type === 'agentMessage' && ligne.statutTour === 'completed' &&
+    ligne.finaleAttestee && ligne.texte === 'Le message est arrivé dans le simulateur OXX.'));
+  const preuves = lirePreuves();
+  assert.equal(preuves.length, 1);
+  assert.equal(preuves[0].client, intention.clientId);
+  assert.equal(preuves[0].session, cible.session);
+  assert.equal(preuves[0].tour, tour.corps.tour);
+  assert.equal(preuves[0].phase, 'terminee');
+  assert.equal(preuves[0].statut_terminal, 'completed');
+  assert.equal(preuves[0].empreinte.length, 32);
+  await verifierEtatInitial();
+
+  async function verifierContinuite(ancienAcces, ancienneEpoque) {
+    const ancienJeton = await appeler(cibler('/journal', cible), ancienAcces);
+    assert.deepEqual(ancienJeton.corps, { verdict: 'authentification_requise' });
+    assert.equal(ancienJeton.statut, 401);
+    const renouvellement = await appeler('/auth/renouveler', { cookie: ancienAcces.cookie, donnees: {} });
+    assert.deepEqual(renouvellement.corps, { verdict: 'connexion_requise' });
+    assert.equal(renouvellement.statut, 401);
+
+    const acces = await connecter();
+    const sessions = await appeler('/sessions', acces);
+    assert.deepEqual(sessions.corps, sessionsAvant.corps);
+    assert.equal(sessions.statut, 200);
+    await verifierRefus(cible, acces);
+    const journal = await lireJournal(cible, acces);
+    assert.notEqual(journal.epoque, ancienneEpoque);
+    assert.deepEqual(selectionnerHistorique(journal), historique);
+    assert.ok(journal.elements.some((ligne) => ligne.finaleAttestee &&
+      ligne.preuveFinale === 'resume_app_server_persistant'));
+    const contextePerime = await appeler(demarrageTour, { ...acces, donnees: { ...intention, epoque: ancienneEpoque } });
+    assert.equal(contextePerime.statut, 409);
+    assert.deepEqual(contextePerime.corps, { verdict: 'epoque_invalide' });
+    const doublon = await appeler(demarrageTour, { ...acces, donnees: { ...intention, epoque: journal.epoque } });
+    assert.equal(doublon.statut, 409);
+    assert.deepEqual(doublon.corps, { verdict: 'demande_deja_traitee' });
+    assert.deepEqual(lirePreuves(), preuves);
+    return { acces, epoque: journal.epoque };
+  }
+
+  const arret = performance.now();
+  await arreterBackend();
+  const arretMs = mesurer(arret);
+  const reprise = performance.now();
+  await verifierEtat(503, 'inconnu', false);
+  await demarrerBackend();
+  await verifierEtat(200, 'pret', true);
+  const repriseMs = mesurer(reprise);
+  const apres = await verifierContinuite(accesAvant, avant.epoque);
+  const compteEtJournalMs = mesurer(reprise);
+
+  let retourHistorique;
+  if (historiqueDemo) {
+    const retour = performance.now();
+    await arreterBackend();
+    await verifierEtat(503, 'inconnu', false);
+    await demarrerBackend(historiqueDemo);
+    await verifierEtatInitial();
+    const disponibiliteMs = mesurer(retour);
+    await verifierContinuite(apres.acces, apres.epoque);
+    retourHistorique = { health: 503, disponibiliteBackend: 404, disponibiliteMs, compteEtJournalMs: mesurer(retour) };
+  }
+
+  await arreterBackend();
+  const artefacts = (await readdir(dossier)).filter((nom) => nom.startsWith('web-codex-cpu-'));
+  assert.equal(artefacts.length, historiqueDemo ? 3 : 2);
+  const mesures = await Promise.all(artefacts.map(async (nom) =>
+    JSON.parse(await readFile(join(dossier, nom, 'bilan.json'), 'utf8'))));
+  assert.deepEqual(mesures.map(({ requetes }) => requetes).sort(), historiqueDemo ? [0, 0, 1] : [0, 1]);
+  for (const { confirmations, remisesJsonRpc, proxy, panne } of mesures) {
+    assert.equal(confirmations + remisesJsonRpc + proxy, 0);
+    assert.equal(panne, undefined);
+  }
+  bilan = { version, ...(historiqueDemo && { revisionHistorique, disponibiliteBackendHistorique: 404, retourHistorique }),
+    disponibilite: [historiqueDemo ? 503 : 200, 503, 200], disponibiliteBackend: 'pret', compteReauthentifie: true,
+    memeSession: true, journalAtteste: true, empreinteFinaleConservee: true, entreesJournal: historique.length,
+    requetesSimulateur: 1,
+    refus: { anonyme: 401, horsProjet: 403, ancienJeton: 401, ancienCookie: 401, ancienneEpoque: 409, doublon: 409 },
+    demarrageMs, arretMs, repriseMs, compteEtJournalMs, dureeMs: mesurer(debut) };
+} finally {
+  try { await arreterBackend(); }
+  finally {
+    if (passerelle.listening) {
+      const fin = once(passerelle, 'close');
+      passerelle.close();
+      passerelle.closeAllConnections();
+      await fin;
+    }
+    assert.match(relative(parent, await realpath(dossier)), /^oxx-compatibilite-[a-zA-Z0-9]+$/u);
+    assert.ok(dossier.startsWith(parent + sep));
+    await rm(dossier, { recursive: true, force: true, maxRetries: 3 });
+    for (const signal of ['SIGINT', 'SIGTERM']) process.off(signal, interrompre);
+  }
+}
+interruption.signal.throwIfAborted();
+console.log(JSON.stringify({ ...bilan, nettoyage: true }));

@@ -55,6 +55,18 @@ Cette durée locale inclut les contrôles du banc. Elle donne un repère pour ch
 
 Le relevé direct du backend actif sur 8507 le 14 décembre rend HTTP 404 `route_inconnue` pour `/disponibilite`. La passerelle candidate conclut donc `inconnu`, alors que la passerelle interactive sur 18504 répond encore `pret`. Les tâches désactivées correspondent au même fichier de configuration et aucun service n’a été arrêté. Le transfert requiert d’abord un backend compatible, avec reprise du journal, des intentions et des droits validée dans la fenêtre de service. La commande de contrôle locale, sans génération, est `node oxx/deploiement/passerelle.mjs health`.
 
+En laboratoire, le passage du backend OXX `54a85d5` au candidat et le retour à `54a85d5` conservent le même fil, ses deux entrées et l’empreinte persistée de la réponse attestée. Avec la même passerelle, l’ancienne route renvoie 404, le candidat annonce `pret`, puis la route renvoie 404 au retour. Après chaque relance, le compte se reconnecte et retrouve le journal. Le banc refuse l’accès anonyme, le projet hors droits, les anciens jeton et cookie, l’ancienne époque et la répétition de la demande. Une seule requête atteint le simulateur pendant le cycle, avant le premier arrêt. La production tourne sur une version active dont le 404 ne suffit pas à identifier la révision.
+
+Deux répétitions du cycle durent de 2,61 à 2,79 s. Le candidat est prêt de 464 à 510 ms après l’arrêt et les contrôles du compte et du journal aboutissent de 652 à 710 ms après l’arrêt. À partir du début du retour, le backend historique répond de nouveau après 458 à 488 ms et son journal authentifié assure la continuité de 627 à 669 ms. Le redémarrage du candidat seul retrouve aussi le journal. Les essais utilisent Codex 0.174.0, des données synthétiques, des ports loopback éphémères et le simulateur local. Les mesures laissent à vérifier la reprise de service sous le Planificateur, avec Qwen4 et par HTTPS.
+
+```powershell
+node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --migration
+```
+
+À la reprise, OXX vérifie chaque tour du journal natif complet contre les intentions terminées du fil. Le nombre doit correspondre et chaque identifiant de tour doit être unique. Un journal tronqué ou qui répète un tour est refusé. Un fil neuf sans intention peut ouvrir un journal vide. La [suite OXX](server/registre-intentions.test.mjs) couvre ces quatre cas et vérifie aussi la conservation de la réponse attestée après réouverture.
+
+Avant la permutation réelle, fermer les nouveaux départs et confirmer la fin des intentions actives. Conserver ensemble la sauvegarde du registre, le profil et son manifeste, puis vérifier que le journal natif choisi reste associé au profil et au même fil. Après arrêt de l’ancien backend, attendre la sortie de l’app-server et la libération du profil et du port. Après démarrage, attendre `lecture=true` et `tours=pret`, vérifier les entrées et preuves déjà présentes depuis le compte authentifié, puis transférer la passerelle. Éprouver le retour avant de réadmettre de nouvelles demandes.
+
 ## Disponibilité du service
 
 La passerelle consulte la route locale versionnée `/disponibilite`. L’app-server doit répondre en RPC et confirmer que les fils attendus sont chargés. Le moteur doit répondre au catalogue authentifié et annoncer Qwen4. Le registre d’admission est consulté sans prendre de réservation ni réconcilier un tour. La sonde n’envoie aucune génération au moteur.
