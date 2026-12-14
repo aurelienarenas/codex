@@ -1,6 +1,7 @@
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { creerJournalConversation } from './journal-conversation.mjs';
+import { rapprocherConfirmationNative } from './projection-confirmation-native-labo.mjs';
 
 const hote = '127.0.0.1';
 const tailleMaximale = 16_384;
@@ -149,9 +150,14 @@ export async function demarrerPontLoopback({
     return projets;
   }
 
-  function ouvrirSession({ projet, session, titre, epoque, profondeur, fichierEcrivable }) {
+  function ouvrirSession({ projet, session, titre, epoque, profondeur, fichierEcrivable, preuveConfirmationCopieLabo }) {
     if (fermeture) throw new Error('Pont fermé.');
     if (typeof projet !== 'string' || !projet) throw new TypeError('Projet requis.');
+    const { epoqueOrigine, lire: lirePreuve } = preuveConfirmationCopieLabo ?? {};
+    if (preuveConfirmationCopieLabo !== undefined && (!lireLiaisonFilsLabo || typeof lirePreuve !== 'function' ||
+        !chaineRenseignee(epoqueOrigine) || epoqueOrigine === epoque)) {
+      throw new TypeError('La preuve de confirmation sur copie exige un pont de laboratoire et une époque antérieure.');
+    }
     const cle = cleSession(projet, session);
     const ancienne = sessions.get(cle);
     const epoques = ancienne?.epoques ?? new Set();
@@ -162,7 +168,7 @@ export async function demarrerPontLoopback({
     });
     ancienne?.journal.clore();
     epoques.add(epoque);
-    sessions.set(cle, { projet, session, titre, journal, epoques, epoque });
+    sessions.set(cle, { projet, session, titre, journal, epoques, epoque, lirePreuve, epoqueOrigine });
     return journal;
   }
 
@@ -307,9 +313,38 @@ export async function demarrerPontLoopback({
     if (lecture) {
       const active = sessions.get(cle);
       if (!active || !filVisible(projet, session)) return refuser(reponse, 404, 'session_inconnue');
+      const { journal, epoque, lirePreuve, epoqueOrigine } = active;
+      if (lirePreuve) {
+        const tour = journal.tourInterrompuRestaure;
+        if (!tour) return terminer(reponse, 200, journal.lire({ session }));
+        const revision = lireLiaisonFilsLabo(projet)?.revision;
+        let clePreuve;
+        if (Number.isSafeInteger(revision) && revision > 0) {
+          const portee = Object.freeze({ projet, session, epoque, epoqueOrigine, revision, tour });
+          try { clePreuve = rapprocherConfirmationNative(portee, await lirePreuve(portee)); }
+          catch { /* La lecture ordinaire reste disponible si la copie manque. */ }
+        }
+        if (fermeture || reponse.destroyed) return;
+        const actuelle = verifierDroits(reponse, projetsCourants(), projet);
+        if (!actuelle) return;
+        if (actuelle !== autorisation) return refuser(reponse, 409, 'autorisation_modifiee');
+        const liaison = lireLiaisonFilsLabo(projet);
+        if (sessions.get(cle) !== active || !filVisible(projet, session, () => liaison)) {
+          return refuser(reponse, 404, 'session_inconnue');
+        }
+        const instantane = journal.lire({ session });
+        // Lignes de preuve et curseurs appartiennent à cette vue. Un instantané
+        // complet efface une projection devenue indisponible sur la copie.
+        if (clePreuve && revision === liaison.revision && journal.tourInterrompuRestaure === tour) {
+          const revisionVue = ++instantane.curseur;
+          instantane.elements.push({ cle: clePreuve, position: revisionVue, revision: revisionVue, tour, heure: null,
+            type: 'confirmation', etat: 'resolue', statutTour: 'interrupted', preuveConfirmation: 'trace_native' });
+        }
+        return terminer(reponse, 200, instantane);
+      }
       const apres = parametres.get('apres');
       const position = /^\d+$/.test(apres ?? '') ? Number(apres) : undefined;
-      return terminer(reponse, 200, active.journal.lire({ session, epoque: parametres.get('epoque'), apres: position }));
+      return terminer(reponse, 200, journal.lire({ session, epoque: parametres.get('epoque'), apres: position }));
     }
 
     const sessionAvantCorps = publique ? sessions.get(cle) : undefined;

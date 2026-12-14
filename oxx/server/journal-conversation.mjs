@@ -60,6 +60,7 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
   let tourActif = null;
   let moteurArrete = false;
   let historiqueReconstruit = false;
+  let tourInterrompuRestaure;
 
   function publier(cle, ligne) {
     const position = lignes.get(cle)?.position ?? curseur + 1;
@@ -219,6 +220,8 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       return;
     }
     if (toursClos.has(tour)) return;
+    // La preuve sur copie appartient à la reconstruction du seul tour interrompu.
+    tourInterrompuRestaure = undefined;
     const heure = params.startedAtMs ?? emittedAtMs ?? null;
     if (method === 'turn/started') {
       tourActif = { id: tour, statut: 'en_cours' };
@@ -331,6 +334,7 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       }
     }
     historiqueReconstruit = true;
+    if (tours.length === 1 && tours[0].status === 'interrupted') tourInterrompuRestaure = tours[0].id;
   }
 
   async function repondre({ session: vue, epoque: source, tour, id, choix } = {}, envoyer, preparerRemise) {
@@ -357,6 +361,7 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
   function clore({ moteurArrete: panne = false } = {}) {
     if (ferme) return;
     ferme = true;
+    tourInterrompuRestaure = undefined;
     activitesLocales.clear();
     permissions.clear();
     moteurArrete = panne;
@@ -372,5 +377,6 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
     }
   }
 
-  return { recevoir, lire, repondre, clore, restaurer };
+  return { recevoir, lire, repondre, clore, restaurer,
+    get tourInterrompuRestaure() { return tourInterrompuRestaure; } };
 }
