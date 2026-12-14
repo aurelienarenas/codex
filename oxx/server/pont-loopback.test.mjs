@@ -130,6 +130,75 @@ test('pendant le dispatch d’une première fenêtre, une seconde ne peut envoye
   ]);
 });
 
+test('une modification supplémentaire est refusée une fois au tour actif, puis réconciliée sans rejeu', async (t) => {
+  const envois = [];
+  const pont = await demarrerPontLoopback({ envoyer: (...args) => envois.push(args) });
+  t.after(() => pont.fermer());
+  pont.autoriser({ jeton: jetonA, projet: a.projet });
+  const journal = pont.ouvrirSession(a);
+  const fenetre = client(pont.url, jetonA);
+  const tour = confirmation.tour;
+  const demande = { method: 'item/fileChange/requestApproval', id: 0,
+    params: { threadId: a.session, turnId: tour, itemId: 'patch-0', grantRoot: '/copie' } };
+  journal.recevoir(demande, a.epoque);
+  journal.recevoir({ method: 'turn/started', params: { threadId: a.session, turn: { id: tour } } }, a.epoque);
+  journal.recevoir(demande, 'ancienne');
+  journal.recevoir({ ...demande, params: { ...demande.params, threadId: b.session } }, a.epoque);
+  journal.recevoir({ ...demande, params: { ...demande.params, turnId: 'autre' } }, a.epoque);
+  assert.deepEqual(envois, []);
+
+  const avant = (await fenetre.lire(a)).corps;
+  journal.recevoir(demande, a.epoque);
+  journal.recevoir(demande, a.epoque);
+  verifier(await fenetre.repondre(a, { ...confirmation, choix: {} }), 409, 'demande_indisponible');
+  const resolution = { method: 'serverRequest/resolved', params: { threadId: a.session, requestId: demande.id } };
+  journal.recevoir(resolution, 'ancienne');
+  journal.recevoir({ ...resolution, params: { ...resolution.params, threadId: b.session } }, a.epoque);
+  const avantFin = (await fenetre.lire(a)).corps.elements[0];
+  assert.equal(avantFin.etat, 'envoi');
+  assert.equal(avantFin.refusAutomatique, 'fileChange');
+  assert.equal(avantFin.itemId, 'patch-0');
+  assert.match(avantFin.texte, /refusée automatiquement/u);
+  assert.deepEqual(avantFin.questions, []);
+  const termine = { id: tour, status: 'completed', itemsView: 'full', items: [] };
+  journal.recevoir({ method: 'turn/completed', params: { threadId: a.session, turn: termine } }, a.epoque);
+  journal.recevoir(resolution, a.epoque);
+  journal.recevoir(resolution, a.epoque);
+  journal.recevoir(demande, a.epoque);
+  const reprise = (await fenetre.lire(a, { epoque: a.epoque, apres: avant.curseur })).corps;
+  assert.equal(reprise.verdict, 'reprise');
+  assert.deepEqual(reprise.elements.map(({ tour, etat, statutTour }) => [tour, etat, statutTour]), [
+    [tour, 'envoi', undefined], [tour, 'expiree', 'completed'], [tour, 'resolue', 'completed'],
+  ]);
+
+  const nouvelleEpoque = 'app-2';
+  const remplace = pont.ouvrirSession({ ...a, epoque: nouvelleEpoque });
+  remplace.restaurer({ id: a.session, tours: [termine] });
+  journal.recevoir(demande, a.epoque);
+  remplace.recevoir(demande, a.epoque);
+  remplace.recevoir(demande, nouvelleEpoque);
+  assert.deepEqual(envois, [[{ ...a, tour }, { id: demande.id, result: { decision: 'decline' } }]]);
+});
+
+test('un refus de modification au transport incertain n’est jamais renvoyé', async (t) => {
+  let tentatives = 0;
+  const pont = await demarrerPontLoopback({ envoyer() { tentatives++; throw new Error('Transport indisponible'); } });
+  t.after(() => pont.fermer());
+  pont.autoriser({ jeton: jetonA, projet: a.projet });
+  const journal = pont.ouvrirSession(a);
+  const tour = confirmation.tour;
+  journal.recevoir({ method: 'turn/started', params: { threadId: a.session, turn: { id: tour } } }, a.epoque);
+  const demande = { method: 'item/fileChange/requestApproval', id: 0,
+    params: { threadId: a.session, turnId: tour, itemId: 'patch-0' } };
+  journal.recevoir(demande, a.epoque);
+  journal.recevoir(demande, a.epoque);
+  assert.equal((await client(pont.url, jetonA).lire(a)).corps.elements[0].etat, 'envoi_incertain');
+  journal.clore({ moteurArrete: true });
+  journal.recevoir(demande, a.epoque);
+  assert.equal((await client(pont.url, jetonA).lire(a)).corps.elements[0].etat, 'expiree');
+  assert.equal(tentatives, 1);
+});
+
 test('un identifiant RPC ambigu est bloqué et sa réutilisation exige l’époque active', async (t) => {
   const envois = [];
   const pont = await demarrerPontLoopback({ envoyer: (...args) => envois.push(args) });

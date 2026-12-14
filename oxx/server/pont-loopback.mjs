@@ -142,6 +142,7 @@ export async function demarrerPontLoopback({
     if (epoques.has(epoque)) throw new Error('Époque déjà utilisée pour cette session.');
     const journal = creerJournalConversation(session, epoque, profondeur, {
       attesterFinalesLocales, preuveFinaleDurable, fichierEcrivable,
+      refuserModification: (tour, trame) => envoyer({ projet, session, epoque, tour }, trame),
     });
     ancienne?.journal.clore();
     epoques.add(epoque);

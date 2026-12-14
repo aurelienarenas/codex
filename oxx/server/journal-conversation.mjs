@@ -40,7 +40,7 @@ function permissionPourFichier(params, fichier) {
 
 // Une instance représente une session du pont et une seule incarnation de l’app-server.
 export function creerJournalConversation(session, epoque, profondeur = 512, {
-  attesterFinalesLocales = false, preuveFinaleDurable = false, fichierEcrivable,
+  attesterFinalesLocales = false, preuveFinaleDurable = false, fichierEcrivable, refuserModification,
 } = {}) {
   if (typeof session !== 'string' || !session || typeof epoque !== 'string' || !epoque ||
       !Number.isSafeInteger(profondeur) || profondeur < 1) {
@@ -159,6 +159,17 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       ...(permission && { permission: 'ecriture' }) });
   }
 
+  async function envoyerDecision(cle, ligne, trame, envoyer) {
+    publier(cle, { ...ligne, etat: 'envoi' });
+    try { await envoyer(trame); }
+    catch {
+      const etat = lignes.get(cle);
+      if (etat.etat === 'envoi') publier(cle, { ...etat, etat: 'envoi_incertain' });
+      return { verdict: 'envoi_incertain' };
+    }
+    return { verdict: 'envoyee' };
+  }
+
   function recevoir({ method, params, id, emittedAtMs } = {}, source) {
     if (ferme || source !== epoque || params?.threadId !== session) return;
     const tour = params.turnId ?? params.turn?.id;
@@ -170,7 +181,8 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       if (!demandes.has(params.requestId)) demandes.set(params.requestId, null);
       const cle = demandes.get(params.requestId);
       const ligne = lignes.get(cle);
-      if (ligne && ['attente', 'envoi', 'envoi_incertain'].includes(ligne.etat)) {
+      if (ligne && (['attente', 'envoi', 'envoi_incertain'].includes(ligne.etat) ||
+          ligne.refusAutomatique === 'fileChange' && ligne.etat === 'expiree')) {
         publier(cle, { ...ligne, etat: 'resolue' });
         permissions.delete(cle);
       }
@@ -216,6 +228,17 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       noterConfirmation(tour, heure, id, [{ id: 'ecriture', header: 'Permission d’écriture',
         question: `Autoriser l’écriture dans « ${basename(fichierEcrivable)} » pour ce tour ?`,
         options: [{ label: 'Autoriser' }, { label: 'Refuser' }] }], permission);
+    } else if (method === 'item/fileChange/requestApproval' && refuserModification) {
+      if (tourActif?.id !== tour || !identiteRpc(id) || demandes.has(id) ||
+          typeof params.itemId !== 'string' || !params.itemId) return;
+      observerActivite(tour, method, params, id);
+      // Cette demande d’escalade ne contient pas la liste des fichiers à autoriser.
+      const cle = identite('confirmation', id);
+      demandes.set(id, cle);
+      void envoyerDecision(cle, { type: 'confirmation', id, tour, heure, itemId: params.itemId,
+        refusAutomatique: 'fileChange', questions: [],
+        texte: 'Autorisation supplémentaire de modification de fichiers refusée automatiquement.' },
+      { id, result: { decision: 'decline' } }, (trame) => refuserModification(tour, trame));
     } else if (method === 'turn/completed' && statutsTerminaux.has(params.turn?.status)) {
       const finaleLocale = retrouverFinaleLocale(tour, params.turn);
       toursClos.add(tour);
@@ -299,14 +322,7 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       ? { permissions: choix.ecriture === 'Autoriser' ? permission : {}, scope: 'turn' }
       : { answers: Object.fromEntries(ligne.questions.map(({ id: question }) =>
         [question, { answers: [choix[question]] }])) };
-    publier(cle, { ...ligne, etat: 'envoi' });
-    try { await envoyer({ id, result }); }
-    catch {
-      const etat = lignes.get(cle);
-      if (etat.etat === 'envoi') publier(cle, { ...etat, etat: 'envoi_incertain' });
-      return { verdict: 'envoi_incertain' };
-    }
-    return { verdict: 'envoyee' };
+    return envoyerDecision(cle, ligne, { id, result }, envoyer);
   }
 
   function clore({ moteurArrete: panne = false } = {}) {
