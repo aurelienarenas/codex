@@ -273,3 +273,14 @@ test('le relais ferme un flux quand le moteur reste inactif', { timeout: 5000 },
   assert.equal(flux.status, 200);
   await assert.rejects(flux.text());
 });
+
+test('le relais de production refuse l’adaptateur apply_patch de laboratoire', async () => {
+  await assert.rejects(() => demarrerRelaisQwenLabo({
+    production: true,
+    env: { COREX_PROD_API_KEY: 'cle-production-factice' },
+    cleApp: 'cle-app-factice',
+    adaptateurPatchLabo: { demande: () => assert.fail('Adaptation hors laboratoire.'),
+      flux: () => assert.fail('Adaptation hors laboratoire.') },
+    ouvrirRequete: () => assert.fail('Aucune connexion de production attendue.'),
+  }), /réservé au relais de laboratoire/u);
+});

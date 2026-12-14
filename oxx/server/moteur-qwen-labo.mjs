@@ -148,6 +148,7 @@ export async function verifierMoteurQwenLabo({
 export async function demarrerRelaisQwenLabo({
   production = false, env = process.env, cleMoteur, cleApp,
   ouvrirRequete = request, lireCatalogueMoteur = requeteDirecte, delaiInactiviteMs = delaiMaxInactiviteMs,
+  adaptateurPatchLabo,
 }) {
   const { adresse, nomCle, usage } = choisirMoteur(production);
   const cle = production === true ? env[nomCle] : cleMoteur;
@@ -157,6 +158,10 @@ export async function demarrerRelaisQwenLabo({
   if (!cleValide(cle) || !cleValide(cleApp)) throw new Error(`Clés du relais Qwen4 ${usage} invalides.`);
   if (!Number.isInteger(delaiInactiviteMs) || delaiInactiviteMs < 1 || delaiInactiviteMs > delaiMaxInactiviteMs) {
     throw new Error(`Délai du relais Qwen4 ${usage} invalide.`);
+  }
+  if (adaptateurPatchLabo !== undefined && (production === true ||
+      typeof adaptateurPatchLabo?.demande !== 'function' || typeof adaptateurPatchLabo?.flux !== 'function')) {
+    throw new Error('L’adaptateur apply_patch est réservé au relais de laboratoire.');
   }
   const autorisationApp = Buffer.from('Bearer ' + cleApp);
   const serveur = createServer({ headersTimeout: 5000, requestTimeout: 10_000, connectionsCheckingInterval: 1000 },
@@ -184,9 +189,9 @@ export async function demarrerRelaisQwenLabo({
           }
           morceaux.push(partie);
         }
-        const corps = Buffer.concat(morceaux, taille);
+        const brut = Buffer.concat(morceaux, taille);
         let selection;
-        try { selection = JSON.parse(corps.toString('utf8')); }
+        try { selection = JSON.parse(brut.toString('utf8')); }
         catch { sortie.writeHead(400).end(); return; }
         if (selection?.model !== MODELE_QWEN_LABO || selection.stream !== true) {
           sortie.writeHead(400).end();
@@ -196,11 +201,18 @@ export async function demarrerRelaisQwenLabo({
           sortie.writeHead(400).end();
           return;
         }
+        const demande = adaptateurPatchLabo ? adaptateurPatchLabo.demande(selection) : selection;
+        const adapte = demande !== selection;
+        const corps = adapte ? Buffer.from(JSON.stringify(demande)) : brut;
+        if (corps.length > tailleMaxRequete) {
+          sortie.writeHead(413, { Connection: 'close' }).end();
+          return;
+        }
 
         const appel = ouvrirRequete(adresse + '/responses', {
           agent: false, method: 'POST', signal: controleur.signal,
           headers: { Authorization: 'Bearer ' + cle, 'Content-Type': 'application/json',
-            'Content-Length': taille, Accept: 'text/event-stream' },
+            'Content-Length': corps.length, Accept: 'text/event-stream' },
         });
         appel.on('error', () => {});
         appel.setTimeout(delaiInactiviteMs, () => appel.destroy(new Error('Délai du flux Qwen4 écoulé.')));
@@ -217,6 +229,12 @@ export async function demarrerRelaisQwenLabo({
         if (flux.statusCode !== 200 || !/^text\/event-stream(?:;|$)/iu.test(type ?? '')) {
           flux.destroy();
           sortie.writeHead(502).end();
+          return;
+        }
+        if (adapte) {
+          const converti = await adaptateurPatchLabo.flux(flux, selection.model);
+          if (controleur.signal.aborted) return;
+          sortie.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' }).end(converti);
           return;
         }
         sortie.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
