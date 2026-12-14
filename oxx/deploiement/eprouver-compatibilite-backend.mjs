@@ -19,8 +19,10 @@ const [binaire, option, ...extra] = process.argv.slice(2);
 const migrationFermee = option === '--migration-fermee';
 const repriseFermee = option === '--reprise-fermee' || migrationFermee;
 const epuiserBudget = option === '--relance-supervisee-budget';
-const candidatFerme = option === '--relance-service-candidat-fermee';
-const controleurCandidat = option === '--relance-service-candidat' || candidatFerme;
+const cycleFerme = option === '--cycles-service-candidat-fermee';
+const cyclesCandidat = option === '--cycles-service-candidat' || cycleFerme;
+const candidatFerme = option === '--relance-service-candidat-fermee' || cycleFerme;
+const controleurCandidat = option === '--relance-service-candidat' || candidatFerme || cyclesCandidat;
 const conserverIntention = option === '--relance-supervisee-fermee' || candidatFerme;
 const crashBackend = option === '--relance-supervisee-crash';
 const perteSuperviseur = option === '--relance-service-labo-perte';
@@ -33,7 +35,8 @@ assert.ok(isAbsolute(binaire ?? '') && !extra.length &&
   'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX ' +
     '[--migration|--migration-fermee|--transfert-passerelle|--reprise-fermee|--relance-planifiee|' +
     '--relance-supervisee|--relance-supervisee-budget|--relance-supervisee-fermee|--relance-supervisee-crash|' +
-    '--relance-service-labo|--relance-service-labo-perte|--relance-service-candidat|--relance-service-candidat-fermee]');
+    '--relance-service-labo|--relance-service-labo-perte|--relance-service-candidat|--relance-service-candidat-fermee|' +
+    '--cycles-service-candidat|--cycles-service-candidat-fermee]');
 
 const hote = '127.0.0.1';
 const portService = 8507;
@@ -292,7 +295,8 @@ campagne: try {
   } finally { db.close(); }
 
   if (reprisePlanifiee) {
-    planification = controleurCandidat ? await ouvrirControleurCandidat({ dossier, binaire, env, signal: interruption.signal }) :
+    planification = controleurCandidat ? await ouvrirControleurCandidat({ dossier, binaire, env, signal: interruption.signal,
+      campagneAutomatique: cyclesCandidat }) :
       await ouvrirRelanceBackend({ dossier, demo, binaire, env, signal: interruption.signal,
         superviser: repriseSupervisee, retenirAppServer: crashBackend, controleurService });
   }
@@ -421,16 +425,36 @@ campagne: try {
       assert.ok(mesurer(attenteOuverture) < 8000, 'Le simulateur doit signaler que son flux reste ouvert.');
       await attendre(35);
     }
-    const etatArrete = await arreterBackend(true, 'etat_incoherent');
+    const etatArrete = await arreterBackend(!cycleFerme, 'etat_incoherent');
     assert.equal(etatArrete.registre.intentionsOuvertes, 1);
     assert.equal(etatArrete.profilVerrouille, false);
     const preuvesApres = lirePreuves();
     assert.deepEqual(preuvesApres.find(({ client }) => client === intention.clientId), preuves[0]);
     assert.equal(preuvesApres.find(({ client }) => client === demandeOuverte.clientId)?.statut_terminal, null);
     await verifierEtat(503, 'inconnu', false);
-    const budgetDurable = candidatFerme ? await planification.verifierBudgetDurable() : undefined;
+    const budgetDurable = candidatFerme && !cycleFerme ? await planification.verifierBudgetDurable() : undefined;
+    const cycle = cycleFerme ? await planification.verifierCycleTache(true) : undefined;
     bilan = { version, superviseur: planification.bilan(), etatArrete,
-      ...(budgetDurable && { budgetDurable }), dureeMs: mesurer(debut) };
+      ...(budgetDurable && { budgetDurable }), ...(cycle && { cycle }), dureeMs: mesurer(debut) };
+    break campagne;
+  }
+
+  if (cyclesCandidat) {
+    await arreterBackend();
+    portBackend = Number(new URL(await planification.demarrer(true)).port);
+    const seconde = await verifierContinuite(accesAvant, avant.epoque);
+    await arreterBackend();
+    const cycle = await planification.verifierCycleTache();
+    portBackend = Number(new URL(await planification.demarrerDirect()).port);
+    await verifierContinuite(seconde.acces, seconde.epoque);
+    await planification.arreterDirect();
+    portBackend = undefined;
+    const artefacts = (await readdir(dossier)).filter((nom) => nom.startsWith('web-codex-cpu-'));
+    const requetes = await Promise.all(artefacts.map(async (nom) =>
+      JSON.parse(await readFile(join(dossier, nom, 'bilan.json'), 'utf8')).requetes));
+    assert.deepEqual(requetes.sort(), [0, 0, 1]);
+    bilan = { version, cycle, retourDirect: true, entreesJournal: historique.length,
+      empreinteFinaleConservee: true, requetesSimulateur: 1, dureeMs: mesurer(debut) };
     break campagne;
   }
 

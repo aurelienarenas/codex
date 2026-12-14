@@ -415,12 +415,15 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
   };
 }
 
-export async function ouvrirControleurCandidat({ dossier, binaire, env, signal }) {
+export async function ouvrirControleurCandidat({ dossier, binaire, env, signal, campagneAutomatique = false }) {
   const campagne = randomUUID();
   const planifier = (operation, options) => appelerPlanificateur(dossier, campagne, operation, options);
   const episodes = [];
   let actif;
   let decision;
+  let empreinteTache;
+  let demarrages = 0;
+  let direct;
 
   await preparerServiceLabo(dossier, binaire, env);
 
@@ -445,20 +448,42 @@ export async function ouvrirControleurCandidat({ dossier, binaire, env, signal }
       '-Port', String(port), '-AppServer', String(appServer)]);
   }
 
+  async function redemarrerTache() {
+    assert.ok(campagneAutomatique);
+    const execution = await planifier('RedemarrerCandidat');
+    assert.equal(execution.empreinte, empreinteTache);
+    demarrages++;
+    return execution;
+  }
+
+  function lireCampagnes() {
+    const budget = new DatabaseSync(join(dossier, 'backend-supervision.sqlite'), { readOnly: true });
+    try { return budget.prepare('SELECT id, relances, terminee FROM campagnes ORDER BY rowid').all().map((ligne) => ({ ...ligne })); }
+    finally { budget.close(); }
+  }
+
   return {
-    async demarrer() {
-      if (!episodes.length) await planifier('Demarrer', ['-Node', process.execPath, '-Candidat']);
+    async demarrer(nouvelleCampagne = false) {
+      if (!episodes.length) {
+        const enregistrement = await planifier('Demarrer', ['-Node', process.execPath, '-Candidat',
+          ...(campagneAutomatique ? ['-CampagneAutomatique'] : [])]);
+        empreinteTache = enregistrement?.empreinte;
+        if (campagneAutomatique) assert.match(empreinteTache, /^[A-F0-9]{64}$/u);
+        demarrages++;
+      } else if (nouvelleCampagne) await redemarrerTache();
       const dernier = episodes.at(-1);
       actif = await attendrePreuve(async () => {
         const etat = await lireEtat(etatService(dossier));
         if (etat && etat.nonce !== dernier?.nonce) return etat;
       }, 20_000, 'Aucune nouvelle écoute du contrôleur candidat.', signal);
-      assert.equal(actif.supervision, campagne);
+      if (campagneAutomatique) assert.match(actif.supervision, /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/iu);
+      else assert.equal(actif.supervision, campagne);
       const observation = await observer(actif);
       assert.equal(observation.ecouteVerifiee, true);
       assert.deepEqual(observation.descendants, [actif.appServer]);
       if (dernier) {
-        assert.equal(actif.controleur, dernier.controleur);
+        assert.equal(actif.controleur !== dernier.controleur, nouvelleCampagne);
+        assert.equal(actif.supervision !== dernier.supervision, nouvelleCampagne);
         assert.notEqual(actif.pid, dernier.pid);
         assert.notEqual(actif.appServer, dernier.appServer);
       }
@@ -470,7 +495,10 @@ export async function ouvrirControleurCandidat({ dossier, binaire, env, signal }
       const episode = actif;
       if (panne) {
         await writeFile(commande(dossier, episode.nonce), 'panne', { flag: 'wx' });
-        decision = await attendrePreuve(() => lireEtat(join(dossier, 'backend-supervision.json')),
+        decision = await attendrePreuve(async () => {
+          const observation = await lireEtat(join(dossier, 'backend-supervision.json'));
+          if (observation?.nonce === episode.nonce) return observation;
+        },
           20_000, 'Le contrôleur candidat n’a publié aucune décision de reprise.');
         actif = undefined;
         assert.equal(decision.sortieNativeAttestee, true);
@@ -483,9 +511,92 @@ export async function ouvrirControleurCandidat({ dossier, binaire, env, signal }
       }
       await arreterServiceLabo(dossier);
       assert.deepEqual(await lireEtat(join(dossier, 'backend-arreter.json')),
-        { nonce: episode.nonce, pid: episode.pid, supervision: campagne });
-      await verifierSortie(episode, 0);
+        { nonce: episode.nonce, pid: episode.pid, supervision: episode.supervision });
+      await verifierSortie(episode, motifRefus ? codeCrash : 0);
+      const cloture = await lireEtat(join(dossier, 'backend-supervision.json'));
+      assert.equal(cloture?.campagne, episode.supervision);
+      assert.equal(cloture?.nonce, episode.nonce);
+      assert.equal(cloture?.sortieNativeAttestee, true);
+      assert.equal(cloture?.autorisee, !motifRefus);
       actif = undefined;
+      if (motifRefus) {
+        assert.equal(cloture.motif, motifRefus);
+        decision = cloture;
+        return cloture.etat;
+      }
+    },
+    async verifierCycleTache(fermee = false) {
+      const campagneAttendue = episodes.map(({ supervision }) => ({ id: supervision, relances: 0, terminee: fermee ? 0 : 1 }));
+      assert.deepEqual(lireCampagnes(), campagneAttendue);
+      if (fermee) {
+        const registre = join(dossier, 'backend-supervision.sqlite');
+        const traces = [registre, join(dossier, 'backend.out'), join(dossier, 'backend.err')];
+        const fichiers = (await readdir(dossier)).sort();
+        const avant = await Promise.all(traces.map((chemin) => readFile(chemin)));
+        async function verifierAucunDepart() {
+          assert.equal(await lireSiPresent(etatService(dossier)), undefined);
+          assert.deepEqual((await readdir(dossier)).sort(), fichiers);
+        }
+        const tentative = await redemarrerTache();
+        const dernier = episodes.at(-1);
+        await attendrePreuve(async () => {
+          const observation = await observer(dernier);
+          if (Date.parse(observation.derniereExecution) > Date.parse(tentative.derniereExecution) &&
+              observation.etat === 'Ready' && observation.dernierCode === codeCampagneDejaPrise) return true;
+        }, 12_000, 'Le Planificateur n’a pas constaté le refus de la nouvelle campagne.');
+        await verifierAucunDepart();
+        const tenterDirect = () => promisify(execFile)('pwsh', [...serviceLabo(dossier), '-ActionLabo', randomUUID()],
+          { windowsHide: true, cwd: dossier, timeout: 8000 });
+        await assert.rejects(tenterDirect(), { code: codeCampagneDejaPrise });
+        await verifierAucunDepart();
+        assert.deepEqual(await Promise.all(traces.map((chemin) => readFile(chemin))), avant);
+        assert.deepEqual(lireCampagnes(), campagneAttendue);
+
+        const invalide = Buffer.from('registre de supervision invalide\n');
+        try {
+          await writeFile(registre, invalide);
+          await assert.rejects(tenterDirect(), { code: 1 });
+          await verifierAucunDepart();
+          assert.deepEqual(await readFile(registre), invalide);
+        } finally { await writeFile(registre, avant[0]); }
+        assert.deepEqual(lireCampagnes(), campagneAttendue);
+      }
+      return { tacheUnique: true, demarragesManuels: demarrages, campagnes: campagneAttendue,
+        backendPids: episodes.map(({ pid }) => pid), controleurs: episodes.map(({ controleur }) => controleur),
+        appServerPids: episodes.map(({ appServer }) => appServer), ports: episodes.map(({ port }) => port),
+        ...(fermee && { codeRefus: codeCampagneDejaPrise, codeRefusDirect: codeCampagneDejaPrise,
+          codeRefusRegistreInvalide: 1, departsRefuses: 3 }) };
+    },
+    async demarrerDirect() {
+      assert.ok(campagneAutomatique && !actif && !direct);
+      const enfant = spawn('pwsh', [...serviceLabo(dossier), '-ActionLabo', randomUUID()], { windowsHide: true, cwd: dossier });
+      const fin = once(enfant, 'close');
+      const lignes = createInterface({ input: enfant.stdout });
+      enfant.stderr.resume();
+      direct = { enfant, fin, lignes };
+      const [url] = await Promise.race([once(lignes, 'line', { signal: AbortSignal.timeout(10_000) }),
+        fin.then(() => assert.fail('Le contrôle direct a quitté sans ouvrir son écoute.'))]);
+      assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+$/u);
+      const etat = await lireEtat(etatService(dossier));
+      assert.equal(etat.supervision, undefined);
+      assert.equal(etat.port, Number(new URL(url).port));
+      direct.episode = { ...etat, controleur: enfant.pid, appServer: 0 };
+      const observation = await observer(direct.episode);
+      assert.equal(observation.ecouteVerifiee, true);
+      assert.equal(observation.descendants.length, 1);
+      [direct.episode.appServer] = observation.descendants;
+      return url;
+    },
+    async arreterDirect() {
+      if (!direct) return;
+      const lancement = direct;
+      await arreterServiceLabo(dossier);
+      assert.deepEqual(await lancement.fin, [0, null]);
+      lancement.lignes.close();
+      const observation = await observer(lancement.episode);
+      assert.ok(observation.portLibre && observation.appServerAbsent && !observation.controleurPresent);
+      assert.equal(await lireSiPresent(etatService(dossier)), undefined);
+      direct = undefined;
     },
     async verifierBudgetDurable() {
       const fichierBudget = join(dossier, 'backend-supervision.sqlite');
@@ -503,7 +614,7 @@ export async function ouvrirControleurCandidat({ dossier, binaire, env, signal }
       return { instancesRefusees: 1, codeRefus: codeCampagneDejaPrise, relancesConsommees: relances };
     },
     bilan() {
-      return { demarragesManuels: 1, controleur: episodes[0].controleur,
+      return { demarragesManuels: demarrages, controleur: episodes[0].controleur,
         relances: episodes.length - 1, decision, backendPids: episodes.map(({ pid }) => pid),
         appServerPids: episodes.map(({ appServer }) => appServer), ports: episodes.map(({ port }) => port) };
     },

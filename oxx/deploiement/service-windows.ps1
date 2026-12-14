@@ -13,10 +13,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (!$Labo -and $PSBoundParameters.ContainsKey('ActionLabo')) { throw 'ActionLabo exige le mode Labo.' }
-if (($Superviser -and ($Composant -ne 'Backend' -or $Arreter -or $CampagneSupervision -eq [guid]::Empty)) -or
+if (($Superviser -and ($Composant -ne 'Backend' -or $Arreter -or
+        ($PSBoundParameters.ContainsKey('CampagneSupervision') -and
+            ($null -eq $CampagneSupervision -or $CampagneSupervision -eq [guid]::Empty)))) -or
     (!$Superviser -and $PSBoundParameters.ContainsKey('CampagneSupervision'))) {
-    throw 'La supervision exige un démarrage Backend et un identifiant de campagne explicites.'
+    throw 'La supervision exige un démarrage Backend. Un identifiant fourni doit être non nul.'
 }
+if ($Superviser -and !$PSBoundParameters.ContainsKey('CampagneSupervision')) { $CampagneSupervision = [guid]::NewGuid() }
 $configurationLocale = (Get-Item -LiteralPath $Configuration).FullName
 $parametres = Get-Content -LiteralPath $configurationLocale -Raw | ConvertFrom-Json
 $dossier = Split-Path -Parent $configurationLocale
@@ -90,11 +93,34 @@ function Lire-ArretSupervise {
     try { $demande = Get-Content -LiteralPath $arreterDemande -Raw | ConvertFrom-Json } catch { return $false }
     return $demande.supervision -ceq $CampagneSupervision.ToString()
 }
+function Lire-SortieNative {
+    $portLibre = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object LocalPort -eq $portPublie).Count -eq 0
+    $descendants = @(Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $processus.Id))
+    if ($appServeur -and $appServeur.WaitForExit(0) -and $portLibre -and !$descendants.Count) { return 'attestee' }
+    return 'inconnue'
+}
+function Terminer-CampagneSupervisee {
+    $decision = Invoquer-Budget 'terminer' (Lire-SortieNative)
+    $decision | Add-Member -NotePropertyName nonce -NotePropertyValue $nonce
+    Publier-Json $decisionSupervision $decision
+    return $decision.autorisee
+}
 try {
     if ($Superviser) {
         if (Test-Path -LiteralPath $lireEtat) { throw 'État précédent du backend encore présent.' }
         if (Test-Path -LiteralPath (Join-Path $dossier 'etat/.verrou')) { throw 'Le profil du backend reste verrouillé.' }
         if (!(Invoquer-Budget 'prendre').autorisee) { exit 44 }
+    } elseif ($Composant -eq 'Backend') {
+        $registreSupervision = Join-Path $dossier 'backend-supervision.sqlite'
+        $registrePresent = try { Get-Item -LiteralPath $registreSupervision -ErrorAction Stop }
+            catch [System.Management.Automation.ItemNotFoundException] { $null }
+        if ($registrePresent) {
+            $decisionDirecte = & $node $budget 'verifier-direct' $dossier
+            if ($LASTEXITCODE -ne 0) { throw 'Le registre de supervision ne permet pas de vérifier le démarrage direct.' }
+            $autorisee = ($decisionDirecte | ConvertFrom-Json).autorisee
+            if ($autorisee -isnot [bool]) { throw 'Verdict de démarrage direct invalide.' }
+            if (!$autorisee) { exit 44 }
+        }
     }
     $depot = Split-Path -Parent $PSScriptRoot
     do {
@@ -180,9 +206,14 @@ process.once('beforeExit', () => {
             $etatProcessus.supervision = $CampagneSupervision.ToString()
             $etatProcessus.controleur = $PID
         }
-        if ($Superviser -and $Labo) {
-            $fils = @(Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $processus.Id) |
-                Where-Object { $_.ExecutablePath -ieq $parametres.codex -and $_.CommandLine -match '\bapp-server\s+--listen\s+stdio://' })
+        if ($Superviser) {
+            $delaiFils = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $fils = @(Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $processus.Id) |
+                    Where-Object { $_.ExecutablePath -ieq $parametres.codex -and $_.CommandLine -match '\bapp-server\s+--listen\s+stdio://' })
+                if ($fils.Count -gt 0 -or $processus.HasExited -or $Labo) { break }
+                Start-Sleep -Milliseconds 100
+            } while ($delaiFils.Elapsed.TotalSeconds -lt 8)
             if ($fils.Count -eq 1) {
                 $appServeur = Get-Process -Id $fils[0].ProcessId
                 if ([Math]::Abs(($appServeur.StartTime - $fils[0].CreationDate).TotalMilliseconds) -gt 1) {
@@ -217,20 +248,19 @@ process.once('beforeExit', () => {
         $code = $processus.ExitCode
         if (!$Superviser) { if ($code -ne 0) { exit $code }; break }
         if ($volontaire -or (Lire-ArretSupervise)) {
-            if ($code -eq 0) { $null = Invoquer-Budget 'terminer' }
+            if ($code -eq 0 -and !(Terminer-CampagneSupervisee)) { exit 43 }
             exit $code
         }
         if (!$Labo -or $code -ne 42 -or !$signaleArret) {
-            Publier-Json $decisionSupervision @{autorisee=$false; motif='sortie_native_non_qualifiee'; code=$code}
+            Publier-Json $decisionSupervision @{autorisee=$false; motif='sortie_native_non_qualifiee'; code=$code;
+                nonce=$nonce; campagne=$CampagneSupervision.ToString()}
             exit 43
         }
-        $portLibre = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object LocalPort -eq $portPublie).Count -eq 0
-        $descendants = @(Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $processus.Id))
-        $preuve = if ($appServeur -and $appServeur.WaitForExit(0) -and $portLibre -and !$descendants.Count) { 'attestee' } else { 'inconnue' }
-        $decision = Invoquer-Budget 'consommer' $preuve
+        $decision = Invoquer-Budget 'consommer' (Lire-SortieNative)
+        $decision | Add-Member -NotePropertyName nonce -NotePropertyValue $nonce
         Publier-Json $decisionSupervision $decision
         if (!$decision.autorisee) { exit $code }
-        if (Lire-ArretSupervise) { $null = Invoquer-Budget 'terminer'; exit 0 }
+        if (Lire-ArretSupervise) { if (Terminer-CampagneSupervisee) { exit 0 }; exit 43 }
         $appServeur.Dispose(); $appServeur = $null
         $processus.Dispose(); $processus = $null
         $sortie.Dispose(); $sortie = $null

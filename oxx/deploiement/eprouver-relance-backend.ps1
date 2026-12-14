@@ -1,12 +1,13 @@
 #Requires -Version 7.4
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Demarrer', 'Observer', 'ImmobiliserAppServer', 'InterrompreSuperviseur', 'Nettoyer')][string]$Operation,
+    [Parameter(Mandatory)][ValidateSet('Demarrer', 'RedemarrerCandidat', 'Observer', 'ImmobiliserAppServer', 'InterrompreSuperviseur', 'Nettoyer')][string]$Operation,
     [Parameter(Mandatory)][string]$Dossier,
     [Parameter(Mandatory)][guid]$Identifiant,
     [string]$Node,
     [switch]$Superviser,
     [switch]$Candidat,
+    [switch]$CampagneAutomatique,
     [int]$Backend,
     [int]$Controleur,
     [int]$Port,
@@ -26,6 +27,15 @@ $script = Join-Path $PSScriptRoot 'eprouver-relance-backend.mjs'
 $configuration = Join-Path $labo.FullName 'planificateur.json'
 $appServeurImmobilise = Join-Path $labo.FullName 'app-server-immobilise.json'
 $appServeurLance = Join-Path $labo.FullName 'app-server-lance.json'
+$controleurCandidat = Join-Path $labo.FullName 'copie/oxx/deploiement/service-windows.ps1'
+$configurationCandidat = Join-Path $labo.FullName 'service-labo.json'
+$argumentsCandidat = '-NoProfile -NonInteractive -File "{0}" -Configuration "{1}" -Composant Backend -Labo -Superviser' -f
+    $controleurCandidat, $configurationCandidat
+
+function Lire-EmpreinteTache {
+    $xml = Export-ScheduledTask -TaskName $nom -TaskPath '\'
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($xml)))
+}
 
 switch ($Operation) {
     Demarrer {
@@ -34,10 +44,8 @@ switch ($Operation) {
         $arguments = '"{0}" "{1}"' -f $script, $configuration
         $action = New-ScheduledTaskAction -Execute $Node -Argument $arguments -WorkingDirectory $labo.FullName
         if ($Candidat) {
-            $controleurCandidat = Join-Path $labo.FullName 'copie/oxx/deploiement/service-windows.ps1'
-            $configurationCandidat = Join-Path $labo.FullName 'service-labo.json'
-            $arguments = '-NoProfile -NonInteractive -File "{0}" -Configuration "{1}" -Composant Backend -Labo -Superviser -CampagneSupervision {2}' -f
-                $controleurCandidat, $configurationCandidat, $Identifiant
+            $arguments = $argumentsCandidat
+            if (!$CampagneAutomatique) { $arguments += ' -CampagneSupervision ' + $Identifiant }
             $action = New-ScheduledTaskAction -Execute (Get-Command pwsh).Source -Argument $arguments -WorkingDirectory $labo.FullName
         }
         $options = @{ Hidden = $true; MultipleInstances = 'IgnoreNew'; ExecutionTimeLimit = (New-TimeSpan -Minutes 3) }
@@ -49,6 +57,17 @@ switch ($Operation) {
         Register-ScheduledTask -TaskName $nom -TaskPath '\' -InputObject `
             (New-ScheduledTask -Action $action -Principal $principal -Settings $reglages) | Out-Null
         Start-ScheduledTask -TaskName $nom -TaskPath '\'
+        if ($CampagneAutomatique) { @{empreinte=(Lire-EmpreinteTache)} | ConvertTo-Json -Compress }
+    }
+    RedemarrerCandidat {
+        $tache = Get-ScheduledTask -TaskName $nom -TaskPath '\'
+        if ($tache.State -ne 'Ready' -or @($tache.Actions).Count -ne 1 -or
+            $tache.Actions.WorkingDirectory -ne $labo.FullName -or $tache.Actions.Arguments -cne $argumentsCandidat) {
+            throw 'La tâche de copie ne correspond pas au candidat au repos.'
+        }
+        $avant = Get-ScheduledTaskInfo -TaskName $nom -TaskPath '\'
+        Start-ScheduledTask -TaskName $nom -TaskPath '\'
+        @{empreinte=(Lire-EmpreinteTache); derniereExecution=$avant.LastRunTime} | ConvertTo-Json -Compress
     }
     Observer {
         $tache = Get-ScheduledTask -TaskName $nom -TaskPath '\'
@@ -75,6 +94,7 @@ switch ($Operation) {
         [pscustomobject]@{
             etat = [string]$tache.State
             dernierCode = $infotache.LastTaskResult
+            derniereExecution = $infotache.LastRunTime
             descendants = @($descendant | ForEach-Object { $_.ProcessId })
             ecouteVerifiee = $ecouteVerifiee
             portLibre = $portLibre

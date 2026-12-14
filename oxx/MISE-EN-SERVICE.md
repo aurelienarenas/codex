@@ -131,15 +131,26 @@ node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-ser
 node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-service-labo-perte
 ```
 
-Le contrôleur expose maintenant le démarrage candidat du Backend avec `-Superviser -CampagneSupervision <GUID>`. La voie directe reste disponible pour le retour vérifié. Le contrôleur conserve le verrou pendant une éventuelle reprise, réserve le budget de relance dans SQLite et publie les états et demandes d’arrêt par remplacement atomique de fichier. Un nouveau démarrage supervisé exige un nouvel identifiant après une fermeture volontaire. Une campagne non terminée bloque les nouveaux départs supervisés.
+Le contrôleur expose le démarrage candidat du Backend avec `-Superviser`. Chaque lancement génère son identifiant de campagne. Un banc peut toujours fournir `-CampagneSupervision <GUID>` pour rejouer exactement le même départ. Le contrôleur conserve le verrou pendant une éventuelle reprise, réserve le budget de relance dans SQLite et publie les états et demandes d’arrêt par remplacement atomique de fichier. La fermeture volontaire exige la sortie attestée de l’app-server, la libération du port et un profil et un registre cohérents.
 
 Le banc candidat valide deux fois le parcours de relance et deux fois le blocage avec intention non terminale. Le dernier passage positif réussit en 17,71 s, avec une relance, le même journal, une génération simulée initiale et zéro rejeu. Le dernier refus aboutit en 13,51 s puis en 9,59 s à la relecture. Le budget reste intact après observation d’une intention ouverte, même si l’app-server a disparu. Le transfert de la passerelle repasse en 19,52 s et l’ancien banc de relance en 25,59 s.
 
-En mode réel `--service`, une sortie non qualifiée produit le code 43 et laisse la campagne ouverte. La preuve native nécessaire à une relance automatique est encore limitée au parcours CPU. Les tâches existantes conservent leur définition. Qualifier une nouvelle campagne après arrêt vérifié, l’intégration au Planificateur et le retour direct avant le transfert.
+En mode réel `--service`, une sortie non qualifiée produit le code 43 et laisse la campagne ouverte. Le lanceur candidat refuse alors aussi bien un nouveau départ supervisé que le lancement direct du Backend. Le contrôle direct lit le registre sous le verrou du backend et rend le code 44 quand la campagne reste ouverte. Un registre illisible ou incohérent bloque également le départ. Une campagne ouverte exige une réconciliation sous admissions fermées avant toute reprise.
+
+La tâche candidate `Core X OXX - Backend supervise` utilise le déclencheur à la connexion avec droits limités, sans relance native du Planificateur. `-BackendSupervise -Plan` construit cette définition en mémoire. `-BackendSupervise -WhatIf` contrôle également le nom cible avant l’enregistrement prévu. Les trois définitions passent le contrôle en 1,83 s, dont la tâche candidate et les deux tâches historiques. Les deux tâches historiques restent désactivées. Toute activation relève de la procédure de transfert.
+
+```powershell
+& .\oxx\deploiement\preparer-taches-windows.ps1 -Configuration $configurationOxx -BackendSupervise -Plan |
+    Select-Object Nom
+```
+
+Le parcours positif lance deux fois la même tâche de copie et vérifie que sa définition reste identique. Les deux démarrages ouvrent des campagnes distinctes et les deux arrêts volontaires les clôturent. Le retour par le lanceur direct retrouve deux entrées de journal, la même empreinte finale, une seule requête simulée et zéro rejeu. Le parcours aboutit en 30,98 s. Le parcours négatif laisse une intention ouverte après l’arrêt volontaire. En 18,36 s, il vérifie le refus du redémarrage planifié et du lancement direct, avec une seule campagne et aucun nouveau backend, puis le blocage face à un registre illisible. Ces parcours utilisent le Planificateur Windows, le vrai app-server et le simulateur CPU. Ils couvrent des démarrages déclenchés explicitement. La connexion Windows réelle, le transfert des ports de service et la validation HTTPS suivent la recette sur Core X.
 
 ```powershell
 node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-service-candidat
 node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-service-candidat-fermee
+node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --cycles-service-candidat
+node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --cycles-service-candidat-fermee
 ```
 
 Le contrôle local ci-dessous ouvre les deux bases SQLite en lecture seule. Il vérifie que les traces désignées par le manifeste résident dans le profil canonique et rapporte les intentions, travaux, exclusivités et associations encore ouverts. Il indique aussi la présence du verrou de profil. Les chemins des traces, les identifiants, les textes et les clés ne figurent pas dans sa sortie. Le verdict `coherent` décrit cet instantané. Le contrôle de sortie des processus, la fermeture effective des départs et la lecture du même journal sous le compte authentifié se vérifient séparément.
