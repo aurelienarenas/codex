@@ -66,6 +66,7 @@ let accesCloudflare = false;
 let identite;
 let operationAuth = false;
 let deconnexionEnAttente;
+let verificationIdentite = false;
 let sessionActive;
 let amorcage = false;
 let minuterie;
@@ -120,8 +121,22 @@ function signalRequete(...signaux) {
   return AbortSignal.any([...signaux, AbortSignal.timeout(6000)]);
 }
 
-function entetesAcces(jeton) {
-  return jeton ? { Authorization: `Bearer ${jeton}` } : {};
+// Liaison de cohérence Access : le pont compare l’identité attendue et refuse un écart, sans jamais accorder de droit.
+function entetesAcces(jeton, identiteAttendue) {
+  return {
+    ...(jeton && { Authorization: `Bearer ${jeton}` }),
+    ...(accesCloudflare && identiteAttendue && { 'X-Oxx-Identite': encodeURIComponent(identiteAttendue) }),
+  };
+}
+
+// Le pont a constaté que l’identité Access courante n’est plus celle du contexte : les états locaux
+// (brouillons, confirmations en attente, envois incertains) restent à l’ancien compte et sont effacés.
+function constaterChangementIdentite() {
+  verrouillerAcces();
+  arreterRepriseCatalogue();
+  effacerCatalogue();
+  afficherConnexion('loading', 'Compte Cloudflare modifié. Vérification…');
+  void authentifier('renouveler');
 }
 
 function afficherEspace(visible) {
@@ -264,16 +279,23 @@ async function authentifier(action, corps = {}) {
     identite = identifiant;
     champIdentifiant.value = identifiant;
     const catalogue = await fetch('/sessions', {
-      headers: entetesAcces(jeton),
+      headers: entetesAcces(jeton, identifiant),
       cache: 'no-store', redirect: 'error', signal: signalRequete(),
     });
     if (catalogue.status === 401) {
       demanderConnexion('Connexion requise');
       return;
     }
+    if (catalogue.status === 409 && (await catalogue.json()).verdict === 'identite_modifiee') {
+      arreterRepriseCatalogue();
+      effacerCatalogue();
+      identite = undefined;
+      demanderConnexion('Le compte Cloudflare a changé pendant la vérification', true);
+      return;
+    }
     if (!catalogue.ok) throw new Error('Sessions indisponibles');
     const resultat = await catalogue.json();
-    autorite = { jeton, controle: new AbortController() };
+    autorite = { jeton, identite: identifiant, controle: new AbortController() };
     if (repriseCatalogue) {
       projeterCatalogue(repriseCatalogue, resultat.sessions, false);
       void actualiserCatalogue();
@@ -362,13 +384,15 @@ function afficherNomSession(session) {
 }
 
 function ouvrir(session, revalidation = false) {
-  if (!autorite || (!revalidation && sessionActive?.session === session)) return;
+  if (!autorite || verificationIdentite || (!revalidation && sessionActive?.session === session)) return;
   if (sessionActive?.autorise) sessionActive.session.positionLecture = releverPositionJournal();
   if (!revalidation && repriseCatalogue) repriseCatalogue.projetSelectionne = undefined;
   clearTimeout(minuterie);
   sessionActive?.controle.abort();
   sessionActive?.session.bouton.removeAttribute('aria-current');
-  const contexte = { session, controle: new AbortController(), connecte: false, autorise: false };
+  // Identité Access attendue au moment où le contexte est obtenu ; confirmations et tours y restent liés.
+  const contexte = { session, controle: new AbortController(), connecte: false, autorise: false,
+    identite: autorite.identite };
   sessionActive = contexte;
   session.bouton.setAttribute('aria-current', 'true');
   afficherJournal(contexte);
@@ -472,7 +496,7 @@ async function actualiserCatalogue() {
   reprise.lecture = true;
   try {
     const reponse = await fetch('/sessions', {
-      headers: entetesAcces(autoriteRequete.jeton), cache: 'no-store', redirect: 'error',
+      headers: entetesAcces(autoriteRequete.jeton, autoriteRequete.identite), cache: 'no-store', redirect: 'error',
       signal: signalRequete(autoriteRequete.controle.signal),
     });
     if (reprise !== repriseCatalogue || autoriteRequete !== autorite) return;
@@ -480,6 +504,7 @@ async function actualiserCatalogue() {
       invaliderJeton();
       return;
     }
+    if (await identiteModifiee(reponse, autoriteRequete)) return;
     if (reponse.status === 403) {
       verrouillerAcces();
       effacerCatalogue();
@@ -502,12 +527,22 @@ async function actualiserCatalogue() {
   }
 }
 
-function verifierAutorisation(reponse, autoriteRequete, session, versionAcces) {
+// Vrai si le pont signale un écart d’identité Access ; les états de l’ancien compte sont alors effacés.
+async function identiteModifiee(reponse, autoriteRequete) {
+  if (!accesCloudflare || reponse.status !== 409) return false;
+  const { verdict } = await reponse.clone().json().catch(() => ({}));
+  if (verdict !== 'identite_modifiee') return false;
+  if (autoriteRequete === autorite) constaterChangementIdentite();
+  return true;
+}
+
+async function verifierAutorisation(reponse, autoriteRequete, session, versionAcces) {
   if (autoriteRequete !== autorite) return false;
   if (reponse.status === 401) {
     invaliderJeton();
     return false;
   }
+  if (await identiteModifiee(reponse, autoriteRequete) || autoriteRequete !== autorite) return false;
   if (versionAcces !== session.versionAcces) return false;
   if (reponse.status === 403) {
     effacerProjet(session.projet);
@@ -517,7 +552,8 @@ function verifierAutorisation(reponse, autoriteRequete, session, versionAcces) {
 }
 
 async function lire(contexte) {
-  if (!autorite || !contexte || contexte !== sessionActive || contexte.lecture || contexte.controle.signal.aborted) return;
+  if (!autorite || verificationIdentite || !contexte || contexte !== sessionActive || contexte.lecture ||
+      contexte.controle.signal.aborted || contexte.identite !== autorite.identite) return;
   clearTimeout(minuterie);
   if (!navigator.onLine) {
     horsLigne();
@@ -535,11 +571,11 @@ async function lire(contexte) {
   let delai = 2000;
   try {
     const reponse = await fetch(url, {
-      headers: entetesAcces(autoriteRequete.jeton),
+      headers: entetesAcces(autoriteRequete.jeton, contexte.identite),
       cache: 'no-store', redirect: 'error', signal: signalRequete(controle.signal, autoriteRequete.controle.signal),
     });
     if (contexte !== sessionActive || controle.signal.aborted) return;
-    if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) {
+    if (!(await verifierAutorisation(reponse, autoriteRequete, session, versionAcces))) {
       delai = undefined;
       return;
     }
@@ -764,7 +800,7 @@ function reconcilierEnvois(session, lignes) {
 
 async function modifierTour(contexte, type, corps) {
   const autoriteRequete = autorite;
-  if (!autoriteRequete || !contexte.autorise) return;
+  if (!autoriteRequete || verificationIdentite || !contexte.autorise || contexte.identite !== autoriteRequete.identite) return;
   const { session } = contexte;
   const { versionAcces, epoque } = session;
   const demarrage = type === 'demarrer';
@@ -777,11 +813,11 @@ async function modifierTour(contexte, type, corps) {
   try {
     const reponse = await fetch(urlSession(`/tour/${type}`, session), {
       method: 'POST',
-      headers: { ...entetesAcces(autoriteRequete.jeton), 'Content-Type': 'application/json' },
+      headers: { ...entetesAcces(autoriteRequete.jeton, contexte.identite), 'Content-Type': 'application/json' },
       body: JSON.stringify({ epoque, ...corps }),
       signal: signalRequete(autoriteRequete.controle.signal),
     });
-    if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) {
+    if (!(await verifierAutorisation(reponse, autoriteRequete, session, versionAcces))) {
       if (modeAuthentifie && reponse.status === 401) {
         action.message = demarrage ? 'Message refusé. Votre brouillon est conservé.' : 'La demande d’arrêt a été refusée.';
       } else if (modeAuthentifie && autoriteRequete !== autorite) {
@@ -970,7 +1006,8 @@ function creerConfirmation(contexte, ligne) {
 
   formulaire.addEventListener('submit', (event) => {
     event.preventDefault();
-    if (contexte !== sessionActive || !contexte.autorise || session.epoque !== epoqueDemande ||
+    if (contexte !== sessionActive || !contexte.autorise || contexte.identite !== autorite?.identite ||
+        session.epoque !== epoqueDemande ||
         session.elements.get(ligne.cle)?.revision !== ligne.revision || envoyer.disabled) return;
     void confirmer(contexte, ligne, epoqueDemande, Object.fromEntries(choix));
   });
@@ -979,7 +1016,7 @@ function creerConfirmation(contexte, ligne) {
 
 async function confirmer(contexte, ligne, epoqueDemande, choix) {
   const autoriteRequete = autorite;
-  if (!autoriteRequete || !contexte.autorise) return;
+  if (!autoriteRequete || verificationIdentite || !contexte.autorise || contexte.identite !== autoriteRequete.identite) return;
   const { session } = contexte;
   const { versionAcces } = session;
   const transmission = { encours: true, message: 'Envoi de la réponse…' };
@@ -988,11 +1025,11 @@ async function confirmer(contexte, ligne, epoqueDemande, choix) {
   try {
     const reponse = await fetch(urlSession('/confirmation', session), {
       method: 'POST',
-      headers: { ...entetesAcces(autoriteRequete.jeton), 'Content-Type': 'application/json' },
+      headers: { ...entetesAcces(autoriteRequete.jeton, contexte.identite), 'Content-Type': 'application/json' },
       body: JSON.stringify({ epoque: epoqueDemande, tour: ligne.tour, id: ligne.id, choix }),
       signal: signalRequete(autoriteRequete.controle.signal),
     });
-    if (!verifierAutorisation(reponse, autoriteRequete, session, versionAcces)) {
+    if (!(await verifierAutorisation(reponse, autoriteRequete, session, versionAcces))) {
       if (modeAuthentifie && reponse.status === 401) {
         transmission.message = 'La réponse a été refusée.';
       } else if (modeAuthentifie && autoriteRequete !== autorite) {
@@ -1045,8 +1082,51 @@ function synchroniser() {
   else void lire(sessionActive);
 }
 
+function reprendreAffichage() {
+  if (sessionActive) ouvrir(sessionActive.session, true);
+  else if (repriseCatalogue) afficherConnexion('loading', 'Actualisation des sessions…', true);
+  else afficherConnexion('online', 'Connecté');
+  void actualiserCatalogue();
+}
+
+// Cloudflare : la session Access a pu être renouvelée avec une autre identité dans le même onglet.
+// L’affichage reste suspendu jusqu’à ce que /auth/renouveler confirme l’identité du contexte.
+async function verifierIdentiteAvantReprise() {
+  const autoriteRequete = autorite;
+  if (!autoriteRequete || verificationIdentite || operationAuth || document.hidden || !navigator.onLine) return;
+  verificationIdentite = true;
+  suspendreAffichage();
+  afficherConnexion('loading', 'Vérification du compte…');
+  let statut;
+  let identifiant;
+  try {
+    const reponse = await posterAuth('renouveler', {});
+    statut = reponse.status;
+    if (reponse.ok) ({ identifiant } = await reponse.json());
+  } catch {
+    statut = undefined;
+  } finally {
+    verificationIdentite = false;
+  }
+  if (autoriteRequete !== autorite) return;
+  if (statut === 200 && typeof identifiant === 'string' && identifiant) {
+    // Même compte : renouvellement transparent, brouillons et lecture conservés.
+    if (identifiant === autoriteRequete.identite) reprendreAffichage();
+    else constaterChangementIdentite();
+    return;
+  }
+  if (statut === 401 || statut === 403) {
+    verrouillerAcces(true);
+    void authentifier('renouveler');
+    return;
+  }
+  afficherConnexion('offline', navigator.onLine ? 'Vérification du compte impossible' : 'Hors ligne', true);
+}
+
 function revalider() {
-  if (autorite) {
+  if (autorite && accesCloudflare) {
+    void verifierIdentiteAvantReprise();
+  } else if (autorite) {
     if (sessionActive) ouvrir(sessionActive.session, true);
     void actualiserCatalogue();
   } else if (deconnexionEnAttente) {

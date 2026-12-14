@@ -64,6 +64,24 @@ function chaineRenseignee(valeur) {
   return typeof valeur === 'string' && valeur.length > 0 && valeur.trim() === valeur;
 }
 
+// Liaison Web de cohérence : identité Access attendue par le contexte du navigateur (en-tête facultatif).
+// Elle sert uniquement à refuser une requête dont l’identité signée courante diffère ; elle n’accorde,
+// n’étend ni ne remplace aucun droit. Absente (CLI, Windows), le comportement reste inchangé.
+const enteteIdentiteAttendue = 'x-oxx-identite';
+// encodeURIComponent produit au plus 9 caractères par unité UTF-16 (BMP sur 3 octets) : 128 unités → 1152.
+const tailleMaxIdentiteEncodee = 128 * 9;
+function lireIdentiteAttendue(requete) {
+  const valeurs = requete.headersDistinct[enteteIdentiteAttendue];
+  if (valeurs === undefined) return { presente: false };
+  if (valeurs.length === 1 && valeurs[0].length <= tailleMaxIdentiteEncodee) {
+    try {
+      const valeur = decodeURIComponent(valeurs[0]);
+      if (chaineRenseignee(valeur) && valeur.length <= 128 && !/\p{C}/u.test(valeur)) return { presente: true, valeur };
+    } catch { /* Encodage invalide : refus ci-dessous. */ }
+  }
+  return { presente: true, invalide: true };
+}
+
 // Association explicite adresse → identité → périmètre. Une adresse et une identité désignent un seul compte.
 // Les messages d’erreur ne citent jamais l’adresse ni l’identifiant.
 const formeEmailAccess = /^[^\s@\p{C}]+@[^\s@\p{C}.]+(?:\.[^\s@\p{C}.]+)+$/u;
@@ -263,6 +281,16 @@ export async function demarrerPontLoopback({
     const identite = publique ? await lireIdentiteCloudflare(requete) : undefined;
     if (publique && !identite) return refuser(reponse, 401, 'authentification_requise');
     const compte = identite && comptesCloudflare.get(identite.email);
+    // Refus seulement : une identité attendue conforme ne dispense d’aucun contrôle de droit qui suit.
+    const identiteLieeRefusee = () => {
+      if (!publique) return false;
+      const attendue = lireIdentiteAttendue(requete);
+      if (!attendue.presente) return false;
+      if (attendue.invalide) refuser(reponse, 400, 'identite_invalide');
+      else if (attendue.valeur !== compte?.identifiant) refuser(reponse, 409, 'identite_modifiee');
+      else return false;
+      return true;
+    };
     if (authentification && requete.method === 'GET' && cible.pathname === '/configuration') {
       return terminer(reponse, 200, { authentification: true, tours: Boolean(tours),
         ...(moteur && { moteur }), ...(publique && { accesCloudflare: true }) });
@@ -301,6 +329,7 @@ export async function demarrerPontLoopback({
     const jeton = !publique && /^Bearer ([A-Za-z0-9._~-]+)$/i.exec(requete.headers.authorization ?? '')?.[1];
     const projetsCourants = () => publique ? compte?.projets : projetsActifs(jeton);
     if (requete.method === 'GET' && cible.pathname === '/sessions') {
+      if (identiteLieeRefusee()) return;
       if (publique && !compte?.projets.size) return refuser(reponse, 403, 'aucun_projet');
       const projets = projetsCourants();
       if (!projets) return refuser(reponse, 401, 'authentification_requise');
@@ -317,6 +346,8 @@ export async function demarrerPontLoopback({
     const demarrage = tours && requete.method === 'POST' && cible.pathname === '/tour/demarrer';
     const interruption = tours && requete.method === 'POST' && cible.pathname === '/tour/interrompre';
     if (!lecture && !confirmation && !demarrage && !interruption) return refuser(reponse, 404, 'route_inconnue');
+    // Avant le corps : confirmerIdentiteCloudflare garantit ensuite la même assertion, donc le même compte.
+    if (identiteLieeRefusee()) return;
 
     const parametres = cible.searchParams;
     const projet = parametres.get('projet');

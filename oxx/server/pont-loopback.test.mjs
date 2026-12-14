@@ -840,14 +840,14 @@ test('la validation des comptes Access exige une association explicite, unique e
   }
 });
 
-async function ouvrirComptesAccess(t, comptes, envois = []) {
+async function ouvrirComptesAccess(t, comptes, envois = [], tours = undefined) {
   const secret = randomBytes(32).toString('base64url');
   const authentification = await creerAuthentification({
     comptes: [{ identifiant: identifiantLocal, secret, projets: [a.projet, b.projet] }],
   });
   const expiration = Date.now() + 60_000;
   const pont = await demarrerPontLoopback({
-    envoyer: (...args) => envois.push(args), authentification, origineHttps: originePublique,
+    envoyer: (...args) => envois.push(args), authentification, origineHttps: originePublique, tours,
     accesCloudflare: {
       // Vérificateur injecté : la signature réelle reste éprouvée par acces-cloudflare.mjs.
       async verifier(requete) {
@@ -961,6 +961,130 @@ test('un projet partagé par deux adresses donne à chacune le même fil et la m
   assert.equal(vuSeconde.elements.length, 1);
   assert.deepEqual(vuSeconde.elements, vuPremiere.elements);
   verifier(await appeler('/sessions', 'assertion-tierce'), 403, 'aucun_projet');
+});
+
+// Liaison Web d’identité : contexte obtenu sous une identité, cookie Access renouvelé avec une autre dans le même onglet.
+// Identités et adresses de copie uniquement ; envois et tours sont des effets factices enregistrés.
+test('après un changement d’identité Access, aucun état de l’ancien compte n’est autorisé et la liaison ne donne aucun droit', async (t) => {
+  const envois = [];
+  const appelsTours = [];
+  const { appeler } = await ouvrirComptesAccess(t, [
+    // Seul a.projet est explicitement commun aux deux comptes.
+    { email: emailPremiere, identifiant: 'identite-1', projets: [a.projet, b.projet] },
+    { email: emailSeconde, identifiant: 'identite-2', projets: [a.projet] },
+  ], envois, {
+    demarrer(contexte, charge) {
+      appelsTours.push(['demarrer', contexte.projet, charge.texte]);
+      return { statut: 200, corps: { verdict: 'demarre', tour: 'tour-factice' } };
+    },
+    interrompre(contexte, tour) {
+      appelsTours.push(['interrompre', contexte.projet, tour]);
+      return { statut: 200, corps: { verdict: 'interruption_demandee' } };
+    },
+  });
+  const cibleA = new URLSearchParams({ projet: a.projet, session: a.session });
+  const cibleB = new URLSearchParams({ projet: b.projet, session: b.session });
+  const lie = (identifiant) => ({ 'X-Oxx-Identite': encodeURIComponent(identifiant) });
+  const tour = (route, assertion, headers, corps) => appeler(route + '?' + cibleA, assertion, { headers,
+    corps: { epoque: a.epoque, ...corps } });
+  const brouillonAncien = { texte: 'Brouillon factice du premier compte', clientId: '00000000-0000-4000-8000-0000000000a1' };
+
+  // Sans liaison (CLI, Windows) : périmètres inchangés, seul a.projet est partagé.
+  assert.deepEqual((await appeler('/sessions', 'assertion-premiere')).corps.sessions.map(({ projet }) => projet),
+    [a.projet, b.projet]);
+  assert.deepEqual((await appeler('/sessions', 'assertion-seconde')).corps.sessions.map(({ projet }) => projet),
+    [a.projet]);
+  verifier(await appeler('/journal?' + cibleB, 'assertion-seconde'), 403, 'projet_interdit');
+
+  // Renouvellement du même compte : la liaison conforme laisse passer lecture et liste.
+  assert.equal((await appeler('/sessions', 'assertion-premiere', { headers: lie('identite-1') })).statut, 200);
+  assert.equal((await appeler('/journal?' + cibleA, 'assertion-premiere', { headers: lie('identite-1') })).statut, 200);
+
+  // Cookie renouvelé avec la seconde identité : tout contexte lié à identite-1 est refusé, même sur le projet commun.
+  const ancien = lie('identite-1');
+  for (const resultat of [
+    await appeler('/sessions', 'assertion-seconde', { headers: ancien }),
+    await appeler('/journal?' + cibleA, 'assertion-seconde', { headers: ancien }),
+    await appeler('/journal?' + cibleB, 'assertion-seconde', { headers: ancien }),
+    await appeler('/confirmation?' + cibleA, 'assertion-seconde', { headers: ancien, corps: confirmation }),
+    await appeler('/confirmation?' + cibleB, 'assertion-seconde', { headers: ancien, corps: { ...confirmation, epoque: b.epoque } }),
+    await tour('/tour/demarrer', 'assertion-seconde', ancien, brouillonAncien),
+    await tour('/tour/interrompre', 'assertion-seconde', ancien, { tour: confirmation.tour }),
+  ]) verifier(resultat, 409, 'identite_modifiee');
+  // Un compte sans association ou une identité inventée n’obtient rien non plus.
+  verifier(await appeler('/journal?' + cibleA, 'assertion-tierce', { headers: ancien }), 409, 'identite_modifiee');
+  verifier(await appeler('/journal?' + cibleA, 'assertion-premiere', { headers: lie('identite-inventee') }),
+    409, 'identite_modifiee');
+  assert.deepEqual(envois, []);
+  assert.deepEqual(appelsTours, []);
+  // La confirmation en attente de l’ancien contexte reste ouverte : aucun effet n’a été produit.
+  const etat = (assertion, cible) => appeler('/journal?' + cible, assertion).then(({ corps }) => corps.elements[0].etat);
+  assert.equal(await etat('assertion-premiere', cibleA), 'attente');
+  assert.equal(await etat('assertion-premiere', cibleB), 'attente');
+
+  // Liaison conforme mais périmètre absent : la liaison n’accorde aucun droit.
+  verifier(await appeler('/journal?' + cibleB, 'assertion-seconde', { headers: lie('identite-2') }), 403, 'projet_interdit');
+  verifier(await appeler('/confirmation?' + cibleB, 'assertion-seconde',
+    { headers: lie('identite-2'), corps: { ...confirmation, epoque: b.epoque } }), 403, 'projet_interdit');
+  verifier(await appeler('/sessions', 'assertion-tierce', { headers: lie('identite-2') }), 409, 'identite_modifiee');
+
+  // Liaison malformée ou répétée : refus sans effet.
+  for (const headers of [{ 'X-Oxx-Identite': '%E0%A4%A' }, { 'X-Oxx-Identite': '%20identite-1' },
+    { 'X-Oxx-Identite': ['identite-1', 'identite-1'] }]) {
+    verifier(await appeler('/journal?' + cibleA, 'assertion-premiere', { headers }), 400, 'identite_invalide');
+  }
+
+  // Le renouvellement reste le moyen d’apprendre la nouvelle identité ; la liaison y est ignorée.
+  assert.deepEqual((await appeler('/auth/renouveler', 'assertion-seconde', { corps: {}, headers: ancien })).corps,
+    { identifiant: 'identite-2' });
+
+  // Le nouveau contexte du second compte n’agit que sur le projet commun, une seule fois pour la confirmation.
+  const nouveau = lie('identite-2');
+  assert.deepEqual((await appeler('/sessions', 'assertion-seconde', { headers: nouveau })).corps.sessions
+    .map(({ projet }) => projet), [a.projet]);
+  verifier(await appeler('/confirmation?' + cibleA, 'assertion-seconde', { headers: nouveau, corps: confirmation }),
+    200, 'envoyee');
+  verifier(await appeler('/confirmation?' + cibleA, 'assertion-premiere', { headers: ancien, corps: confirmation }),
+    409, 'demande_indisponible');
+  assert.deepEqual(envois.map(([contexte]) => contexte.projet), [a.projet]);
+  assert.equal((await tour('/tour/demarrer', 'assertion-seconde', nouveau,
+    { texte: 'Message factice du second compte', clientId: '00000000-0000-4000-8000-0000000000b2' })).statut, 200);
+  assert.deepEqual(appelsTours, [['demarrer', a.projet, 'Message factice du second compte']]);
+  // Le brouillon de l’ancien compte n’a jamais atteint le moteur factice.
+  assert.equal(appelsTours.some(([, , texte]) => texte === brouillonAncien.texte), false);
+});
+
+// Un identifiant valide (128 unités, hors contrôle) doit rester liable : 128 caractères BMP sur 3 octets
+// s’encodent en 1152 caractères, au-delà de l’ancienne borne de 1024 qui bloquait ce compte légitime.
+test('une identité Access longue et non ASCII reste liable sans élargir ni assouplir le refus', async (t) => {
+  const longue = '期'.repeat(128);
+  const envois = [];
+  const { appeler } = await ouvrirComptesAccess(t, [
+    { email: emailPremiere, identifiant: longue, projets: [a.projet] },
+    { email: emailSeconde, identifiant: 'identite-2', projets: [a.projet] },
+  ], envois);
+  const cibleA = new URLSearchParams({ projet: a.projet, session: a.session });
+  const cibleB = new URLSearchParams({ projet: b.projet, session: b.session });
+  const lie = (identifiant) => ({ 'X-Oxx-Identite': encodeURIComponent(identifiant) });
+  assert.equal(lie(longue)['X-Oxx-Identite'].length, 1152);
+  assert.deepEqual((await appeler('/auth/renouveler', 'assertion-premiere', { corps: {} })).corps, { identifiant: longue });
+  assert.deepEqual((await appeler('/sessions', 'assertion-premiere', { headers: lie(longue) })).corps.sessions
+    .map(({ projet }) => projet), [a.projet]);
+  assert.equal((await appeler('/journal?' + cibleA, 'assertion-premiere', { headers: lie(longue) })).statut, 200);
+  // La liaison conforme n’ouvre aucun projet hors périmètre.
+  verifier(await appeler('/journal?' + cibleB, 'assertion-premiere', { headers: lie(longue) }), 403, 'projet_interdit');
+  // Autre compte courant ou identité différente : refus.
+  verifier(await appeler('/journal?' + cibleA, 'assertion-seconde', { headers: lie(longue) }), 409, 'identite_modifiee');
+  verifier(await appeler('/confirmation?' + cibleA, 'assertion-seconde', { headers: lie(longue), corps: confirmation }),
+    409, 'identite_modifiee');
+  // Au-delà de 128 unités décodées ou de 1152 caractères bruts : invalide.
+  verifier(await appeler('/journal?' + cibleA, 'assertion-premiere', { headers: lie('期'.repeat(129)) }), 400, 'identite_invalide');
+  verifier(await appeler('/journal?' + cibleA, 'assertion-premiere', { headers: { 'X-Oxx-Identite': 'a'.repeat(1153) } }),
+    400, 'identite_invalide');
+  assert.deepEqual(envois, []);
+  verifier(await appeler('/confirmation?' + cibleA, 'assertion-premiere', { headers: lie(longue), corps: confirmation }),
+    200, 'envoyee');
+  assert.equal(envois.length, 1);
 });
 
 test('le service refuse au démarrage une configuration Access ambiguë ou invalide sans citer les adresses', async (t) => {

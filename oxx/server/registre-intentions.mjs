@@ -50,11 +50,13 @@ export function empreinteMessageNatif(texte) {
 }
 
 // Le message natif est le dernier item du tour relu : soit son unique agentMessage (phase absente ou
-// final_answer), soit une finale explicite après des commentaires explicites (voir selection-message-natif.mjs).
+// final_answer), soit une finale explicite après des commentaires explicites, soit une finale sans phase juste
+// après un appel MCP, désignée par l’item du reçu concluant (voir selection-message-natif.mjs).
 // La sélection désigne l’item ; seule la preuve scellée et le statut du tour décident de l’issue.
-function messageNatifSelectionne(tour) {
+// N’appeler qu’avec l’item d’une preuve déjà lue et concluante : l’empreinte est vérifiée ensuite par l’appelant.
+function messageNatifSelectionne(tour, itemDesigne) {
   if (tour.items.length > itemsMaxTourNatif) return;
-  const message = selectionnerMessageNatif(tour.items.map(projeterItemNatif))?.source;
+  const message = selectionnerMessageNatif(tour.items.map(projeterItemNatif), { itemDesigne })?.source;
   if (!message || !idNatif.test(message.id) || message.text.length > longueurMaxMessageNatif) return;
   return message;
 }
@@ -579,7 +581,8 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
       const tour = lireTourNatif(ligne, thread);
       if (!tour || tour.id !== lue.tourId ||
           (ligne.phase === 'terminee' && ligne.statut_terminal !== tour.status)) return refus('lecture_insuffisante');
-      const message = messageNatifSelectionne(tour);
+      // lue.concluante est acquis ici : seul un reçu concluant peut désigner une finale sans phase.
+      const message = messageNatifSelectionne(tour, lue.itemIdNatif);
       if (!message) return refus('lecture_insuffisante');
       const empreinte = empreinteMessageNatif(message.text);
       if (message.id !== lue.itemIdNatif || empreinte !== lue.empreinteMessage) return refus('message_discordant');

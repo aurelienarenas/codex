@@ -152,6 +152,8 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
   // seul le classement natif (complète ou partielle) s’y ajoute après vérification par le registre.
   // La sélection porte sur toutes les lignes du tour, dans l’ordre de la vue (confirmations comprises) :
   // la ligne classée doit être la dernière, avec la même règle que le registre sur les items relus.
+  // La désignation d’une finale sans phase n’ouvre que la sélection : le classement exige ensuite le reçu scellé
+  // du registre pour ce même item et ce même texte, sinon rien n’est publié.
   function classerNatif(tour, itemId, attendue) {
     const cle = identite(tour, itemId);
     const ligne = lignes.get(cle);
@@ -161,7 +163,9 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
         lignesTour.push({ type: autre.type, id: cleAutre, phase: autre.phase, texte: autre.texte, source: autre });
       }
     }
-    if (!ligne || selectionnerMessageNatif(lignesTour)?.source !== ligne) return { verdict: 'message_indisponible' };
+    if (!ligne || selectionnerMessageNatif(lignesTour, { itemDesigne: cle })?.source !== ligne) {
+      return { verdict: 'message_indisponible' };
+    }
     let issue;
     try { issue = verifierPreuveNative({ session, tour, itemId, texte: ligne.texte })?.issue; }
     catch { issue = undefined; }
@@ -372,8 +376,10 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       }
       let classeeNative = false;
       if (preuveNativeStricte && (tour.status === 'completed' || tour.status === 'failed')) {
-        // Même sélection que le registre sur les items relus, puis sur les lignes reconstruites.
-        const message = selectionnerMessageNatif(tour.items.map(projeterItemNatif))?.source;
+        // Même sélection que le registre sur les items relus, puis sur les lignes reconstruites. Le dernier item
+        // n’est qu’un candidat : seul le reçu scellé du registre pour cet item et ce texte le classe.
+        const message = selectionnerMessageNatif(tour.items.map(projeterItemNatif),
+          { itemDesigne: tour.items.at(-1)?.id })?.source;
         classeeNative = Boolean(message) && classerNatif(tour.id, message.id).verdict === 'classee';
       }
       // Les preuves historiques (v1) restent lisibles, y compris dans un journal strict.
