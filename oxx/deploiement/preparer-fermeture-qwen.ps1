@@ -41,6 +41,7 @@ $nom = 'Codoxx-Recette-Qwen4-' + [guid]::NewGuid().ToString('N')
     }
     SlotsActifs = $observation.moteur.slots.actifs
     ConnexionsEtablies = $observation.moteur.connexionsEtablies
+    CompteursNatifs = $observation.moteur.compteurs
     Ajout = @{
         Name = $nom
         DisplayName = 'Codoxx, fermeture temporaire du moteur de recette'

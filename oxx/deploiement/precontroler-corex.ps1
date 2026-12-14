@@ -91,19 +91,30 @@ function Lire-ParefeuMoteur($Moteur) {
     return $resultat
 }
 
-function Lire-SlotsMoteur($Moteur) {
-    $etatSlots = [ordered]@{ http = $null; total = $null; actifs = $null }
-    if (!$Moteur) { return $etatSlots }
+function Lire-CleMoteur($Moteur) {
+    if (!$Moteur) { return }
     $options = [regex]::Matches($Moteur.Ligne, '(?:^|\s)--api-key-file(?:\s+|=)(?:"([^"]+)"|(\S+))')
-    if ($options.Count -ne 1) { return $etatSlots }
+    if ($options.Count -ne 1) { return }
     $fichier = if ($options[0].Groups[1].Success) { $options[0].Groups[1].Value } else { $options[0].Groups[2].Value }
-    if (![IO.Path]::IsPathFullyQualified($fichier) -or $fichier -match '^[\\/]{2}') { return $etatSlots }
+    if (![IO.Path]::IsPathFullyQualified($fichier) -or $fichier -match '^[\\/]{2}') { return }
     try {
         $cle = Get-Content -LiteralPath $fichier | Where-Object { $_ -and -not $_.TrimStart().StartsWith('#') } |
             Select-Object -First 1
-        if (!$cle) { return $etatSlots }
-        $route = Invoke-WebRequest 'http://127.0.0.1:8081/slots' -Headers @{ Authorization = ('Bearer ' + $cle.Trim()) } `
-            -TimeoutSec 5 -MaximumRedirection 0 -NoProxy -DisableKeepAlive -SkipHttpErrorCheck
+        if ($cle) { return $cle.Trim() }
+    } catch { }
+}
+
+function Lire-RouteMoteur([ValidateSet('slots','metrics')][string]$Route, [string]$Cle) {
+    if (!$Cle) { return }
+    return Invoke-WebRequest "http://127.0.0.1:8081/$Route" -Headers @{ Authorization = ('Bearer ' + $Cle) } `
+        -TimeoutSec 5 -MaximumRedirection 0 -NoProxy -DisableKeepAlive -SkipHttpErrorCheck
+}
+
+function Lire-SlotsMoteur([string]$Cle) {
+    $etatSlots = [ordered]@{ http = $null; total = $null; actifs = $null }
+    if (!$Cle) { return $etatSlots }
+    try {
+        $route = Lire-RouteMoteur 'slots' $Cle
         $etatSlots.http = [int]$route.StatusCode
         if ($etatSlots.http -ne 200) { return $etatSlots }
         $slots = ConvertFrom-Json -InputObject $route.Content -NoEnumerate
@@ -116,6 +127,26 @@ function Lire-SlotsMoteur($Moteur) {
     return $etatSlots
 }
 
+function Lire-CompteursMoteur([string]$Cle) {
+    $etatCompteurs = [ordered]@{ http = $null; actives = $null; differees = $null }
+    if (!$Cle) { return $etatCompteurs }
+    try {
+        $route = Lire-RouteMoteur 'metrics' $Cle
+        $etatCompteurs.http = [int]$route.StatusCode
+        if ($etatCompteurs.http -ne 200) { return $etatCompteurs }
+        $compteurs = @{ actives = 'requests_processing'; differees = 'requests_deferred' }
+        foreach ($nom in $compteurs.Keys) {
+            $motif = '(?m)^llamacpp:{0}[ \t]+([0-9]+)[ \t]*\r?$' -f $compteurs[$nom]
+            $releves = [regex]::Matches($route.Content, $motif)
+            $nombre = 0
+            if ($releves.Count -eq 1 -and [int]::TryParse($releves[0].Groups[1].Value, [ref]$nombre)) {
+                $etatCompteurs[$nom] = $nombre
+            }
+        }
+    } catch { }
+    return $etatCompteurs
+}
+
 $avantPasserelle = Lire-ProprietaireOxx 'Passerelle' 18504 'passerelle.mjs'
 $passerelle = Lire-RouteOxx 'http://127.0.0.1:18504/health'
 $identitePasserelle = Comparer-ProprietaireOxx $avantPasserelle (Lire-ProprietaireOxx 'Passerelle' 18504 'passerelle.mjs')
@@ -124,7 +155,10 @@ $backend = Lire-RouteOxx 'http://127.0.0.1:8507/disponibilite'
 $identiteBackend = Comparer-ProprietaireOxx $avantBackend (Lire-ProprietaireOxx 'Backend' 8507 '../server/demo-web-codex.mjs')
 $registre = & node (Join-Path $PSScriptRoot 'verifier-etat-reprise.mjs') $Etat | ConvertFrom-Json -AsHashtable
 $avant = Lire-ProprietaireMoteur
-$slots = Lire-SlotsMoteur $avant
+$cleMoteur = Lire-CleMoteur $avant
+$slots = Lire-SlotsMoteur $cleMoteur
+$compteurs = Lire-CompteursMoteur $cleMoteur
+$cleMoteur = $null
 $parefeu = Lire-ParefeuMoteur $avant
 $tcp = @(Get-NetTCPConnection -State Established -LocalPort 8081 -ErrorAction SilentlyContinue).Count
 $apres = Lire-ProprietaireMoteur
@@ -148,6 +182,7 @@ if (!$stable) { $slots = [ordered]@{ http = $null; total = $null; actifs = $null
         ecouteHorsBoucleLocale = if ($stable) { $apres.Adresse -notin @('127.0.0.1','::1') }
         connexionsEtablies = if ($stable) { $tcp }
         slots = $slots
+        compteurs = if ($stable) { $compteurs }
         parefeu = if ($stable) { $parefeu }
     }
     reservation = 'observation_uniquement'
