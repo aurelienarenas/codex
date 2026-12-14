@@ -64,14 +64,25 @@ function chaineRenseignee(valeur) {
   return typeof valeur === 'string' && valeur.length > 0 && valeur.trim() === valeur;
 }
 
-function indexerComptesCloudflare(comptes) {
-  if (!Array.isArray(comptes)) throw new TypeError('Comptes Cloudflare Access invalides.');
+// Association explicite adresse → identité → périmètre. Une adresse et une identité désignent un seul compte.
+// Les messages d’erreur ne citent jamais l’adresse ni l’identifiant.
+const formeEmailAccess = /^[^\s@\p{C}]+@[^\s@\p{C}.]+(?:\.[^\s@\p{C}.]+)+$/u;
+export function indexerComptesCloudflare(comptes) {
+  if (!Array.isArray(comptes) || comptes.length === 0) throw new TypeError('Comptes Cloudflare Access invalides.');
   const index = new Map();
-  for (const { email, identifiant, projets } of comptes) {
-    if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+$/u.test(email) || index.has(email) ||
-        !chaineRenseignee(identifiant) || !Array.isArray(projets) || !projets.every(chaineRenseignee)) {
-      throw new TypeError('Compte Cloudflare Access invalide.');
+  const adresses = new Set();
+  const identifiants = new Set();
+  for (const compte of comptes) {
+    const cles = compte && typeof compte === 'object' && !Array.isArray(compte) ? Object.keys(compte).sort() : [];
+    const { email, identifiant, projets } = cles.join(',') === 'email,identifiant,projets' ? compte : {};
+    if (typeof email !== 'string' || email.length > 254 || !formeEmailAccess.test(email) ||
+        adresses.has(email.toLowerCase()) || !chaineRenseignee(identifiant) || identifiant.length > 128 ||
+        /\p{C}/u.test(identifiant) || identifiants.has(identifiant) || !Array.isArray(projets) ||
+        !projets.every(chaineRenseignee) || new Set(projets).size !== projets.length) {
+      throw new TypeError('Compte Cloudflare Access invalide ou ambigu.');
     }
+    adresses.add(email.toLowerCase());
+    identifiants.add(identifiant);
     index.set(email, { identifiant, projets: new Map(projets.map((projet) => [projet, {}])) });
   }
   return index;

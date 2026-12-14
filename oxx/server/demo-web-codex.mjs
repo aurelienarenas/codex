@@ -33,12 +33,46 @@ const authentification = laboAuthentifie ? await creerAuthentification({
   dureeAccesMs: process.env.OXX_DUREE_ACCES_MS === undefined ? undefined : Number(process.env.OXX_DUREE_ACCES_MS),
 }) : undefined;
 if (laboAuthentifie) delete process.env.OXX_SECRET;
-const emailCloudflare = service ? process.env.OXX_ACCESS_EMAIL : undefined;
-const accesCloudflare = emailCloudflare ? {
+// Comptes Cloudflare Access du service : tableau explicite OXX_ACCESS_COMPTES (adresse, identité, périmètre),
+// ou ancien OXX_ACCESS_EMAIL seul lié au compte local. Les deux à la fois sont refusés. Aucune adresse n’est
+// reprise dans un message, un journal ou l’environnement de l’app-server.
+const comptesCloudflareBruts = service ? process.env.OXX_ACCESS_COMPTES || undefined : undefined;
+const emailCloudflare = service ? process.env.OXX_ACCESS_EMAIL || undefined : undefined;
+delete process.env.OXX_ACCESS_COMPTES;
+delete process.env.OXX_ACCESS_EMAIL;
+if (comptesCloudflareBruts && emailCloudflare) {
+  throw new Error('Configuration Cloudflare Access ambiguë : OXX_ACCESS_COMPTES et OXX_ACCESS_EMAIL sont exclusifs.');
+}
+function lireComptesCloudflare(brut) {
+  let comptes;
+  try { comptes = JSON.parse(brut); } catch { /* Refus explicite ci-dessous, sans écho du contenu. */ }
+  if (!Array.isArray(comptes) || comptes.length === 0 || comptes.length > 16) {
+    throw new Error('OXX_ACCESS_COMPTES invalide : tableau JSON de 1 à 16 comptes attendu.');
+  }
+  return comptes.map((compte, rang) => {
+    const cles = compte && typeof compte === 'object' && !Array.isArray(compte) ? Object.keys(compte).sort() : [];
+    if (cles.join(',') !== 'email,identifiant,projets' || !Array.isArray(compte.projets) ||
+        !compte.projets.every((projet) => projet === nomProjet)) {
+      throw new Error(`OXX_ACCESS_COMPTES invalide : l’entrée ${rang + 1} exige exactement email, identifiant ` +
+        `et projets, avec un périmètre explicite parmi ["${nomProjet}"].`);
+    }
+    return { email: compte.email, identifiant: compte.identifiant, projets: [...compte.projets] };
+  });
+}
+const comptesCloudflare = comptesCloudflareBruts ? lireComptesCloudflare(comptesCloudflareBruts)
+  : emailCloudflare ? [{ email: emailCloudflare, identifiant: process.env.OXX_IDENTIFIANT, projets: [nomProjet] }]
+    : undefined;
+if (comptesCloudflare) {
+  const { indexerComptesCloudflare } = await import('./pont-loopback.mjs');
+  // Même validation que le pont, mais avant le lancement de l’app-server.
+  try { indexerComptesCloudflare(comptesCloudflare); }
+  catch { throw new Error('Comptes Cloudflare Access invalides ou ambigus (adresse, identité unique, périmètre).'); }
+}
+const accesCloudflare = comptesCloudflare ? {
   verifier: creerVerificationAccess({
     emetteur: process.env.OXX_ACCESS_ISSUER, audience: process.env.OXX_ACCESS_AUDIENCE,
   }),
-  comptes: [{ email: emailCloudflare, identifiant: process.env.OXX_IDENTIFIANT, projets: [nomProjet] }],
+  comptes: comptesCloudflare,
 } : undefined;
 const depot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
 const parent = await realpath(dossier);

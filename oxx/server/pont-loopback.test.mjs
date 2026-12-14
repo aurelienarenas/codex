@@ -7,8 +7,9 @@ import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { creerAuthentification } from './authentification.mjs';
-import { demarrerPontLoopback } from './pont-loopback.mjs';
+import { demarrerPontLoopback, indexerComptesCloudflare } from './pont-loopback.mjs';
 import { ouvrirLiaisonFilsLabo } from './liaison-fils-labo.mjs';
 
 const a = { projet: 'projet-A', session: 'session-A', epoque: 'app-1' };
@@ -797,4 +798,206 @@ test('le pont recoupe le sujet après le corps et bloque un tour OXX dont le JWT
   verifier(await tourSuspendu, 403, 'projet_interdit');
   verifier(await lancer(), 401, 'authentification_requise');
   assert.equal(mutations, 0);
+});
+
+// Comptes Access multiples : adresses et identités de copie uniquement.
+const emailPremiere = 'premiere@copie.invalid';
+const emailSeconde = 'seconde@copie.invalid';
+const emailTierce = 'tierce@copie.invalid';
+const assertionsCopie = new Map([
+  ['assertion-premiere', emailPremiere],
+  ['assertion-seconde', emailSeconde],
+  ['assertion-tierce', emailTierce],
+  ['assertion-casse', 'Premiere@copie.invalid'],
+]);
+
+test('la validation des comptes Access exige une association explicite, unique et sans écho des adresses', () => {
+  const premier = { email: emailPremiere, identifiant: 'identite-1', projets: [a.projet] };
+  const second = { email: emailSeconde, identifiant: 'identite-2', projets: [b.projet] };
+  const index = indexerComptesCloudflare([premier, second]);
+  assert.deepEqual([...index.keys()], [emailPremiere, emailSeconde]);
+  assert.deepEqual([...index.get(emailSeconde).projets.keys()], [b.projet]);
+  assert.equal(indexerComptesCloudflare([{ ...second, projets: [] }]).get(emailSeconde).projets.size, 0);
+  for (const comptes of [
+    undefined, [], [null], ['texte'], [premier, premier],
+    [premier, { ...second, email: 'PREMIERE@copie.invalid' }],
+    [premier, { ...second, identifiant: premier.identifiant }],
+    [{ ...premier, role: 'admin' }],
+    [{ email: premier.email, identifiant: premier.identifiant }],
+    [{ ...premier, projets: a.projet }],
+    [{ ...premier, projets: [a.projet, a.projet] }],
+    [{ ...premier, projets: [''] }],
+    [{ ...premier, email: 'sans-domaine@local' }],
+    [{ ...premier, email: ' ' + emailPremiere }],
+    [{ ...premier, identifiant: ' identite-1' }],
+    [{ ...premier, identifiant: 'identite\u0000' }],
+  ]) {
+    assert.throws(() => indexerComptesCloudflare(comptes), (erreur) => {
+      assert.match(erreur.message, /^Comptes? Cloudflare Access invalides?/u);
+      assert.equal(/@|identite/u.test(erreur.message), false);
+      return true;
+    });
+  }
+});
+
+async function ouvrirComptesAccess(t, comptes, envois = []) {
+  const secret = randomBytes(32).toString('base64url');
+  const authentification = await creerAuthentification({
+    comptes: [{ identifiant: identifiantLocal, secret, projets: [a.projet, b.projet] }],
+  });
+  const expiration = Date.now() + 60_000;
+  const pont = await demarrerPontLoopback({
+    envoyer: (...args) => envois.push(args), authentification, origineHttps: originePublique,
+    accesCloudflare: {
+      // Vérificateur injecté : la signature réelle reste éprouvée par acces-cloudflare.mjs.
+      async verifier(requete) {
+        const assertion = requete.headers['cf-access-jwt-assertion'];
+        const email = assertionsCopie.get(assertion);
+        return email && { assertion, email, sujet: 'sujet-' + assertion, expiration };
+      },
+      comptes,
+    },
+  });
+  t.after(() => pont.fermer());
+  demander(pont.ouvrirSession(a), a);
+  demander(pont.ouvrirSession(b), b);
+
+  async function appeler(route, assertion, { corps, headers = {}, publique = true } = {}) {
+    const body = corps && JSON.stringify(corps);
+    const requete = request(new URL(route, pont.url), {
+      method: corps ? 'POST' : 'GET', signal: AbortSignal.timeout(5000), headers: {
+        ...(publique && { Host: hotePublic }),
+        ...(assertion && { 'Cf-Access-Jwt-Assertion': assertion }),
+        ...(corps && { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body),
+          Origin: publique ? originePublique : pont.url }),
+        ...headers,
+      },
+    });
+    const attente = once(requete, 'response');
+    requete.end(body);
+    const [reponse] = await attente;
+    const morceaux = [];
+    for await (const morceau of reponse) morceaux.push(morceau);
+    const texte = Buffer.concat(morceaux).toString('utf8');
+    // Aucune réponse du pont ne publie une adresse.
+    assert.equal(texte.includes('@'), false);
+    return { statut: reponse.statusCode, corps: JSON.parse(texte) };
+  }
+  const connexion = await appeler('/auth/connexion', null, { publique: false,
+    corps: { identifiant: identifiantLocal, secret } });
+  assert.equal(connexion.statut, 200);
+  return { appeler, jetonLocal: connexion.corps.jeton };
+}
+
+test('deux identités Access distinctes gardent leur périmètre et une troisième assertion signée est refusée', async (t) => {
+  const envois = [];
+  const { appeler, jetonLocal } = await ouvrirComptesAccess(t, [
+    { email: emailPremiere, identifiant: 'identite-1', projets: [a.projet] },
+    { email: emailSeconde, identifiant: 'identite-2', projets: [b.projet] },
+  ], envois);
+  const bearer = { Authorization: 'Bearer ' + jetonLocal };
+  const cibleA = new URLSearchParams({ projet: a.projet, session: a.session });
+  const cibleB = new URLSearchParams({ projet: b.projet, session: b.session });
+
+  for (const assertion of ['assertion-premiere', 'assertion-seconde']) {
+    assert.deepEqual((await appeler('/configuration', assertion)).corps,
+      { authentification: true, tours: false, accesCloudflare: true });
+    verifier(await appeler('/auth/connexion', assertion, { corps: { identifiant: identifiantLocal, secret: 'x' } }),
+      404, 'route_inconnue');
+  }
+  assert.deepEqual((await appeler('/auth/renouveler', 'assertion-premiere', { corps: {} })).corps,
+    { identifiant: 'identite-1' });
+  assert.deepEqual((await appeler('/auth/renouveler', 'assertion-seconde', { corps: {} })).corps,
+    { identifiant: 'identite-2' });
+  assert.deepEqual((await appeler('/sessions', 'assertion-premiere')).corps.sessions.map(({ projet }) => projet), [a.projet]);
+  assert.deepEqual((await appeler('/sessions', 'assertion-seconde')).corps.sessions.map(({ projet }) => projet), [b.projet]);
+  assert.equal((await appeler('/journal?' + cibleA, 'assertion-premiere')).statut, 200);
+  assert.equal((await appeler('/journal?' + cibleB, 'assertion-seconde')).statut, 200);
+  verifier(await appeler('/journal?' + cibleB, 'assertion-premiere'), 403, 'projet_interdit');
+  verifier(await appeler('/journal?' + cibleA, 'assertion-seconde'), 403, 'projet_interdit');
+  // Le jeton local valide pour A et B n’élargit pas le périmètre Access et n’ouvre rien sans assertion.
+  verifier(await appeler('/journal?' + cibleB, 'assertion-premiere', { headers: bearer }), 403, 'projet_interdit');
+  verifier(await appeler('/sessions', null, { headers: bearer }), 401, 'authentification_requise');
+  verifier(await appeler('/confirmation?' + cibleB, 'assertion-premiere', { corps: confirmation, headers: bearer }),
+    403, 'projet_interdit');
+
+  // Assertion signée mais adresse non associée, ou casse différente : aucun droit, aucun envoi.
+  for (const assertion of ['assertion-tierce', 'assertion-casse']) {
+    verifier(await appeler('/auth/renouveler', assertion, { corps: {}, headers: bearer }), 403, 'aucun_projet');
+    verifier(await appeler('/sessions', assertion, { headers: bearer }), 403, 'aucun_projet');
+    verifier(await appeler('/journal?' + cibleA, assertion, { headers: bearer }), 403, 'aucun_projet');
+    verifier(await appeler('/confirmation?' + cibleA, assertion, { corps: confirmation, headers: bearer }),
+      403, 'aucun_projet');
+  }
+  verifier(await appeler('/sessions', 'assertion-inconnue'), 401, 'authentification_requise');
+  assert.deepEqual(envois, []);
+
+  verifier(await appeler('/confirmation?' + cibleA, 'assertion-premiere', { corps: confirmation }), 200, 'envoyee');
+  assert.deepEqual(envois.map(([contexte]) => contexte.projet), [a.projet]);
+  // La boucle locale garde le compte local et son propre périmètre.
+  assert.deepEqual((await appeler('/sessions', null, { publique: false, headers: bearer })).corps.sessions
+    .map(({ projet }) => projet).sort(), [a.projet, b.projet]);
+});
+
+test('un projet partagé par deux adresses donne à chacune le même fil et la même confirmation unique', async (t) => {
+  const envois = [];
+  const { appeler } = await ouvrirComptesAccess(t, [
+    { email: emailPremiere, identifiant: 'identite-1', projets: [a.projet] },
+    { email: emailSeconde, identifiant: 'identite-2', projets: [a.projet] },
+  ], envois);
+  const cibleA = new URLSearchParams({ projet: a.projet, session: a.session });
+  const cibleB = new URLSearchParams({ projet: b.projet, session: b.session });
+  for (const assertion of ['assertion-premiere', 'assertion-seconde']) {
+    assert.deepEqual((await appeler('/sessions', assertion)).corps,
+      { sessions: [{ projet: a.projet, session: a.session, titre: a.session }] });
+    verifier(await appeler('/journal?' + cibleB, assertion), 403, 'projet_interdit');
+  }
+  verifier(await appeler('/confirmation?' + cibleA, 'assertion-premiere', { corps: confirmation }), 200, 'envoyee');
+  verifier(await appeler('/confirmation?' + cibleA, 'assertion-seconde', { corps: confirmation }),
+    409, 'demande_indisponible');
+  assert.equal(envois.length, 1);
+  const vuSeconde = (await appeler('/journal?' + cibleA, 'assertion-seconde')).corps;
+  const vuPremiere = (await appeler('/journal?' + cibleA, 'assertion-premiere')).corps;
+  assert.equal(vuSeconde.elements.length, 1);
+  assert.deepEqual(vuSeconde.elements, vuPremiere.elements);
+  verifier(await appeler('/sessions', 'assertion-tierce'), 403, 'aucun_projet');
+});
+
+test('le service refuse au démarrage une configuration Access ambiguë ou invalide sans citer les adresses', async (t) => {
+  const dossier = await mkdtemp(join(tmpdir(), 'oxx-acces-comptes-'));
+  t.after(() => rm(dossier, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('./demo-web-codex.mjs', import.meta.url));
+  const base = Object.fromEntries(Object.entries(process.env)
+    .filter(([cle]) => /^(path|systemroot|windir|comspec|pathext|temp|tmp|systemdrive)$/iu.test(cle)));
+  Object.assign(base, { OXX_IDENTIFIANT: identifiantLocal, OXX_SECRET: randomBytes(32).toString('base64url'),
+    OXX_ACCESS_ISSUER: 'https://copie.cloudflareaccess.com', OXX_ACCESS_AUDIENCE: 'ab'.repeat(32) });
+  const valides = [
+    { email: emailPremiere, identifiant: 'identite-1', projets: ['projets'] },
+    { email: emailSeconde, identifiant: 'identite-2', projets: [] },
+  ];
+  function demarrer(env) {
+    try {
+      execFileSync(process.execPath, [script, process.execPath, dossier, '--service'],
+        { env: { ...base, ...env }, timeout: 30_000, windowsHide: true, stdio: 'pipe' });
+      return '';
+    } catch (erreur) { return String(erreur.stderr); }
+  }
+  const comptes = (liste) => ({ OXX_ACCESS_COMPTES: JSON.stringify(liste) });
+  for (const [env, attendu] of [
+    [{ ...comptes(valides), OXX_ACCESS_EMAIL: emailPremiere }, /ambigu/u],
+    [{ OXX_ACCESS_COMPTES: '{' }, /tableau JSON/u],
+    [comptes([]), /tableau JSON/u],
+    [comptes([{ ...valides[0], projets: ['autre'] }]), /p.rim.tre explicite/u],
+    [comptes([{ email: emailPremiere, identifiant: 'identite-1' }]), /exactement email/u],
+    [comptes([valides[0], { ...valides[1], identifiant: 'identite-1' }]), /invalides ou ambigus/u],
+    [comptes([valides[0], { ...valides[1], email: 'PREMIERE@copie.invalid' }]), /invalides ou ambigus/u],
+    [{ ...comptes(valides), OXX_ACCESS_ISSUER: 'https://exemple.invalid' }, /metteur ou audience/u],
+    // Configuration acceptée : le refus suivant vient du registre, après le bloc Access et avant l’app-server.
+    [comptes(valides), /registre d.admission est requis/u],
+    [{ OXX_ACCESS_EMAIL: emailPremiere }, /registre d.admission est requis/u],
+  ]) {
+    const sortie = demarrer(env);
+    assert.match(sortie, attendu);
+    assert.equal(/premiere@|seconde@|PREMIERE@/u.test(sortie), false);
+  }
 });

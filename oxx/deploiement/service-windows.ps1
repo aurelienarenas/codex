@@ -172,8 +172,37 @@ process.once('beforeExit', () => {
             $lancement.Environment['OXX_ETAT_LABO'] = Join-Path $dossier 'etat'
             $lancement.Environment['OXX_PROJET_SERVICE'] = [string]$parametres.projet
             $lancement.Environment['COREX_PROD_API_KEY'] = [string]$cleMoteur
-            $lancement.Environment.Remove('OXX_ACCESS_EMAIL') | Out-Null
-            if ($parametres.accessEmail) {
+            foreach ($cleAcces in @('OXX_ACCESS_EMAIL','OXX_ACCESS_COMPTES','OXX_ACCESS_ISSUER','OXX_ACCESS_AUDIENCE')) {
+                $lancement.Environment.Remove($cleAcces) | Out-Null
+            }
+            # accessComptes : association explicite adresse/identifiant/projets, exclusive de l'ancien accessEmail.
+            # Aucun message ne cite d'adresse. La validation de fond reste celle du backend, avant l'app-server.
+            $proprietesAcces = @($parametres.PSObject.Properties.Name)
+            if ($proprietesAcces -contains 'accessComptes') {
+                if ($proprietesAcces -contains 'accessEmail') {
+                    throw 'Configuration Cloudflare Access ambiguë : accessComptes et accessEmail sont exclusifs.'
+                }
+                $comptesAcces = $parametres.accessComptes
+                if ($comptesAcces -isnot [array] -or $comptesAcces.Count -lt 1 -or
+                    !$parametres.accessIssuer -or !$parametres.accessAudience) {
+                    throw 'accessComptes exige un tableau non vide, accessIssuer et accessAudience.'
+                }
+                $comptesTransmis = foreach ($compteAcces in $comptesAcces) {
+                    $clesCompte = if ($compteAcces -is [pscustomobject]) {
+                        @($compteAcces.PSObject.Properties.Name | Sort-Object) -join ','
+                    } else { '' }
+                    if ($clesCompte -cne 'email,identifiant,projets' -or $compteAcces.email -isnot [string] -or
+                        $compteAcces.identifiant -isnot [string] -or $compteAcces.projets -isnot [array]) {
+                        throw 'Chaque entrée accessComptes exige exactement email, identifiant et projets (tableau).'
+                    }
+                    [ordered]@{email=$compteAcces.email; identifiant=$compteAcces.identifiant
+                        projets=[object[]]@($compteAcces.projets)}
+                }
+                $lancement.Environment['OXX_ACCESS_COMPTES'] =
+                    ConvertTo-Json -InputObject @($comptesTransmis) -Compress -Depth 4
+                $lancement.Environment['OXX_ACCESS_ISSUER'] = [string]$parametres.accessIssuer
+                $lancement.Environment['OXX_ACCESS_AUDIENCE'] = [string]$parametres.accessAudience
+            } elseif ($parametres.accessEmail) {
                 $lancement.Environment['OXX_ACCESS_EMAIL'] = [string]$parametres.accessEmail
                 $lancement.Environment['OXX_ACCESS_ISSUER'] = [string]$parametres.accessIssuer
                 $lancement.Environment['OXX_ACCESS_AUDIENCE'] = [string]$parametres.accessAudience
@@ -181,6 +210,8 @@ process.once('beforeExit', () => {
         } else {
             $lancement.Environment['OXX_ORIGINE_HTTPS'] = [string]$parametres.origine
             $arguments = @((Join-Path $depot 'deploiement/passerelle.mjs'),'--port',"$Port")
+            # La passerelle vérifie l'assertion sans connaître les comptes : aucune adresse ne lui est transmise.
+            foreach ($cleAcces in @('OXX_ACCESS_EMAIL','OXX_ACCESS_COMPTES')) { $lancement.Environment.Remove($cleAcces) | Out-Null }
             $lancement.Environment['OXX_ACCESS_ISSUER'] = [string]$parametres.accessIssuer
             $lancement.Environment['OXX_ACCESS_AUDIENCE'] = [string]$parametres.accessAudience
         }
