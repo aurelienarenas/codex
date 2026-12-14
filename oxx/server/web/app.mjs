@@ -61,6 +61,7 @@ let deconnexionEnAttente;
 let sessionActive;
 let amorcage = false;
 let minuterie;
+let repriseCatalogue;
 const cartes = new Map();
 const listeSessions = [];
 
@@ -115,10 +116,13 @@ function demanderConnexion(texte, action = false, changerCompte = false) {
   afficherConnexion('offline', texte, action);
 }
 
-function verrouillerAcces() {
+function verrouillerAcces(conserverReprise = false) {
   const precedente = autorite;
   autorite = undefined;
   precedente?.controle.abort();
+  const reprise = repriseCatalogue;
+  arreterRepriseCatalogue();
+  if (conserverReprise && reprise) repriseCatalogue = { ...reprise, minuterie: undefined, lecture: false };
   suspendreAffichage();
   afficherEspace(false);
   boutonDeconnexion.hidden = true;
@@ -135,7 +139,7 @@ function cleSession({ projet, session }) {
   return JSON.stringify([projet, session]);
 }
 
-function afficherCatalogue(descriptions) {
+function afficherCatalogue(descriptions, projetAttendu, garderLecture = false) {
   if (!Array.isArray(descriptions) || descriptions.some((description) =>
     typeof description?.projet !== 'string' || typeof description.session !== 'string')) {
     throw new Error('Liste de sessions invalide');
@@ -154,12 +158,20 @@ function afficherCatalogue(descriptions) {
   for (const session of precedentes.values()) effacerSession(session);
   sessions.replaceChildren(...listeSessions.map((session) => session.bouton));
   afficherEspace(true);
-  const cible = listeSessions.includes(selection) ? selection : listeSessions[0];
-  if (cible) ouvrir(cible, true);
-  else {
-    sessionActive?.controle.abort();
-    clearTimeout(minuterie);
-    sessionActive = undefined;
+  const candidates = projetAttendu === undefined ? listeSessions : listeSessions.filter((session) => session.projet === projetAttendu);
+  const cible = listeSessions.includes(selection) ? selection
+    : projetAttendu === undefined || candidates.length === 1 ? candidates[0] : undefined;
+  if (cible) {
+    if (!garderLecture || cible !== selection) ouvrir(cible, true);
+    return;
+  }
+  sessionActive?.controle.abort();
+  clearTimeout(minuterie);
+  sessionActive = undefined;
+  if (projetAttendu !== undefined) {
+    masquerJournal(projetAttendu, candidates.length ? 'Choisissez une session.' : 'En attente de la nouvelle session…');
+    afficherConnexion('loading', 'Actualisation des sessions…', true);
+  } else {
     masquerJournal(modeAuthentifie ? 'Sessions OXX' : 'Sessions du banc',
       'Aucune session disponible dans' + (modeAuthentifie ? ' votre compte.' : ' le banc.'));
     afficherConnexion('online', 'Connecté');
@@ -196,6 +208,7 @@ async function authentifier(action, corps = {}) {
       return;
     }
     if (reponse.status === 403 && (await reponse.json()).verdict === 'aucun_projet') {
+      arreterRepriseCatalogue();
       effacerCatalogue();
       demanderConnexion('Aucun projet autorisé', false, true);
       return;
@@ -209,7 +222,10 @@ async function authentifier(action, corps = {}) {
     if ((!accesCloudflare && (typeof jeton !== 'string' || !jeton)) || typeof identifiant !== 'string' || !identifiant) {
       throw new Error('Authentification invalide');
     }
-    if (identite !== undefined && identite !== identifiant) effacerCatalogue();
+    if (identite !== undefined && identite !== identifiant) {
+      arreterRepriseCatalogue();
+      effacerCatalogue();
+    }
     identite = identifiant;
     champIdentifiant.value = identifiant;
     const catalogue = await fetch('/sessions', {
@@ -223,7 +239,10 @@ async function authentifier(action, corps = {}) {
     if (!catalogue.ok) throw new Error('Sessions indisponibles');
     const resultat = await catalogue.json();
     autorite = { jeton, controle: new AbortController() };
-    afficherCatalogue(resultat.sessions);
+    if (repriseCatalogue) {
+      projeterCatalogue(repriseCatalogue, resultat.sessions, false);
+      void actualiserCatalogue();
+    } else afficherCatalogue(resultat.sessions);
     panneauConnexion.hidden = true;
     boutonCloudflare.hidden = true;
     boutonDeconnexion.hidden = false;
@@ -309,6 +328,7 @@ function afficherNomSession(session) {
 
 function ouvrir(session, revalidation = false) {
   if (!autorite || (!revalidation && sessionActive?.session === session)) return;
+  if (!revalidation && repriseCatalogue) repriseCatalogue.projetSelectionne = undefined;
   clearTimeout(minuterie);
   sessionActive?.controle.abort();
   sessionActive?.session.bouton.removeAttribute('aria-current');
@@ -347,6 +367,7 @@ function effacerSession(session) {
 }
 
 function effacerProjet(projetRefuse) {
+  repriseCatalogue?.sessionsRetirees.delete(projetRefuse);
   if (modeAuthentifie) {
     afficherCatalogue(listeSessions.filter((session) => session.projet !== projetRefuse));
     return;
@@ -366,11 +387,12 @@ function effacerProjet(projetRefuse) {
 
 function invaliderJeton() {
   if (modeAuthentifie) {
-    verrouillerAcces();
+    verrouillerAcces(true);
     void authentifier('renouveler');
     return;
   }
   accesExpire = true;
+  arreterRepriseCatalogue();
   autorite.controle.abort();
   autorite = undefined;
   clearTimeout(minuterie);
@@ -379,6 +401,68 @@ function invaliderJeton() {
   moteur.hidden = true;
   masquerJournal('Accès expiré', 'Rouvrez le démonstrateur pour ouvrir une nouvelle session.');
   afficherConnexion('offline', 'Accès expiré');
+}
+
+function arreterRepriseCatalogue() {
+  clearTimeout(repriseCatalogue?.minuterie);
+  repriseCatalogue = undefined;
+}
+
+function attendreSuccesseur(session) {
+  repriseCatalogue ??= { sessionsRetirees: new Map(), echecs: 0 };
+  const { sessionsRetirees } = repriseCatalogue;
+  const retirees = sessionsRetirees.get(session.projet) ?? new Set();
+  retirees.add(session.session);
+  sessionsRetirees.set(session.projet, retirees);
+  repriseCatalogue.projetSelectionne = session.projet;
+  afficherCatalogue(listeSessions.filter((candidate) => candidate !== session), session.projet, true);
+  void actualiserCatalogue();
+}
+
+function projeterCatalogue(reprise, descriptions, garderLecture) {
+  const visibles = descriptions.filter(({ projet, session }) => !reprise.sessionsRetirees.get(projet)?.has(session));
+  afficherCatalogue(visibles, reprise.projetSelectionne, garderLecture);
+  for (const { projet } of visibles) reprise.sessionsRetirees.delete(projet);
+  reprise.echecs = 0;
+  if (!reprise.sessionsRetirees.size) arreterRepriseCatalogue();
+}
+
+async function actualiserCatalogue() {
+  const reprise = repriseCatalogue;
+  const autoriteRequete = autorite;
+  if (!reprise || reprise.lecture || !autoriteRequete || document.hidden || !navigator.onLine) return;
+  clearTimeout(reprise.minuterie);
+  reprise.lecture = true;
+  try {
+    const reponse = await fetch('/sessions', {
+      headers: entetesAcces(autoriteRequete.jeton), cache: 'no-store', redirect: 'error',
+      signal: signalRequete(autoriteRequete.controle.signal),
+    });
+    if (reprise !== repriseCatalogue || autoriteRequete !== autorite) return;
+    if (reponse.status === 401) {
+      invaliderJeton();
+      return;
+    }
+    if (reponse.status === 403) {
+      verrouillerAcces();
+      effacerCatalogue();
+      demanderConnexion('Accès refusé', false, true);
+      return;
+    }
+    if (!reponse.ok) throw new Error('Sessions indisponibles');
+    const { sessions: descriptions } = await reponse.json();
+    if (reprise !== repriseCatalogue || autoriteRequete !== autorite) return;
+    projeterCatalogue(reprise, descriptions, true);
+  } catch {
+    if (reprise !== repriseCatalogue || autoriteRequete !== autorite) return;
+    reprise.echecs++;
+    if (!sessionActive) afficherConnexion('offline', navigator.onLine ? 'Sessions indisponibles' : 'Hors ligne', true);
+  } finally {
+    reprise.lecture = false;
+    if (reprise === repriseCatalogue && autoriteRequete === autorite && !document.hidden && navigator.onLine) {
+      reprise.minuterie = setTimeout(() => void actualiserCatalogue(), 1000 * 2 ** Math.min(reprise.echecs, 4));
+    }
+  }
 }
 
 function verifierAutorisation(reponse, autoriteRequete, session, versionAcces) {
@@ -424,6 +508,15 @@ async function lire(contexte) {
     }
     if (!reponse.ok) {
       if (reponse.status < 500) delai = undefined;
+      if (reponse.status === 404) {
+        const { verdict } = await reponse.json();
+        if (contexte !== sessionActive || controle.signal.aborted || autoriteRequete !== autorite ||
+            versionAcces !== session.versionAcces) return;
+        if (verdict === 'session_inconnue') {
+          attendreSuccesseur(session);
+          return;
+        }
+      }
       throw new Error('Journal indisponible');
     }
     const resultat = await reponse.json();
@@ -847,6 +940,7 @@ async function confirmer(contexte, ligne, epoqueDemande, choix) {
 
 function suspendreAffichage() {
   clearTimeout(minuterie);
+  clearTimeout(repriseCatalogue?.minuterie);
   if (sessionActive) {
     sessionActive.controle.abort();
     sessionActive.connecte = false;
@@ -869,6 +963,7 @@ function synchroniser() {
 function revalider() {
   if (autorite) {
     if (sessionActive) ouvrir(sessionActive.session, true);
+    void actualiserCatalogue();
   } else if (deconnexionEnAttente) {
     if (navigator.onLine) void deconnecter();
   } else if (modeAuthentifie) {
