@@ -227,6 +227,8 @@ La copie CPU recompilée de b13083 expose ce motif dans Responses, avec le texte
 
 Le relais de copie peut maintenant exiger ce motif avec `preuveBudgetLabo.exigerMotifNatif: true`. La preuve stricte distingue une issue observée avec certitude d’une fin complète attestable. Les trois séries sur le moteur recompilé donnent douze preuves strictes, avec le texte et les identifiants de réponse concordants. Les arrêts EOS et au mot sont attestables après recoupement de la réponse. Les limites de génération et de contexte restent partielles. Les séries passent en 0,24 à 0,32 s, et la suite du fork en 6,21 s pour 175 tests réussis. L’activation de cette option reste réservée au relais de laboratoire.
 
+Le moteur CPU recompilé, le relais strict et le vrai app-server 0.174 réussissent ensemble huit tours en quatre passages. Chaque passage retrouve dans le même fil le texte complet à 13/48 et le texte partiel à 48/48, avec un tour marqué `failed` dans le second cas. Le même identifiant client est utilisé pour les deux tours. Les identifiants de tour et de réponse native restent distincts. La relecture ne relance aucun calcul. Le prochain contrôle doit porter ce classement dans le journal Codoxx et le retrouver après redémarrage du pont. [Recette intégrée et passation](https://github.com/aurelienarenas/veille-ia-locale/blob/6fb46c0e7eb31d9819adcd71957f32cf910136e0/recherches/corex-agent-qualite/codex-oxx/README.md#moteur-natif-relais-et-app-server-dans-le-m%C3%AAme-passage)
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
