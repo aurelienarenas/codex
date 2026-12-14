@@ -79,12 +79,17 @@ export async function demarrerPontLoopback({
   envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
   authentification, origineHttps, accesCloudflare, moteur,
   attesterFinalesLocales = false, preuveFinaleDurable = false, port = 0, sondeDisponibilite,
+  lireLiaisonFilsLabo,
 } = {}) {
   if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
   if (sondeDisponibilite !== undefined && typeof sondeDisponibilite !== 'function') {
     throw new TypeError('Sonde de disponibilité invalide.');
   }
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new TypeError('Port du pont invalide.');
+  if (lireLiaisonFilsLabo !== undefined &&
+      (typeof lireLiaisonFilsLabo !== 'function' || port !== 0 || origineHttps !== undefined)) {
+    throw new TypeError('La liaison des fils exige un pont de laboratoire local sur un port éphémère.');
+  }
   const externe = origineHttps && new URL(origineHttps);
   if (externe && (!authentification || externe.protocol !== 'https:' || externe.origin !== origineHttps)) {
     throw new TypeError('Origine HTTPS authentifiée requise.');
@@ -97,6 +102,12 @@ export async function demarrerPontLoopback({
   const droits = new Map();
   const sessions = new Map();
   let fermeture;
+
+  function filVisible(projet, session, lire = lireLiaisonFilsLabo) {
+    if (!lire) return true;
+    const liaison = lire(projet);
+    return liaison?.etat === 'actif' && liaison.projet === projet && liaison.fil === session;
+  }
 
   function autoriser({ jeton, projet, dureeMs, expiration }) {
     if (fermeture) throw new Error('Pont fermé.');
@@ -262,8 +273,11 @@ export async function demarrerPontLoopback({
       if (publique && !compte?.projets.size) return refuser(reponse, 403, 'aucun_projet');
       const projets = projetsCourants();
       if (!projets) return refuser(reponse, 401, 'authentification_requise');
+      const liaisons = lireLiaisonFilsLabo && new Map([...projets.keys()].map((projet) =>
+        [projet, lireLiaisonFilsLabo(projet)]));
+      const lireLiaisonListe = liaisons?.get.bind(liaisons);
       const visibles = [...sessions.values()]
-        .filter(({ projet }) => projets.has(projet))
+        .filter(({ projet, session }) => projets.has(projet) && filVisible(projet, session, lireLiaisonListe))
         .map(({ projet, session, titre }) => ({ projet, session, titre: titre ?? session }));
       return terminer(reponse, 200, { sessions: visibles });
     }
@@ -287,7 +301,7 @@ export async function demarrerPontLoopback({
     const cle = cleSession(projet, session);
     if (lecture) {
       const active = sessions.get(cle);
-      if (!active) return refuser(reponse, 404, 'session_inconnue');
+      if (!active || !filVisible(projet, session)) return refuser(reponse, 404, 'session_inconnue');
       const apres = parametres.get('apres');
       const position = /^\d+$/.test(apres ?? '') ? Number(apres) : undefined;
       return terminer(reponse, 200, active.journal.lire({ session, epoque: parametres.get('epoque'), apres: position }));
@@ -304,10 +318,10 @@ export async function demarrerPontLoopback({
       return refuser(reponse, 409, 'autorisation_modifiee');
     }
     const active = sessions.get(cle);
-    if (!active) return refuser(reponse, 404, 'session_inconnue');
+    if (!active || !filVisible(projet, session)) return refuser(reponse, 404, 'session_inconnue');
     if (publique && active !== sessionAvantCorps) return refuser(reponse, 409, 'epoque_invalide');
     const autorise = () => (!publique || (!fermeture && identite.expiration > Date.now())) &&
-      projetsCourants()?.get(projet) === autorisation && sessions.get(cle) === active;
+      projetsCourants()?.get(projet) === autorisation && sessions.get(cle) === active && filVisible(projet, session);
     const { epoque, tour, id, choix, texte, clientId } = corps;
     if (typeof epoque !== 'string') return refuser(reponse, 400, 'corps_invalide');
     if (demarrage || interruption) {

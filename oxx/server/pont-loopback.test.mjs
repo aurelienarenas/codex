@@ -46,6 +46,45 @@ function verifier({ statut, corps }, statutAttendu, verdictAttendu) {
   assert.deepEqual(corps, { verdict: verdictAttendu });
 }
 
+test('la liaison durable filtre une session chargée et interdit toutes ses routes pendant la suspension', async (t) => {
+  const successeur = { ...a, session: 'session-reconstruite', epoque: 'app-2' };
+  const liaisons = new Map([a, b].map(({ projet, session }) => [projet, { projet, etat: 'actif', fil: session }]));
+  const lectures = new Map();
+  const lireLiaisonFilsLabo = (projet) => {
+    lectures.set(projet, (lectures.get(projet) ?? 0) + 1);
+    return liaisons.get(projet);
+  };
+  await assert.rejects(demarrerPontLoopback({ envoyer: assert.fail, port: 18504, lireLiaisonFilsLabo }),
+    /port éphémère/u);
+  const pont = await demarrerPontLoopback({ envoyer: assert.fail, lireLiaisonFilsLabo,
+    tours: { demarrer: assert.fail, interrompre: assert.fail } });
+  t.after(() => pont.fermer());
+  for (const session of [a, b, successeur]) {
+    demander(pont.ouvrirSession(session), session);
+    pont.autoriser({ jeton: jetonA, projet: session.projet });
+  }
+  const navigateur = client(pont.url, jetonA);
+  const lister = async () => (await navigateur.appeler('/sessions', a)).corps.sessions.map(({ session }) => session);
+  assert.deepEqual(await lister(), [a.session, b.session]);
+  assert.equal(lectures.get(a.projet), 1);
+  assert.equal((await navigateur.lire(a)).statut, 200);
+  verifier(await navigateur.lire(successeur), 404, 'session_inconnue');
+  liaisons.set(a.projet, { projet: a.projet, etat: 'suspendu', fil: null });
+  assert.deepEqual(await lister(), [b.session]);
+  const poster = (route, corps) => navigateur.appeler(route, a, { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ epoque: a.epoque, ...corps }) });
+  for (const resultat of await Promise.all([
+    navigateur.lire(a, { epoque: a.epoque, apres: 0 }),
+    navigateur.repondre(a, confirmation),
+    poster('/tour/demarrer', { texte: 'Tour synthétique', clientId: '00000000-0000-4000-8000-000000000001' }),
+    poster('/tour/interrompre', { tour: confirmation.tour }),
+  ])) verifier(resultat, 404, 'session_inconnue');
+  liaisons.set(a.projet, { projet: a.projet, etat: 'actif', fil: successeur.session });
+  assert.deepEqual(await lister(), [b.session, successeur.session]);
+  assert.equal((await navigateur.lire(successeur)).statut, 200);
+  verifier(await navigateur.lire(a), 404, 'session_inconnue');
+});
+
 test('deux clients HTTP sont isolés par projet et une révocation invalide une lecture antérieure', async (t) => {
   const envois = [];
   const pont = await demarrerPontLoopback({ envoyer: (...args) => envois.push(args) });
