@@ -209,6 +209,8 @@ Les essais de copie couvrent les 14 cas CLI, la déconnexion en HTTPS de test da
 3. **Recette terrain.** Retrouver le même fil via la CLI, Windows, le navigateur PC et le téléphone réel avec le compte autorisé. Vérifier la résolution commune d’une confirmation, le refus d’un accès hors périmètre et la finale Qwen4 attestée après un appel d’outil.
 4. **Transfert ou retour.** Transférer après validation opérateur et terrain. Si une vérification échoue pendant le transfert, suivre le retour documenté.
 
+En copie CPU, le banc MCP récupère l’écho de l’outil stdio sous le bon identifiant, puis transmet à l’app-server le texte du b13083 à l’identique. Trois essais autorisés et trois refus passent. Le moteur déclare `completed` au plafond de 24 jetons dans les trois essais autorisés. Le banc consigne le plafond et n’atteste aucune de ces finales. Le prochain essai compare un tour qui se termine avant le plafond et un tour plafonné dans le journal Codoxx. [Banc et limites](https://github.com/aurelienarenas/veille-ia-locale/blob/62469c8963e1037121b218cc9a3ee4c73a25cae8/recherches/corex-agent-qualite/codex-oxx/README.md#cycle-de-vie-mcp-stdio-sur-windows)
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
