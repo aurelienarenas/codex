@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Demarrer', 'Observer', 'Nettoyer')][string]$Operation,
+    [Parameter(Mandatory)][ValidateSet('Demarrer', 'Observer', 'ImmobiliserAppServer', 'Nettoyer')][string]$Operation,
     [Parameter(Mandatory)][string]$Dossier,
     [Parameter(Mandatory)][guid]$Identifiant,
     [string]$Node,
@@ -23,6 +23,8 @@ if ($labo.Name -cnotmatch '^oxx-compatibilite-[a-zA-Z0-9]+$' -or
 $nom = 'OXX Labo Backend ' + $Identifiant.ToString('N')
 $script = Join-Path $PSScriptRoot 'eprouver-relance-backend.mjs'
 $configuration = Join-Path $labo.FullName 'planificateur.json'
+$appServeurImmobilise = Join-Path $labo.FullName 'app-server-immobilise.json'
+$appServeurLance = Join-Path $labo.FullName 'app-server-lance.json'
 
 switch ($Operation) {
     Demarrer {
@@ -50,7 +52,8 @@ switch ($Operation) {
         $backendPresent = $false
         $creationBackend = $null
         $controleurPresent = $false
-        $appServerAbsent = $AppServer -gt 0 -and $null -eq (Get-CimInstance Win32_Process -Filter "ProcessId = $AppServer")
+        $appServeurObserve = if ($AppServer -gt 0) { Get-CimInstance Win32_Process -Filter "ProcessId = $AppServer" }
+        $appServerAbsent = $AppServer -gt 0 -and $null -eq $appServeurObserve
         if ($Port -ge 49152 -and $Controleur -gt 0) {
             $ecoute = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object LocalPort -eq $Port)
             $processus = Get-CimInstance Win32_Process -Filter "ProcessId = $Backend"
@@ -71,9 +74,68 @@ switch ($Operation) {
             creationBackend = $creationBackend
             controleurPresent = $controleurPresent
             appServerAbsent = $appServerAbsent
+            appServerFilsVivant = $null -ne $appServeurObserve -and $appServeurObserve.ParentProcessId -eq $Backend -and
+                $appServeurObserve.Name -ieq 'codex.exe'
         } | ConvertTo-Json -Compress
     }
+    ImmobiliserAppServer {
+        $null = Get-ScheduledTask -TaskName $nom -TaskPath '\'
+        $serveur = Get-CimInstance Win32_Process -Filter "ProcessId = $AppServer"
+        $moteur = Get-CimInstance Win32_Process -Filter "ProcessId = $Backend"
+        $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $Controleur"
+        if ($AppServer -le 0 -or $serveur.ParentProcessId -ne $Backend -or
+            $serveur.Name -ine 'codex.exe' -or $serveur.CommandLine -notmatch '\bapp-server\s+--listen\s+stdio://' -or
+            $moteur.ParentProcessId -ne $Controleur -or $moteur.CommandLine -notmatch '--labo-authentifie\b' -or
+            $moteur.CommandLine -notmatch [regex]::Escape($labo.FullName) -or
+            $parent.CommandLine -notmatch [regex]::Escape($configuration)) {
+            throw 'Filiation de laboratoire non attestée.'
+        }
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class OxxSuspensionLabo {
+    [DllImport("ntdll.dll")]
+    public static extern int NtSuspendProcess(IntPtr process);
+}
+'@
+        $processus = [Diagnostics.Process]::GetProcessById($AppServer)
+        try {
+            $creation = $processus.StartTime.ToUniversalTime().ToFileTimeUtc().ToString()
+            @{ pid = $AppServer; creation = $creation; backend = $Backend } | ConvertTo-Json -Compress |
+                Set-Content -LiteralPath $appServeurImmobilise -Encoding utf8NoBOM
+            if ([OxxSuspensionLabo]::NtSuspendProcess($processus.Handle) -ne 0) {
+                throw 'Suspension du descendant de laboratoire impossible.'
+            }
+        } finally { $processus.Dispose() }
+    }
     Nettoyer {
+        $constat = if (Test-Path -LiteralPath $appServeurImmobilise) { $appServeurImmobilise }
+            elseif (Test-Path -LiteralPath $appServeurLance) { $appServeurLance }
+        if ($constat) {
+            $preuve = Get-Content -LiteralPath $constat -Raw | ConvertFrom-Json
+            $processus = Get-Process -Id ([int]$preuve.pid) -ErrorAction SilentlyContinue
+            if ($processus) {
+                try {
+                    $debutReel = [DateTimeOffset]$processus.StartTime
+                    $creationConfirmee = if ($preuve.creation) {
+                        $debutReel.UtcDateTime.ToFileTimeUtc().ToString() -ceq $preuve.creation
+                    } else {
+                        $millisecondes = $debutReel.ToUnixTimeMilliseconds()
+                        $millisecondes -ge $preuve.debut -and $millisecondes -le $preuve.fin
+                    }
+                    if ($processus.ProcessName -ieq 'codex' -and !$processus.HasExited -and
+                        $creationConfirmee) {
+                        $serveur = Get-CimInstance Win32_Process -Filter ('ProcessId = ' + [int]$preuve.pid)
+                        if ($serveur.ParentProcessId -ne $preuve.backend -or
+                            $serveur.CommandLine -notmatch '\bapp-server\s+--listen\s+stdio://') {
+                            throw 'La filiation du processus à nettoyer ne correspond pas au témoin.'
+                        }
+                        $processus.Kill()
+                        if (!$processus.WaitForExit(5000)) { throw 'Le descendant immobilisé reste vivant.' }
+                    }
+                } finally { $processus.Dispose() }
+            }
+        }
         if ($Superviser) {
             $delai = [Diagnostics.Stopwatch]::StartNew()
             while ($delai.Elapsed.TotalSeconds -lt 10 -and

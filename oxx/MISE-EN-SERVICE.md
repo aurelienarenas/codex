@@ -97,7 +97,7 @@ Le témoin sans backend échoue à lancer son action car son répertoire de trav
 
 Le parcours supervisé de copie démarre une seule tâche. Le même contrôleur attend la sortie de l’ancien backend, vérifie la disparition de l’app-server observé avant la panne, la libération du port et l’état cohérent du profil déverrouillé. Il relance un seul backend après le code 42 injecté. Le compte se reconnecte, retrouve le fil et son empreinte finale, et le fournisseur simulé compte une seule génération sur l’ensemble du cycle. L’arrêt volontaire rend le code 0 et ne déclenche aucune relance. Le passage complet dure 28,48 s sous les sondes Windows. Une seconde sortie 42 épuise le budget dans un passage de 32,54 s, après une seule relance et sans troisième enfant.
 
-Le troisième passage ouvre un vrai tour de copie et conserve une intention non terminale jusque dans la reprise. La sortie de l’app-server et le profil libre sont observés. Le registre conserve une intention, un travail et une exclusivité. Le superviseur rend `etat_incoherent` et garde le nombre de relances à zéro, en 14,15 s. Le test de classification refuse également une sortie d’app-server non prouvée alors que le registre paraît cohérent. Les tâches et les processus de copie sont retirés. Les pannes sont injectées après l’ordre d’arrêt ou après mise en place d’un tour volontairement inachevé. La qualification d’une coupure brutale avec descendant survivant et l’intégration au lanceur de service restent ouvertes.
+Le troisième passage ouvre un vrai tour de copie et conserve une intention non terminale jusque dans la reprise. La sortie de l’app-server et le profil libre sont observés. Le registre conserve une intention, un travail et une exclusivité. Le superviseur rend `etat_incoherent` et garde le nombre de relances à zéro, en 14,15 s. Le test de classification refuse également une sortie d’app-server non prouvée alors que le registre paraît cohérent. Les tâches et les processus de copie sont retirés. Les pannes sont injectées après l’ordre d’arrêt ou après mise en place d’un tour volontairement inachevé.
 
 Le reçu de remplacement associe un nouvel identifiant d’action à l’heure de création du backend relevée par Windows, à sa filiation et à son écoute. La preuve reste valable si Windows réattribue le même numéro de port après libération. Le budget d’une relance appartient à l’exécution du superviseur en copie. Sa conservation après perte du contrôleur reste à éprouver avant l’intégration au service. [Revue indépendante de la reprise](https://github.com/aurelienarenas/veille-ia-locale/blob/ff1a1ff42c1f0ae386f0d1ee786fb3cb339954d0/recherches/corex-agent-qualite/avis-chatgpt/2026-12-14-65cbdc3-revue-relance-admission-memoire.md#p0--disponibilité-et-reprise-après-défaillance)
 
@@ -105,6 +105,21 @@ Le reçu de remplacement associe un nouvel identifiant d’action à l’heure d
 node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-supervisee
 node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-supervisee-budget
 node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-supervisee-fermee
+```
+
+Le parcours `--relance-supervisee-crash` force la sortie du backend de copie en laissant son app-server réel vivant. Le banc détache et immobilise explicitement ce seul descendant pour rendre l’observation reproductible. Il vérifie la libération de l’ancien port, la survie du descendant à deux relevés, le verrou du profil et les preuves du journal. Un seul backend a démarré et la relance reste bloquée. Le premier passage complet aboutit en 15,92 s et la relecture indépendante en 17,47 s. Les processus et la tâche de laboratoire sont ensuite nettoyés.
+
+Le budget du superviseur est inscrit dans SQLite avant le lancement de l’enfant de remplacement. Une seconde instance de la même campagne relit le budget consommé et sort avec le code 44. Aucun troisième backend ni nouvelle génération ne part et le journal reste identique. Ce contrôle passe en 24,79 s. Il porte sur une nouvelle instance rouverte après le passage. La coupure du contrôleur pendant la consommation et l’intégration au lanceur de production restent à qualifier.
+
+```powershell
+node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-supervisee-crash
+node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-supervisee-budget
+```
+
+Le parcours `--migration-fermee` garde la même phase réservée du backend historique `54a85d5` au candidat puis au retour. Pour les trois étapes, il vérifie le journal authentifié et son empreinte en parallèle d’un nouveau tour refusé 409 avant inscription. Le simulateur ne reçoit que la génération initiale. La relecture aboutit en 2,36 s et vérifie que le profil est cohérent avec le registre resté réservé. Le contrôle utilise une fermeture de laboratoire via SQLite. La révision active réelle et son raccordement au registre restent à confirmer par l’opérateur avant d’appliquer la fermeture.
+
+```powershell
+node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --migration-fermee
 ```
 
 Le contrôle local ci-dessous ouvre les deux bases SQLite en lecture seule. Il vérifie que les traces désignées par le manifeste résident dans le profil canonique et rapporte les intentions, travaux, exclusivités et associations encore ouverts. Il indique aussi la présence du verrou de profil. Les chemins des traces, les identifiants, les textes et les clés ne figurent pas dans sa sortie. Le verdict `coherent` décrit cet instantané. Le contrôle de sortie des processus, la fermeture effective des départs et la lecture du même journal sous le compte authentifié se vérifient séparément.
@@ -187,6 +202,8 @@ Le parcours natif avec deux demandes concurrentes valide la normalisation des qu
 Le relais de mémoire du banc reçoit sept POST natifs de Codex 0.174.0. Il bloque trois demandes de fil périmées avant envoi et transmet les quatre autres à l’identique au fournisseur simulé. Le cycle MCP stdio passe 2/2 fois sur chacun des binaires Windows 0.174.0 et 0.177.4 dans une session de laboratoire. [Mémoire et validation native OXX](https://github.com/aurelienarenas/veille-ia-locale/commit/7557ce11f1d7742a014cfb884100e4e1bb0eb25e)
 
 Le parcours suivant garde le même fil actif pour contrôler uniquement l’effet d’un retrait du droit du compte. Le vrai pont OXX fournit sa décision au relais de copie. Sur quatre POST natifs, deux décisions de compte retirées sont bloquées avant envoi, y compris si un nouveau jeton a déjà été émis pour le compte réattribué. Le fournisseur reçoit les deux corps autorisés, qui contiennent uniquement le contexte commun. [Contrôle du droit de compte à l’envoi](https://github.com/aurelienarenas/veille-ia-locale/commit/c348005f6c4e84da218293d1868def2dad211c80)
+
+Quand l’exception intervient après l’enfilement, le fournisseur simulé peut recevoir tout le corps alors que le relais répond `envoi_incertain`. La même référence demeure incertaine après réouverture de SQLite et refuse le rejeu. Une preuve aval exacte doit être rapprochée pour attester la remise. [Épreuve de l’accusé perdu](https://github.com/aurelienarenas/veille-ia-locale/commit/0dc7fbdf7e758cb2ed953f9a39a98c67f0c9a10c)
 
 ## Moteur et permissions
 

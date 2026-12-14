@@ -16,16 +16,18 @@ import { ouvrirRelanceBackend } from './eprouver-relance-backend.mjs';
 import { examinerEtatReprise } from './verifier-etat-reprise.mjs';
 
 const [binaire, option, ...extra] = process.argv.slice(2);
-const repriseFermee = option === '--reprise-fermee';
+const migrationFermee = option === '--migration-fermee';
+const repriseFermee = option === '--reprise-fermee' || migrationFermee;
 const epuiserBudget = option === '--relance-supervisee-budget';
 const conserverIntention = option === '--relance-supervisee-fermee';
-const repriseSupervisee = option === '--relance-supervisee' || epuiserBudget || conserverIntention;
+const crashBackend = option === '--relance-supervisee-crash';
+const repriseSupervisee = option === '--relance-supervisee' || epuiserBudget || conserverIntention || crashBackend;
 const reprisePlanifiee = option === '--relance-planifiee' || repriseSupervisee;
 assert.ok(isAbsolute(binaire ?? '') && !extra.length &&
-  (reprisePlanifiee || [undefined, '--migration', '--transfert-passerelle', '--reprise-fermee'].includes(option)),
+  (reprisePlanifiee || repriseFermee || [undefined, '--migration', '--transfert-passerelle'].includes(option)),
   'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX ' +
-    '[--migration|--transfert-passerelle|--reprise-fermee|--relance-planifiee|' +
-    '--relance-supervisee|--relance-supervisee-budget|--relance-supervisee-fermee]');
+    '[--migration|--migration-fermee|--transfert-passerelle|--reprise-fermee|--relance-planifiee|' +
+    '--relance-supervisee|--relance-supervisee-budget|--relance-supervisee-fermee|--relance-supervisee-crash]');
 
 const hote = '127.0.0.1';
 const portService = 8507;
@@ -261,12 +263,13 @@ controle.on('line', (ligne) => {
 
 const debut = performance.now();
 let bilan;
+let erreurCampagne;
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, interrompre);
 campagne: try {
   const version = execFileSync(binaire, ['--version'], { cwd: dossier, env: envSysteme, encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 5000 }).trim();
   assert.equal(version, 'codex-cli 0.174.0');
-  const historiqueDemo = option === '--migration' ? await extraireBackendHistorique() : undefined;
+  const historiqueDemo = option === '--migration' || migrationFermee ? await extraireBackendHistorique() : undefined;
   const verifierEtatInitial = () => historiqueDemo ? verifierEtat(503, 'inconnu', false) : verifierEtat(200, 'pret', true);
   await mkdir(etat);
   const db = new DatabaseSync(registre);
@@ -284,7 +287,7 @@ campagne: try {
 
   if (reprisePlanifiee) {
     planification = await ouvrirRelanceBackend({ dossier, demo, binaire, env,
-      signal: interruption.signal, superviser: repriseSupervisee });
+      signal: interruption.signal, superviser: repriseSupervisee, retenirAppServer: crashBackend });
   }
 
   passerelle.listen(0, hote);
@@ -378,8 +381,9 @@ campagne: try {
     return { acces, epoque: journal.epoque };
   }
 
-  async function verifierFermeture(acces, epoque) {
-    await verifierEtat(503, 'indisponible', true);
+  async function verifierFermeture(acces, epoque, estHistorique = false) {
+    if (estHistorique) await verifierEtat(503, 'inconnu', false);
+    else await verifierEtat(503, 'indisponible', true);
     const lecture = await lireJournal(cible, acces);
     assert.equal(lecture.epoque, epoque);
     assert.deepEqual(selectionnerHistorique(lecture), historique);
@@ -389,11 +393,14 @@ campagne: try {
     assert.equal(depart.statut, 409);
     assert.deepEqual(depart.corps, { verdict: 'corex_occupe' });
     assert.deepEqual(lirePreuves(), preuves);
+    const etat = examinerEtatReprise(dossier);
+    assert.equal(etat.verdict, 'coherent');
+    assert.equal(etat.registre.phase, 'reservee');
   }
 
   if (repriseFermee) {
     basculerAdmissionTemoin('ouverte', 'reservee');
-    await verifierFermeture(accesAvant, avant.epoque);
+    await verifierFermeture(accesAvant, avant.epoque, migrationFermee);
   }
 
   if (conserverIntention) {
@@ -418,6 +425,17 @@ campagne: try {
     break campagne;
   }
 
+  if (crashBackend) {
+    const crash = await planification.crasher();
+    portBackend = undefined;
+    assert.deepEqual(lirePreuves(), preuves);
+    assert.equal((await readdir(dossier)).filter((nom) => nom.startsWith('web-codex-cpu-')).length, 1);
+    await verifierEtat(503, 'inconnu', false);
+    bilan = { version, superviseur: planification.bilan(), crash, empreinteFinaleConservee: true,
+      intentionsConservees: preuves.length, dureeMs: mesurer(debut) };
+    break campagne;
+  }
+
   const arret = performance.now();
   const etatEntreProcessus = await arreterBackend(reprisePlanifiee);
   const arretMs = mesurer(arret);
@@ -437,9 +455,11 @@ campagne: try {
   const compteEtJournalMs = mesurer(reprise);
   if (repriseFermee) {
     await verifierFermeture(apres.acces, apres.epoque);
-    basculerAdmissionTemoin('reservee', 'ouverte');
-    await verifierEtat(200, 'pret', true);
-    assert.deepEqual(selectionnerHistorique(await lireJournal(cible, apres.acces)), historique);
+    if (!migrationFermee) {
+      basculerAdmissionTemoin('reservee', 'ouverte');
+      await verifierEtat(200, 'pret', true);
+      assert.deepEqual(selectionnerHistorique(await lireJournal(cible, apres.acces)), historique);
+    }
   }
 
   let retourHistorique;
@@ -450,11 +470,13 @@ campagne: try {
     await demarrerBackend(historiqueDemo);
     await verifierEtatInitial();
     const disponibiliteMs = mesurer(retour);
-    await verifierContinuite(apres.acces, apres.epoque);
+    const journalRetour = await verifierContinuite(apres.acces, apres.epoque);
+    if (migrationFermee) await verifierFermeture(journalRetour.acces, journalRetour.epoque, true);
     retourHistorique = { health: 503, disponibiliteBackend: 404, disponibiliteMs, compteEtJournalMs: mesurer(retour) };
   }
 
   await arreterBackend(epuiserBudget);
+  const budgetDurable = epuiserBudget ? await planification.verifierBudgetDurable() : undefined;
   const artefacts = (await readdir(dossier)).filter((nom) => nom.startsWith('web-codex-cpu-'));
   assert.equal(artefacts.length, historiqueDemo ? 3 : 2);
   const mesures = await Promise.all(artefacts.map(async (nom) =>
@@ -466,13 +488,19 @@ campagne: try {
   }
   bilan = { version, ...(historiqueDemo && { revisionHistorique, disponibiliteBackendHistorique: 404, retourHistorique }),
     ...(planification && (repriseSupervisee ? { superviseur: planification.bilan() } : { planificateur: planification.bilan() })),
-    disponibilite: repriseFermee ? [200, 503, 503, 503, 200] : [historiqueDemo ? 503 : 200, 503, 200],
-    ...(repriseFermee && { maintenance: { lecturesAuthentifiees: 2, refusAvantAdmission: 2, requetesAjoutees: 0 } }),
-    disponibiliteBackend: 'pret', compteReauthentifie: true,
+    ...(budgetDurable && { budgetDurable }),
+    disponibilite: migrationFermee ? [503, 503, 503] : repriseFermee ? [200, 503, 503, 503, 200]
+      : [historiqueDemo ? 503 : 200, 503, 200],
+    ...(repriseFermee && { maintenance: { lecturesAuthentifiees: migrationFermee ? 3 : 2,
+      refusAvantAdmission: migrationFermee ? 3 : 2, requetesAjoutees: 0 } }),
+    disponibiliteBackend: migrationFermee ? 'indisponible' : 'pret', compteReauthentifie: true,
     memeSession: true, journalAtteste: true, empreinteFinaleConservee: true, entreesJournal: historique.length,
     requetesSimulateur: 1, etatArrete,
     refus: { anonyme: 401, horsProjet: 403, ancienJeton: 401, ancienCookie: 401, ancienneEpoque: 409, doublon: 409 },
     demarrageMs, arretMs, repriseMs, compteEtJournalMs, dureeMs: mesurer(debut) };
+} catch (erreur) {
+  erreurCampagne = erreur;
+  throw erreur;
 } finally {
   try {
     if (planification) await planification.nettoyer();
@@ -487,7 +515,11 @@ campagne: try {
     }
     assert.match(relative(parent, await realpath(dossier)), /^oxx-compatibilite-[a-zA-Z0-9]+$/u);
     assert.ok(dossier.startsWith(parent + sep));
-    await rm(dossier, { recursive: true, force: true, maxRetries: 3 });
+    try { await rm(dossier, { recursive: true, force: true, maxRetries: 3 }); }
+    catch (erreur) {
+      if (erreurCampagne) throw new AggregateError([erreurCampagne, erreur], 'Échec du banc et du nettoyage temporaire.');
+      throw erreur;
+    }
     for (const signal of ['SIGINT', 'SIGTERM']) process.off(signal, interrompre);
   }
 }
