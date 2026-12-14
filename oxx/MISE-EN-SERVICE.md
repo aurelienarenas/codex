@@ -53,6 +53,8 @@ La répétition `-Transfert` utilise le même port de laboratoire pour un lancem
 
 Cette durée locale inclut les contrôles du banc. Elle donne un repère pour choisir la fenêtre de transfert. La passerelle actuelle ferme son écoute avant que la suivante puisse la reprendre. Le terminal encore ouvert peut exécuter une révision du contrôleur antérieure au correctif d’arrêt. Avant activation sur 18504, vérifier le propriétaire, le même fil via HTTPS avec les droits du compte, puis la sortie de l’ancien processus et la libération de l’écoute. Une fois la tâche démarrée, répéter la lecture authentifiée et le renouvellement des droits. En retour arrière, empêcher d’abord les relances de la tâche et vérifier la sortie de son propre processus avant de relancer la version précédente.
 
+Le relevé direct du backend actif sur 8507 le 14 décembre rend HTTP 404 `route_inconnue` pour `/disponibilite`. La passerelle candidate conclut donc `inconnu`, alors que la passerelle interactive sur 18504 répond encore `pret`. Les tâches désactivées correspondent au même fichier de configuration et aucun service n’a été arrêté. Le transfert requiert d’abord un backend compatible, avec reprise du journal, des intentions et des droits validée dans la fenêtre de service. La commande de contrôle locale, sans génération, est `node oxx/deploiement/passerelle.mjs health`.
+
 ## Disponibilité du service
 
 La passerelle consulte la route locale versionnée `/disponibilite`. L’app-server doit répondre en RPC et confirmer que les fils attendus sont chargés. Le moteur doit répondre au catalogue authentifié et annoncer Qwen4. Le registre d’admission est consulté sans prendre de réservation ni réconcilier un tour. La sonde n’envoie aucune génération au moteur.
