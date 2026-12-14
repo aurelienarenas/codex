@@ -12,13 +12,15 @@ import { setTimeout as attendre } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { creerPasserelle } from './passerelle.mjs';
+import { ouvrirRelanceBackend } from './eprouver-relance-backend.mjs';
 import { examinerEtatReprise } from './verifier-etat-reprise.mjs';
 
 const [binaire, option, ...extra] = process.argv.slice(2);
 const repriseFermee = option === '--reprise-fermee';
+const reprisePlanifiee = option === '--relance-planifiee';
 assert.ok(isAbsolute(binaire ?? '') && !extra.length &&
-  [undefined, '--migration', '--transfert-passerelle', '--reprise-fermee'].includes(option),
-  'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX [--migration|--transfert-passerelle|--reprise-fermee]');
+  [undefined, '--migration', '--transfert-passerelle', '--reprise-fermee', '--relance-planifiee'].includes(option),
+  'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX [--migration|--transfert-passerelle|--reprise-fermee|--relance-planifiee]');
 
 const hote = '127.0.0.1';
 const portService = 8507;
@@ -39,6 +41,7 @@ const env = { ...envSysteme, OXX_IDENTIFIANT: compte.identifiant, OXX_SECRET: co
 
 let portBackend;
 let backend;
+let planification;
 const interruption = new AbortController();
 const interrompre = () => interruption.abort(new Error('Banc interrompu.'));
 const passerelle = creerPasserelle({
@@ -68,6 +71,11 @@ async function extraireBackendHistorique() {
 }
 
 async function demarrerBackend(script = demo) {
+  if (planification) {
+    portBackend = Number(new URL(await planification.demarrer()).port);
+    assert.ok(portBackend >= 49152 && portBackend !== passerelle.address().port);
+    return;
+  }
   const lancement = spawn(process.execPath, [script, binaire, dossier, '--labo-authentifie'],
     { windowsHide: true, cwd: dossier, env });
   const fin = once(lancement, 'close');
@@ -86,7 +94,12 @@ async function demarrerBackend(script = demo) {
   portBackend = port;
 }
 
-async function arreterBackend() {
+async function arreterBackend(panne = false) {
+  if (planification) {
+    await planification.arreter(panne);
+    portBackend = undefined;
+    return;
+  }
   if (!backend) return;
   const { lancement, fin, lignes } = backend;
   const delai = setTimeout(() => lancement.kill(), 8000);
@@ -264,6 +277,10 @@ campagne: try {
     `);
   } finally { db.close(); }
 
+  if (reprisePlanifiee) {
+    planification = await ouvrirRelanceBackend({ dossier, demo, binaire, env, signal: interruption.signal });
+  }
+
   passerelle.listen(0, hote);
   await once(passerelle, 'listening');
   const ecoute = passerelle.address();
@@ -374,7 +391,7 @@ campagne: try {
   }
 
   const arret = performance.now();
-  await arreterBackend();
+  await arreterBackend(reprisePlanifiee);
   const arretMs = mesurer(arret);
   const reprise = performance.now();
   const etatArrete = examinerEtatReprise(dossier);
@@ -420,6 +437,7 @@ campagne: try {
     assert.equal(panne, undefined);
   }
   bilan = { version, ...(historiqueDemo && { revisionHistorique, disponibiliteBackendHistorique: 404, retourHistorique }),
+    ...(planification && { planificateur: planification.bilan() }),
     disponibilite: repriseFermee ? [200, 503, 503, 503, 200] : [historiqueDemo ? 503 : 200, 503, 200],
     ...(repriseFermee && { maintenance: { lecturesAuthentifiees: 2, refusAvantAdmission: 2, requetesAjoutees: 0 } }),
     disponibiliteBackend: 'pret', compteReauthentifie: true,
@@ -428,7 +446,10 @@ campagne: try {
     refus: { anonyme: 401, horsProjet: 403, ancienJeton: 401, ancienCookie: 401, ancienneEpoque: 409, doublon: 409 },
     demarrageMs, arretMs, repriseMs, compteEtJournalMs, dureeMs: mesurer(debut) };
 } finally {
-  try { await arreterBackend(); }
+  try {
+    if (planification) await planification.nettoyer();
+    else await arreterBackend();
+  }
   finally {
     if (passerelle.listening) {
       const fin = once(passerelle, 'close');
