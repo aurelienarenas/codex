@@ -232,7 +232,7 @@ export async function demarrerRelaisQwenLabo({
           return;
         }
         if (adapte) {
-          const converti = await adaptateurPatchLabo.flux(flux, selection.model);
+          const converti = await adaptateurPatchLabo.flux(flux, selection.model, demande.max_output_tokens);
           if (controleur.signal.aborted) return;
           sortie.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' }).end(converti);
           return;
