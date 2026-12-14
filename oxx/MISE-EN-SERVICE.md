@@ -49,7 +49,7 @@ Trois répétitions de la sonde ci-dessous passent, soit six démarrages, six ar
 
 Le transfert de la passerelle publique reste à exécuter dans une fenêtre où l’ancien propriétaire peut sortir proprement. Vérifier la compatibilité avec `/disponibilite` du backend 8507, puis retrouver le même fil dans le navigateur HTTPS authentifié après avoir démarré la tâche sur 18504. Si la vérification échoue, désactiver la tâche et rétablir la passerelle précédente sur le même port. La route du tunnel reste identique.
 
-Le relevé du 14 décembre confirme que les deux tâches de service sont déjà enregistrées et désactivées sous le compte courant. Chacune utilise PowerShell 7, des droits limités, un déclencheur à la connexion et trois relances. La relecture des définitions répond aux contrôles sans réenregistrement. La passerelle de production répond toujours depuis son lancement interactif sur 18504.
+Le relevé du 14 décembre confirme que les deux tâches de service sont déjà enregistrées et désactivées sous le compte courant. Chacune utilise PowerShell 7, des droits limités et un déclencheur à la connexion. Le Planificateur porte un réglage de trois reprises sur échec de lancement. La commande `-WhatIf` vérifie 2/2 actions, leur configuration et le SID attendu en 1,39 s, sans réenregistrement. La passerelle de production répond toujours depuis son lancement interactif sur 18504.
 
 La répétition `-Transfert` utilise le même port de laboratoire pour un lancement direct, la tâche du Planificateur, puis un retour au lancement direct. Une tentative de lancer la tâche avant la sortie du premier propriétaire échoue et laisse la passerelle initiale joignable. Deux parcours passent avec un premier refus HTTP conforme après 3,33 à 3,62 s depuis l’ordre de transfert et 2,27 à 2,74 s depuis l’ordre de retour. Chacun observe aussi une connexion indisponible avant le transfert et avant le retour, puis vérifie la même configuration et un nouveau propriétaire à chaque fois. Le passage complet prend 10,57 à 12,30 s.
 
@@ -151,6 +151,8 @@ Le relevé compare maintenant le propriétaire unique en boucle locale avant et 
 ## Vérification des clients
 
 Les quatre accès utilisent le même backend, le même moteur et les mêmes droits par projet. Le contrôle final se fait dans un projet de test avec un fil commun. La procédure de retour arrière désigne Pi Web et Bonsai comme secours locaux.
+
+La CLI a renouvelé une session de contrôle sur le backend actif en boucle locale le 14 décembre à 10 h 09. Les six commandes de connexion, catalogue, journal, renouvellement, journal et déconnexion passent en 0,37 s. Le même fil conserve son époque, son curseur et l’empreinte des deux entrées. Aucun tour n’est envoyé et seule la session CLI créée pour ce contrôle est déconnectée. Les traces, jetons et identifiants ne figurent pas dans le résultat publié. La lecture Windows distante et la reconnexion HTTPS du navigateur se contrôlent à part. [Parcours CLI reproductible](cli/README.md#accès-authentifié)
 
 | Accès | Parcours à vérifier |
 | --- | --- |
