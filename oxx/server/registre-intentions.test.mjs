@@ -392,9 +392,9 @@ if (process.argv[2] === '--enfant') {
     } finally { registre.fermer(); }
   });
 
-  test('la fin native et le drainage valides sont tous deux nécessaires après réouverture', async (t) => {
-    for (const premier of ['fin', 'drainage']) {
-      await t.test(premier, async (t) => {
+  test('le drainage ne libère le travail qu’après la fin native, même après réouverture', async (t) => {
+    for (const methode of ['notification', 'relecture']) {
+      await t.test(methode, async (t) => {
         const banc = await creerBancFinale(t, { admissionPartagee: true });
         const { intention, tour, thread, finale } = banc;
         const { texte: _, ...identite } = intention;
@@ -409,11 +409,10 @@ if (process.argv[2] === '--enfant') {
           assert.equal(initial.reserver(intention, { exigerDrainageLabo: true }).verdict, 'reservee');
           assert.equal(initial.attesterDepart(depart), true);
           preuve = { travail: travaux()[0].id };
-          for (const faux of [{ preuve: {} }, { tour: randomUUID() }, { generation: randomUUID() }]) {
-            assert.equal(initial.attesterDrainageLabo({ ...depart, preuve, ...faux }), false);
-          }
-          if (premier === 'fin') assert.equal(initial.attesterFin({ ...depart, statut: 'completed' }), true);
-          else assert.equal(initial.attesterDrainageLabo({ ...depart, preuve }), true);
+          assert.equal(initial.attesterDrainageLabo({ ...depart, preuve }), false);
+          if (methode === 'notification') assert.equal(initial.attesterFin({ ...depart, statut: 'completed' }), true);
+          else assert.deepEqual(initial.reconcilier({ generation: intention.generation, thread, finale }),
+            { verdict: 'reconciliee', statut: 'completed', finalePersistee: true });
         } finally { initial.fermer(); }
 
         const concurrent = banc.ouvrir();
@@ -424,21 +423,21 @@ if (process.argv[2] === '--enfant') {
           assert.equal(concurrent.lireDisponibilite().motif, 'travail_ouvert');
           assert.notEqual(concurrent.reserver(nouvelle).verdict, 'reservee');
           assert.equal(concurrent.attesterDrainageLabo({ ...depart, preuve }), false);
+          for (const faux of [{ preuve: {} }, { tour: randomUUID() }, { generation: randomUUID() }]) {
+            assert.equal(registre.attesterDrainageLabo({ ...depart, preuve, ...faux }), false);
+          }
 
           banc.lireDb((db) => db.exec(`
             CREATE TRIGGER refuser_liberation BEFORE DELETE ON travaux_ouverts BEGIN
               SELECT RAISE(ABORT, 'panne de libération simulée');
             END;
           `));
-          const clore = premier === 'fin'
-            ? () => registre.attesterDrainageLabo({ ...depart, preuve })
-            : () => registre.reconcilier({ generation: intention.generation, thread, finale });
+          const clore = () => registre.attesterDrainageLabo({ ...depart, preuve });
           assert.throws(clore, /panne de libération simulée/u);
           assert.equal(concurrent.lireDisponibilite().motif, 'travail_ouvert');
-          assert.equal(colonnes(banc)[0].phase, premier === 'fin' ? 'terminee' : 'depart_atteste');
+          assert.equal(colonnes(banc)[0].phase, 'terminee');
           banc.lireDb((db) => db.exec('DROP TRIGGER refuser_liberation'));
-          assert.deepEqual(clore(), premier === 'fin' ? true :
-            { verdict: 'reconciliee', statut: 'completed', finalePersistee: true });
+          assert.equal(clore(), true);
           assert.deepEqual(travaux(), []);
           assert.equal(registre.attesterDrainageLabo({ ...depart, preuve }), false);
           assert.equal(concurrent.reserver(nouvelle).verdict, 'reservee');

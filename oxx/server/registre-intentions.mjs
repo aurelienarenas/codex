@@ -260,11 +260,12 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
     if (!verifierPreuveDrainageLabo) return false;
     return transaction(() => {
       const ligne = lire.get(clientId);
-      if (!ligne || ligne.session !== session || ligne.generation !== generation || ligne.tour !== tour) return false;
-      // Le vérificateur de laboratoire doit lire la preuve de façon synchrone.
+      if (ligne?.phase !== 'terminee' || ligne.session !== session ||
+          ligne.generation !== generation || ligne.tour !== tour) return false;
+      // Vérifier le repos actuel après la fin native, quand le tour ne peut plus continuer.
       const valide = admission.attesterDrainage(clientId, (travail) =>
         verifierPreuveDrainageLabo({ clientId, session, generation, tour, travail }, preuve));
-      if (valide && ligne.phase === 'terminee') admission.finir(clientId);
+      if (valide) admission.finir(clientId);
       return valide;
     });
   }
