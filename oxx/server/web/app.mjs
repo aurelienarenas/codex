@@ -5,6 +5,13 @@ const connexion = document.querySelector('#connexion');
 const attente = document.querySelector('#placeholder');
 const historiqueReconstruit = document.querySelector('#historique-reconstruit');
 const journal = document.querySelector('#entries');
+const journalScroll = document.querySelector('#journal-scroll');
+const petitEcran = matchMedia('(max-width: 720px)');
+const sidebarFils = document.querySelector('#sidebar-fils');
+const navigationFils = document.querySelector('#navigation-fils');
+const voletFils = document.querySelector('#volet-fils');
+const ouvrirFils = document.querySelector('#ouvrir-fils');
+const fermerFils = document.querySelector('#fermer-fils');
 const reessayer = document.querySelector('#retry');
 const moteur = document.querySelector('#tour-moteur');
 const formulaireTour = document.querySelector('#tour-form');
@@ -64,6 +71,29 @@ let minuterie;
 let repriseCatalogue;
 const cartes = new Map();
 const listeSessions = [];
+let journalAuBas = true;
+
+function procheDuBas() {
+  return journalScroll.scrollHeight - journalScroll.scrollTop - journalScroll.clientHeight <= 48;
+}
+
+function releverPositionJournal() {
+  if (!petitEcran.matches || !journalScroll.clientHeight) return;
+  const haut = journalScroll.getBoundingClientRect().top;
+  const ancre = [...journal.children].find((ligne) => ligne.getBoundingClientRect().bottom > haut);
+  return { bas: procheDuBas(), defilement: journalScroll.scrollTop,
+    cle: ancre?.dataset.cle, decalage: ancre && ancre.getBoundingClientRect().top - haut };
+}
+
+function restaurerPositionJournal(position) {
+  if (!petitEcran.matches || !position) return;
+  const ancre = cartes.get(position.cle)?.element;
+  if (position.bas) journalScroll.scrollTop = journalScroll.scrollHeight;
+  else if (ancre) {
+    journalScroll.scrollTop += ancre.getBoundingClientRect().top - journalScroll.getBoundingClientRect().top - position.decalage;
+  } else journalScroll.scrollTop = position.defilement;
+  journalAuBas = procheDuBas();
+}
 
 function noeud(balise, texte, classe) {
   const element = document.createElement(balise);
@@ -94,6 +124,7 @@ function entetesAcces(jeton) {
 }
 
 function afficherEspace(visible) {
+  if (!visible && voletFils.open) voletFils.close();
   workspace.hidden = lienJournal.hidden = !visible;
   moteur.hidden = !visible || !modeTours;
 }
@@ -187,7 +218,10 @@ function creerSession(description) {
   const bouton = noeud('button', undefined, 'session');
   bouton.type = 'button';
   bouton.dataset.testid = 'session';
-  bouton.addEventListener('click', () => ouvrir(session));
+  bouton.addEventListener('click', () => {
+    if (voletFils.open) voletFils.close();
+    ouvrir(session);
+  });
   session.bouton = bouton;
   return session;
 }
@@ -328,6 +362,7 @@ function afficherNomSession(session) {
 
 function ouvrir(session, revalidation = false) {
   if (!autorite || (!revalidation && sessionActive?.session === session)) return;
+  if (sessionActive?.autorise) sessionActive.session.positionLecture = releverPositionJournal();
   if (!revalidation && repriseCatalogue) repriseCatalogue.projetSelectionne = undefined;
   clearTimeout(minuterie);
   sessionActive?.controle.abort();
@@ -357,6 +392,7 @@ function effacerSession(session) {
   session.selection.clear();
   session.transmissions.clear();
   session.brouillon = '';
+  session.positionLecture = undefined;
   session.tourActif = null;
   session.moteurArrete = false;
   session.actionTour = undefined;
@@ -596,6 +632,9 @@ function afficherJournal(contexte) {
     else masquerJournal('Journal de conversation', 'Vérification de l’accès au journal…');
     return;
   }
+  const positionAvant = session.positionLecture ?? releverPositionJournal();
+  let journalModifie = Boolean(session.positionLecture);
+  session.positionLecture = undefined;
   titre.textContent = session.titre || session.session;
   projet.textContent = session.projet;
   projet.hidden = false;
@@ -609,12 +648,14 @@ function afficherJournal(contexte) {
     if (!session.elements.has(cle)) {
       carte.element.remove();
       cartes.delete(cle);
+      journalModifie = true;
     }
   }
   let suivant = journal.firstElementChild;
   for (const ligne of lignes) {
     let carte = cartes.get(ligne.cle);
     if (!carte || carte.revision !== ligne.revision || carte.epoque !== session.epoque) {
+      journalModifie = true;
       const nouvelle = creerCarte(contexte, ligne);
       if (carte) {
         if (suivant === carte.element) suivant = nouvelle.element;
@@ -623,11 +664,15 @@ function afficherJournal(contexte) {
       carte = nouvelle;
       cartes.set(ligne.cle, carte);
     }
-    if (carte.element !== suivant) journal.insertBefore(carte.element, suivant);
+    if (carte.element !== suivant) {
+      journal.insertBefore(carte.element, suivant);
+      journalModifie = true;
+    }
     suivant = carte.element.nextElementSibling;
     carte.actualiser?.(contexte.connecte && !session.moteurArrete);
   }
   if (modeTours) afficherTour(contexte);
+  if (journalModifie) restaurerPositionJournal(positionAvant);
 }
 
 function masquerJournal(entete, message) {
@@ -942,6 +987,7 @@ function suspendreAffichage() {
   clearTimeout(minuterie);
   clearTimeout(repriseCatalogue?.minuterie);
   if (sessionActive) {
+    if (sessionActive.autorise) sessionActive.session.positionLecture = releverPositionJournal();
     sessionActive.controle.abort();
     sessionActive.connecte = false;
     sessionActive.autorise = false;
@@ -980,6 +1026,29 @@ formulaireConnexion.addEventListener('submit', (event) => {
   champSecret.value = '';
   void authentifier('connexion', corps);
 });
+ouvrirFils.addEventListener('click', () => {
+  if (!petitEcran.matches || voletFils.open) return;
+  voletFils.append(navigationFils);
+  voletFils.showModal();
+  ouvrirFils.setAttribute('aria-expanded', 'true');
+});
+fermerFils.addEventListener('click', () => voletFils.close());
+voletFils.addEventListener('close', () => {
+  if (voletFils.open) return;
+  sidebarFils.append(navigationFils);
+  ouvrirFils.setAttribute('aria-expanded', 'false');
+  if (petitEcran.matches && !workspace.hidden) ouvrirFils.focus({ preventScroll: true });
+});
+function actualiserEcran() {
+  journalScroll.tabIndex = petitEcran.matches ? 0 : -1;
+  if (!petitEcran.matches && voletFils.open) voletFils.close();
+}
+petitEcran.addEventListener('change', actualiserEcran);
+actualiserEcran();
+journalScroll.addEventListener('scroll', () => { journalAuBas = procheDuBas(); }, { passive: true });
+new ResizeObserver(() => {
+  if (petitEcran.matches && journalAuBas && journalScroll.clientHeight) journalScroll.scrollTop = journalScroll.scrollHeight;
+}).observe(journalScroll);
 boutonDeconnexion.addEventListener('click', () => void deconnecter());
 boutonCloudflare.addEventListener('click', () => {
   if (boutonCloudflare.dataset.changerCompte === 'true') location.assign('/cdn-cgi/access/logout');

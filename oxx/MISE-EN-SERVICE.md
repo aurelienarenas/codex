@@ -248,6 +248,12 @@ Le retrait pendant une transmission segmentée laisse au fournisseur les octets 
 
 Le banc de routage MCP vérifie sur Codex 0.174.0 un vrai appel stdio et son résultat associé au même identifiant dans le POST suivant. Avec l’outil désactivé, le même appel scripté reçoit un refus natif et ne part pas vers le processus MCP. [Routage et contrôle du refus](https://github.com/aurelienarenas/veille-ia-locale/blob/392c9c5e97c7ce826c3b1cbe22e84dd9b4bf2695/recherches/corex-agent-qualite/codex-oxx/README.md#cycle-de-vie-mcp-stdio-sur-windows)
 
+## Codoxx Web sur petit écran
+
+Sur mobile, le volet Fils réutilise la navigation et rend le focus à son bouton après fermeture. La saisie et l’action Arrêter restent hors du défilement du journal. Les nouvelles entrées suivent la fin du fil quand la lecture est déjà près du bas. Une lecture plus haut conserve son ancre. Les sorties longues défilent dans leur bloc.
+
+La copie Chromium vérifie 3/3 largeurs, 320, 360 et 412 px, avec une hauteur réduite à 410 px. Pendant l’attente d’une confirmation, la zone de saisie se termine à 404 px et les quatre boutons mesurés font au moins 44 px. La page conserve sa largeur. À 320 px avant correction, la zone de saisie se terminait à 979 px et le bouton de confirmation mesurait 33 px. Les trois contrôles prennent 9,99 s. Échap ferme le volet, rend le focus et garde le brouillon. Une remise confirmée conserve l’ordre utilisateur, confirmation, finale. L’arrêt du tour suivant s’affiche sans nouvelle finale et la lecture reste en haut du journal pendant les deux nouvelles entrées et l’arrêt. À 1 200 px, le panneau des fils reste accessible. La suite du fork passe 156/156 en 4,69 s. Cette preuve Chromium utilise une session de démonstration. La rotation et le clavier Android réels, la reconnexion HTTPS et la continuité avec les autres clients suivent dans la recette terrain.
+
 ## Moteur et permissions
 
 L’accès HTTPS à froid redirige vers Cloudflare Access. La CLI et Windows peuvent désormais recevoir un jeton d’application pour l’origine HTTPS explicitement choisie. La CLI sélectionne le parcours adapté aux droits annoncés par le serveur. Elle vérifie le compte reconnu par Access ou utilise le compte Codoxx selon le mode du service. Le client Windows garde le jeton sur la même origine et l’oublie lors de la déconnexion Access. [Authentification interactive Cloudflare](https://developers.cloudflare.com/cloudflare-one/access-controls/authenticate-agents/) · [CLI](cli/#portail-cloudflare-access) · [Windows](windows/)

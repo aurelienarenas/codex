@@ -2,7 +2,7 @@
 <html lang="fr">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light">
   <title>OXX — Journal de conversation</title>
   <link rel="icon" href="data:,">
@@ -34,12 +34,17 @@
     </form>
   </main>
   <div class="workspace" id="workspace">
-    <aside class="sidebar">
-      <nav aria-labelledby="sessions-title">
+    <aside class="sidebar" id="sidebar-fils">
+      <nav id="navigation-fils" aria-labelledby="sessions-title">
         <h2 id="sessions-title" class="eyebrow">Sessions</h2>
         <div class="sessions" id="sessions"></div>
       </nav>
     </aside>
+    <dialog class="volet-fils" id="volet-fils" aria-label="Fils de conversation">
+      <header class="volet-fils-entete">
+        <button class="fils-action" id="fermer-fils" type="button" autofocus>Fermer les fils</button>
+      </header>
+    </dialog>
     <main id="journal" tabindex="-1">
       <div class="main-content" data-testid="conversation">
         <header class="journal-header">
@@ -49,12 +54,16 @@
             <p class="session-project" id="session-project" hidden></p>
           </div>
           <p class="engine-label" id="tour-moteur" hidden>Moteur simulé</p>
+          <button class="fils-action ouvrir-fils" id="ouvrir-fils" type="button" aria-haspopup="dialog"
+            aria-controls="volet-fils" aria-expanded="false">Fils</button>
         </header>
-        <p class="placeholder" id="historique-reconstruit" data-testid="historique-reconstruit" role="status" hidden>
-          Historique restauré. L’état des confirmations antérieures est inconnu.
-        </p>
-        <p class="placeholder" id="placeholder">Chargement des sessions…</p>
-        <ol class="timeline" id="entries"></ol>
+        <div class="journal-scroll" id="journal-scroll" role="region" aria-label="Messages du fil">
+          <p class="placeholder" id="historique-reconstruit" data-testid="historique-reconstruit" role="status" hidden>
+            Historique restauré. L’état des confirmations antérieures est inconnu.
+          </p>
+          <p class="placeholder" id="placeholder">Chargement des sessions…</p>
+          <ol class="timeline" id="entries"></ol>
+        </div>
         <form class="composer" id="tour-form" data-testid="tour-form" hidden>
           <div class="composer-heading">
             <label for="tour-texte">Message</label>
