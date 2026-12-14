@@ -582,6 +582,13 @@ function sseNatif(nom, id, budget) {
     limite,
     contexte,
     mixte: { items: [{ type: 'function_call', name: 'outil', call_id: 'c1', arguments: '{}' }, messageTexte(texteFactice)] },
+    'item-valide': { items: [{ ...messageTexte(texteFactice), id: 'msg_valide-1' }] },
+    'item-raison': { items: [{ type: 'reasoning', id: 'rs_1', summary: [] }, { ...messageTexte(texteFactice), id: 'msg_valide-2' }] },
+    'item-invalide': { items: [{ ...messageTexte(texteFactice), id: 'id invalide' }] },
+    'item-numerique': { items: [{ ...messageTexte(texteFactice), id: 42 }] },
+    'item-duplique': { items: [{ type: 'reasoning', id: 'msg_dup', summary: [] }, { ...messageTexte(texteFactice), id: 'msg_dup' }] },
+    'item-mixte': { items: [{ type: 'function_call', id: 'fc_1', name: 'outil', call_id: 'c1', arguments: '{}' },
+      { ...messageTexte(texteFactice), id: 'msg_mixte' }] },
     vide: { items: [messageTexte('')] },
     blancs: { items: [messageTexte('   ')] },
     absent: { stop: undefined },
@@ -747,6 +754,104 @@ test('sans exigerMotifNatif, le chemin ancien ignore le motif natif et garde ses
     await attendre(index + 1);
     assert.deepEqual(sansDuree(preuves[index]), attendu, nom);
   }
+});
+
+const uuidTour = '019b1c2e-7a40-7cc3-8d11-2f4a5b6c7d80';
+const uuidAutre = '019b1c2e-7a40-7cc3-8d11-2f4a5b6c7d81';
+const metaTour = (fil, tour = uuidTour, racine = tour) => JSON.stringify({
+  thread_id: fil, turn_id: tour, root_turn_id: racine, extra: 'ignore',
+});
+
+test('tourId : exposé seulement pour un en-tête racine valide, deux tours distincts malgré le même requeteClientId', async (t) => {
+  const { envoyer, attendre, preuves, recus } = await ouvrirPreuve(t, { maximum: 64, exigerMotifNatif: true });
+  const entetes = (meta) => [...correlation('fil-t', 'req-commun'), ['x-codex-turn-metadata', meta]];
+  await (await envoyer('n-eos:resp_t1', entetes(metaTour('fil-t', uuidTour)))).text();
+  await (await envoyer('n-eos:resp_t2', entetes(metaTour('fil-t', uuidAutre)))).text();
+  await attendre(2);
+  const [a, b] = preuves;
+  assert.equal(a.tourId, uuidTour);
+  assert.equal(b.tourId, uuidAutre);
+  assert.equal(a.requeteClientId, 'req-commun');
+  assert.equal(b.requeteClientId, 'req-commun');
+  assert.deepEqual(sansDuree(a), {
+    ...preuveStricte('fil-t', 'req-commun', 'resp_t1', 17, 'sous_plafond', 'completed',
+      { type: 'eos', truncated: false }, true), tourId: uuidTour,
+  });
+  for (const recu of recus) assert.equal(Object.hasOwn(recu.entetes, 'x-codex-turn-metadata'), false);
+  assert.doesNotMatch(JSON.stringify(preuves), /ignore/u);
+});
+
+test('tourId : absent, invalide, mismatch, sous-agent ou multiple laissent la shape ancienne sans tourId', async (t) => {
+  const { envoyer, attendre, preuves } = await ouvrirPreuve(t, { maximum: 64, exigerMotifNatif: true });
+  const base = correlation('fil-t', 'req-t');
+  const cas = [
+    [base],
+    [[...base, ['x-codex-turn-metadata', '{pas du json']]],
+    [[...base, ['x-codex-turn-metadata', '[]']]],
+    [[...base, ['x-codex-turn-metadata', 'null']]],
+    [[...base, ['x-codex-turn-metadata', metaTour('fil-autre')]]],
+    [[...base, ['x-codex-turn-metadata', metaTour('fil-t', 'pas-un-uuid')]]],
+    [[...base, ['x-codex-turn-metadata', metaTour('fil-t', uuidTour, uuidAutre)]]],
+    [[...base, ['x-codex-turn-metadata', JSON.stringify({ thread_id: 'fil-t', turn_id: uuidTour })]]],
+    [[...base, ['x-codex-turn-metadata', metaTour('fil-t', uuidTour), ], ['x-codex-turn-metadata', metaTour('fil-t')]]],
+    [[...base, ['x-codex-turn-metadata', JSON.stringify({ thread_id: 'fil-t', turn_id: uuidTour, root_turn_id: uuidTour, pad: 'x'.repeat(5000) })]]],
+    [[['thread-id', 'fil ko'], ['x-client-request-id', 'req-t'], ['x-codex-turn-metadata', metaTour('fil ko')]]],
+  ];
+  for (const [index, [entetes]] of cas.entries()) {
+    await (await envoyer('n-eos:resp_' + index, entetes)).text();
+    await attendre(index + 1);
+    assert.equal(Object.hasOwn(preuves[index], 'tourId'), false, 'cas ' + index);
+    assert.equal(preuves[index].version, 2);
+    assert.equal(preuves[index].reponseId, 'resp_' + index);
+  }
+});
+
+test('itemIdNatif : exposé seulement pour un message unique à id permis et unique, sinon shape historique', async (t) => {
+  const { envoyer, attendre, preuves } = await ouvrirPreuve(t, { maximum: 64, exigerMotifNatif: true });
+  const cas = [
+    ['item-valide', 'msg_valide-1', true], ['item-raison', 'msg_valide-2', true],
+    ['eos', undefined, true], ['item-invalide', undefined, true], ['item-numerique', undefined, true],
+    ['item-duplique', undefined, true], ['item-mixte', undefined, false],
+  ];
+  for (const [index, [nom, id, attestable]] of cas.entries()) {
+    await (await envoyer(`n-${nom}:resp_${index}`, correlation('fil-' + nom, 'req-' + nom))).text();
+    await attendre(index + 1);
+    const preuve = preuves[index];
+    assert.equal(Object.hasOwn(preuve, 'itemIdNatif'), id !== undefined, nom);
+    if (id !== undefined) assert.equal(preuve.itemIdNatif, id, nom);
+    assert.equal(preuve.finAttestable, attestable, nom);
+    assert.equal(preuve.version, 2);
+  }
+  // Shape historique sans id inchangée.
+  assert.deepEqual(sansDuree(preuves[2]),
+    preuveStricte('fil-eos', 'req-eos', 'resp_2', 17, 'sous_plafond', 'completed', { type: 'eos', truncated: false }, true));
+  assert.equal(preuves[6].empreinteMessage, null);
+});
+
+test('itemIdNatif : même x-client-request-id, deux tours à item différent ; absent sans exigerMotifNatif', async (t) => {
+  const strict = await ouvrirPreuve(t, { maximum: 64, exigerMotifNatif: true });
+  const entetes = (meta) => [...correlation('fil-i', 'req-commun'), ['x-codex-turn-metadata', meta]];
+  await (await strict.envoyer('n-item-valide:resp_i1', entetes(metaTour('fil-i', uuidTour)))).text();
+  await (await strict.envoyer('n-item-raison:resp_i2', entetes(metaTour('fil-i', uuidAutre)))).text();
+  await strict.attendre(2);
+  const [a, b] = strict.preuves;
+  assert.equal(a.requeteClientId, b.requeteClientId);
+  assert.deepEqual([a.tourId, a.itemIdNatif], [uuidTour, 'msg_valide-1']);
+  assert.deepEqual([b.tourId, b.itemIdNatif], [uuidAutre, 'msg_valide-2']);
+  const ancien = await ouvrirPreuve(t, { maximum: 64 });
+  await (await ancien.envoyer('n-item-valide:resp_i3', correlation('fil-i', 'req-i'))).text();
+  await ancien.attendre(1);
+  assert.equal(Object.hasOwn(ancien.preuves[0], 'itemIdNatif'), false);
+  assert.equal(ancien.preuves[0].version, 1);
+});
+
+test('tourId : jamais exposé sans exigerMotifNatif', async (t) => {
+  const { envoyer, attendre, preuves } = await ouvrirPreuve(t, { maximum: 64 });
+  await (await envoyer('n-eos:resp_v1', [...correlation('fil-t', 'req-t'),
+    ['x-codex-turn-metadata', metaTour('fil-t')]])).text();
+  await attendre(1);
+  assert.equal(Object.hasOwn(preuves[0], 'tourId'), false);
+  assert.equal(preuves[0].version, 1);
 });
 
 test('un flux interrompu ne publie rien et un observateur fautif ne touche pas au flux', { timeout: 5000 }, async (t) => {

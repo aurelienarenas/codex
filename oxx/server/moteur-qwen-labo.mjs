@@ -160,17 +160,44 @@ function identifiantTransport(entree, nom) {
   return Array.isArray(valeurs) && valeurs.length === 1 && motifIdentifiant.test(valeurs[0]) ? valeurs[0] : null;
 }
 
+const motifUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const tailleMaxMetadonneesTour = 4096;
+
+function lireTourId(entree, threadId) {
+  // Mode strict seulement. Identité de tour racine : en-tête unique, borné, JSON valide, thread_id égal au fil
+  // authentifié, turn_id et root_turn_id UUID égaux. Tout le reste (sous-agent, doublon, absent) : null.
+  const valeurs = entree.headersDistinct?.['x-codex-turn-metadata'];
+  if (threadId === null || !Array.isArray(valeurs) || valeurs.length !== 1 || typeof valeurs[0] !== 'string'
+      || valeurs[0].length === 0 || valeurs[0].length > tailleMaxMetadonneesTour) return null;
+  let metadonnees;
+  try { metadonnees = JSON.parse(valeurs[0]); } catch { return null; }
+  if (metadonnees === null || typeof metadonnees !== 'object' || Array.isArray(metadonnees)) return null;
+  const { thread_id: fil, turn_id: tour, root_turn_id: racine } = metadonnees;
+  if (fil !== threadId || typeof tour !== 'string' || !motifUuid.test(tour) || tour !== racine) return null;
+  return tour;
+}
+
 function texteAssistantUnique(sortie) {
   // Un seul message assistant fait de output_text, raisonnement toléré, aucun outil mêlé ; sinon null.
+  // itemId : id du message s’il est au format permis et unique dans la sortie (un seul parcours), sinon null.
   if (!Array.isArray(sortie)) return null;
-  const messages = sortie.filter((element) => element?.type === 'message');
-  if (messages.length !== 1 || sortie.some((element) => element?.type !== 'message' && element?.type !== 'reasoning')) {
-    return null;
+  let message = null;
+  const occurrences = new Map();
+  for (const element of sortie) {
+    const type = element?.type;
+    if (type !== 'message' && type !== 'reasoning') return null;
+    if (typeof element.id === 'string') occurrences.set(element.id, (occurrences.get(element.id) ?? 0) + 1);
+    if (type === 'message') {
+      if (message !== null) return null;
+      message = element;
+    }
   }
-  const [{ role, content }] = messages;
+  if (message === null) return null;
+  const { role, content, id } = message;
   if (role !== 'assistant' || !Array.isArray(content) || content.length === 0
       || !content.every((partie) => partie?.type === 'output_text' && typeof partie.text === 'string')) return null;
-  return content.map((partie) => partie.text).join('');
+  const itemId = typeof id === 'string' && motifIdReponse.test(id) && occurrences.get(id) === 1 ? id : null;
+  return { texte: content.map((partie) => partie.text).join(''), itemId };
 }
 
 // Métadonnée native du fork llama.cpp (patch b13083) : response.llama_cpp_stop = { type, truncated }.
@@ -205,8 +232,10 @@ function resumerTerminal(type, evenement, modeleAttendu) {
       || usage.total_tokens !== usage.input_tokens + usage.output_tokens
       || (reponse.max_output_tokens != null && !entier(reponse.max_output_tokens))
       || (reponse.status === 'completed' && reponse.incomplete_details != null)) return null;
-  const texte = texteAssistantUnique(reponse.output);
+  const unique = texteAssistantUnique(reponse.output);
+  const texte = unique?.texte ?? null;
   return {
+    itemId: unique?.itemId ?? null,
     statut: reponse.status, reponseId: reponse.id,
     usage: { entree: usage.input_tokens, sortie: usage.output_tokens, total: usage.total_tokens },
     maximumDeclare: reponse.max_output_tokens ?? null,
@@ -339,7 +368,9 @@ function verifierMotifNatif(etat, budget) {
   return { motif: 'motif_natif_incoherent' };
 }
 
-function etablirPreuve({ etat, budget, maximum, declare, threadId, requeteClientId, dureeMs, motifNatifExige = false }) {
+function etablirPreuve({
+  etat, budget, maximum, declare, threadId, requeteClientId, dureeMs, motifNatifExige = false, tourId = null,
+}) {
   const terminal = etat.terminal;
   let motif = 'ok';
   let verdict = null;
@@ -364,7 +395,10 @@ function etablirPreuve({ etat, budget, maximum, declare, threadId, requeteClient
     const finAttestable = motif === 'ok' && retenu.statut === 'completed' && motifNatif !== null
       && (motifNatif.type === 'eos' || motifNatif.type === 'word') && motifNatif.truncated === false
       && retenu.empreinte !== null && retenu.texteNonVide === true;
-    strict = { motifNatif, finAttestable };
+    strict = {
+      motifNatif, finAttestable, ...(tourId === null ? {} : { tourId }),
+      ...(retenu?.itemId ? { itemIdNatif: retenu.itemId } : {}),
+    };
   }
   return Object.freeze({
     version: motifNatifExige ? 2 : 1, concluante: motif === 'ok', motif, threadId, requeteClientId,
@@ -426,6 +460,7 @@ export async function demarrerRelaisQwenLabo({
       const debut = performance.now();
       const threadId = preuve ? identifiantTransport(entree, 'thread-id') : null;
       const requeteClientId = preuve ? identifiantTransport(entree, 'x-client-request-id') : null;
+      const tourId = preuve?.motifNatif ? lireTourId(entree, threadId) : null;
       const controleur = new AbortController();
       sortie.once('close', () => { if (!sortie.writableFinished) controleur.abort(); });
       try {
@@ -518,7 +553,7 @@ export async function demarrerRelaisQwenLabo({
         if (observation) {
           publierPreuve(preuve.observer, etablirPreuve({
             etat: observation.terminer(), budget: budget.valeur, maximum: preuve.maximum, declare: budget.declare,
-            threadId, requeteClientId, dureeMs: Math.round(performance.now() - debut), motifNatifExige: preuve.motifNatif,
+            threadId, requeteClientId, dureeMs: Math.round(performance.now() - debut), motifNatifExige: preuve.motifNatif, tourId,
           }));
         }
       } catch {

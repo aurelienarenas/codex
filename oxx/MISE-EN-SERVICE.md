@@ -229,6 +229,8 @@ Le relais de copie peut maintenant exiger ce motif avec `preuveBudgetLabo.exiger
 
 Le moteur CPU recompilé, le relais strict et le vrai app-server 0.174 réussissent ensemble huit tours en quatre passages. Chaque passage retrouve dans le même fil le texte complet à 13/48 et le texte partiel à 48/48, avec un tour marqué `failed` dans le second cas. Le même identifiant client est utilisé pour les deux tours. Les identifiants de tour et de réponse native restent distincts. La relecture ne relance aucun calcul. Le prochain contrôle doit porter ce classement dans le journal Codoxx et le retrouver après redémarrage du pont. [Recette intégrée et passation](https://github.com/aurelienarenas/veille-ia-locale/blob/6fb46c0e7eb31d9819adcd71957f32cf910136e0/recherches/corex-agent-qualite/codex-oxx/README.md#moteur-natif-relais-et-app-server-dans-le-m%C3%AAme-passage)
 
+Le reçu strict peut désormais porter l’identifiant du tour racine validé et celui du message natif unique. Les en-têtes HTTP restent côté relais. Trois passages vérifient six concordances entre le reçu, le message du moteur et le tour du vrai app-server. Les deux textes et leurs états restent identiques après redémarrage de l’app-server, sans nouveau POST. Les passages durent de 1,21 à 1,24 s et les 33 tests du relais passent en 0,91 s. Le pont doit encore inscrire son propre verdict dans le journal.
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
