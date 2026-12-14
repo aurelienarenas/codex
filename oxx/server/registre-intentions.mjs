@@ -29,7 +29,7 @@ function finaleConcordante(finale, tour) {
 }
 
 export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
-  admissionPartagee = false, verifierPreuveDrainageLabo,
+  admissionPartagee = false, verifierPreuveDrainageLabo, verifierPreuveOrphelineLabo,
 } = {}) {
   if (typeof chemin !== 'string' || !isAbsolute(chemin) || !Buffer.isBuffer(cleEmpreinte) || cleEmpreinte.length !== 32) {
     throw new TypeError('Fichier SQLite local absolu et clé stable de 32 octets requis.');
@@ -37,6 +37,10 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
   if (verifierPreuveDrainageLabo !== undefined &&
       (!admissionPartagee || typeof verifierPreuveDrainageLabo !== 'function')) {
     throw new TypeError('La preuve de drainage exige le registre partagé et un vérificateur de laboratoire.');
+  }
+  if (verifierPreuveOrphelineLabo !== undefined &&
+      (!verifierPreuveDrainageLabo || typeof verifierPreuveOrphelineLabo !== 'function')) {
+    throw new TypeError('La clôture orpheline exige le drainage et un vérificateur de laboratoire.');
   }
   const db = new DatabaseSync(chemin);
   const cle = Buffer.from(cleEmpreinte);
@@ -77,6 +81,10 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
         client TEXT PRIMARY KEY NOT NULL REFERENCES intentions (client),
         empreinte BLOB NOT NULL CHECK (length(empreinte) = 32)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS clotures_orphelines_labo (
+        client TEXT PRIMARY KEY NOT NULL REFERENCES intentions (client),
+        successeur TEXT NOT NULL
+      ) STRICT;
       `);
       if (admissionPartagee) admission = attacherAdmissionPartagee(db);
       else if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'travaux_intentions_oxx'").get()) {
@@ -96,6 +104,8 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
   `);
   const noterDepart = db.prepare("UPDATE intentions SET phase = 'depart_atteste', tour = ? WHERE client = ?");
   const noterFin = db.prepare("UPDATE intentions SET phase = 'terminee', statut_terminal = ? WHERE client = ?");
+  const inscrireClotureOrpheline = db.prepare('INSERT INTO clotures_orphelines_labo (client, successeur) VALUES (?, ?)');
+  const lireClotureOrpheline = db.prepare('SELECT 1 FROM clotures_orphelines_labo WHERE client = ?');
   const inscrireFinale = db.prepare('INSERT INTO preuves_finales (client, empreinte) VALUES (?, ?)');
   const lireFinale = db.prepare(`
     SELECT intentions.client, intentions.generation, intentions.phase, intentions.statut_terminal,
@@ -195,25 +205,31 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
     });
   }
 
+  function lireTourNatif(ligne, thread) {
+    if (thread?.id !== ligne.session ||
+        !Array.isArray(thread.turns) || new Set(thread.turns.map((tour) => tour?.id)).size !== thread.turns.length ||
+        thread.turns.some((tour) => !tour || tour.itemsView !== 'full' || !Array.isArray(tour.items))) return;
+    const correspondances = thread.turns.flatMap((tour) => tour.items
+      .filter((item) => item?.type === 'userMessage' && item.clientId === ligne.client)
+      .map((item) => ({ tour, contenu: item.content })));
+    if (correspondances.length !== 1) return;
+    const [{ tour, contenu }] = correspondances;
+    if (!statutsTerminaux.has(tour.status) || typeof tour.id !== 'string' || !uuid.test(tour.id) ||
+        (ligne.tour && ligne.tour !== tour.id) || !Array.isArray(contenu) || contenu.length !== 1 ||
+        contenu[0]?.type !== 'text' || typeof contenu[0].text !== 'string' ||
+        !timingSafeEqual(ligne.empreinte, hacher(ligne.session, contenu[0].text))) return;
+    return tour;
+  }
+
   // La génération identifie l’app-server de confiance, pas le processus qui lit ce registre.
   function reconcilier({ generation, thread, finale } = {}) {
     return transaction(() => {
       const ligne = intentionOuverte.get();
       const refus = { verdict: 'preuve_insuffisante' };
       if (!ligne) return { verdict: 'aucune_intention_ouverte' };
-      if (generation !== ligne.generation || thread?.id !== ligne.session ||
-          !Array.isArray(thread.turns) || new Set(thread.turns.map((tour) => tour?.id)).size !== thread.turns.length ||
-          thread.turns.some((tour) =>
-            !tour || tour.itemsView !== 'full' || !Array.isArray(tour.items))) return refus;
-      const correspondances = thread.turns.flatMap((tour) => tour.items
-        .filter((item) => item?.type === 'userMessage' && item.clientId === ligne.client)
-        .map((item) => ({ tour, contenu: item.content })));
-      if (correspondances.length !== 1) return refus;
-      const [{ tour, contenu }] = correspondances;
-      if (!statutsTerminaux.has(tour.status) || typeof tour.id !== 'string' || !uuid.test(tour.id) ||
-          (ligne.tour && ligne.tour !== tour.id) || !Array.isArray(contenu) || contenu.length !== 1 ||
-          contenu[0]?.type !== 'text' || typeof contenu[0].text !== 'string' ||
-          !timingSafeEqual(ligne.empreinte, hacher(ligne.session, contenu[0].text))) return refus;
+      if (generation !== ligne.generation) return refus;
+      const tour = lireTourNatif(ligne, thread);
+      if (!tour) return refus;
       if (!ligne.tour) {
         if (tourExistant.get(ligne.session, generation, tour.id)) return refus;
         noterDepart.run(tour.id, ligne.client);
@@ -248,7 +264,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
     return transaction(() => {
       const ligne = lire.get(clientId);
       if (!ligne || ligne.session !== session || ligne.generation !== generation || ligne.tour !== tour) return false;
-      if (ligne.phase === 'terminee') return ligne.statut_terminal === statut;
+      if (ligne.phase === 'terminee') return ligne.statut_terminal === statut && !lireClotureOrpheline.get(clientId);
       noterFin.run(statut, clientId);
       admission?.finir(clientId);
       return true;
@@ -270,6 +286,31 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
     });
   }
 
+  function cloreOrphelineLabo({ clientId, session, generation, tour, successeur, thread, preuve }) {
+    verifierIdentites(clientId, session, generation, tour, successeur);
+    if (!verifierPreuveOrphelineLabo || successeur === generation) return false;
+    return transaction(() => {
+      const ligne = lire.get(clientId);
+      if (ligne?.phase !== 'depart_atteste' || ligne.session !== session ||
+          ligne.generation !== generation || ligne.tour !== tour) return false;
+      const historique = lireTourNatif(ligne, thread);
+      if (historique?.status !== 'interrupted' || thread.turns.at(-1) !== historique ||
+          thread.turns.some((lu) => !statutsTerminaux.has(lu.status)) ||
+          historique.items.filter((item) => item?.type === 'userMessage').length !== 1) return false;
+      const arretProuve = admission.attesterDrainage(clientId, (travail) => {
+        const attendue = { clientId, session, generation, tour, travail };
+        // Le successeur reconstruit l’interruption. Le vérificateur doit relier cette lecture au processus réel.
+        return verifierPreuveOrphelineLabo({ ...attendue, successeur }, preuve, thread) === true &&
+          verifierPreuveDrainageLabo(attendue, preuve) === true;
+      });
+      if (!arretProuve) return false;
+      inscrireClotureOrpheline.run(clientId, successeur);
+      noterFin.run('interrupted', clientId);
+      admission.finir(clientId);
+      return true;
+    });
+  }
+
   return { reserver, attesterDepart, attesterFin, lireSessionEnAttente, lireDisponibilite, verifierHistorique,
-    reconcilier, attesterDrainageLabo, verifierFinale, fermer: () => db.close() };
+    reconcilier, attesterDrainageLabo, cloreOrphelineLabo, verifierFinale, fermer: () => db.close() };
 }

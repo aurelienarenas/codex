@@ -448,4 +448,59 @@ if (process.argv[2] === '--enfant') {
       });
     }
   });
+
+  test('la clôture orpheline exige une relecture et un repos concordants et persiste sans finale', async (t) => {
+    const banc = await creerBancFinale(t, { admissionPartagee: true });
+    const { intention, tour, thread, finale, lireDb } = banc;
+    const { texte: _, ...identite } = intention;
+    const successeur = randomUUID();
+    const cible = { ...identite, tour: tour.id, successeur, thread, preuve: 'repos-observe' };
+    let ancienneGenerationSortie = false;
+    let drainage = false;
+    const ouvrir = () => banc.ouvrir({
+      verifierPreuveDrainageLabo: (_attendue, preuve) => drainage && preuve === cible.preuve,
+      verifierPreuveOrphelineLabo: (attendue, _preuve, lecture) =>
+        ancienneGenerationSortie && attendue.successeur === successeur && lecture === thread,
+    });
+    const registre = ouvrir();
+    try {
+      assert.equal(registre.reserver(intention, { exigerDrainageLabo: true }).verdict, 'reservee');
+      assert.equal(registre.cloreOrphelineLabo(cible), false);
+      assert.ok(registre.attesterDepart(cible));
+      drainage = true;
+      assert.equal(registre.cloreOrphelineLabo(cible), false);
+      tour.status = 'interrupted';
+      assert.equal(registre.cloreOrphelineLabo(cible), false);
+      ancienneGenerationSortie = true;
+      drainage = false;
+      assert.equal(registre.cloreOrphelineLabo(cible), false);
+      drainage = true;
+      tour.items.push({ type: 'userMessage', clientId: randomUUID() });
+      assert.equal(registre.cloreOrphelineLabo(cible), false);
+      tour.items.pop();
+      thread.turns.push({ id: randomUUID(), status: 'in_progress', itemsView: 'full', items: [] });
+      assert.equal(registre.cloreOrphelineLabo(cible), false);
+      thread.turns.pop();
+      lireDb((db) => db.exec(`
+        CREATE TRIGGER refuser_liberation_orpheline BEFORE DELETE ON travaux_ouverts BEGIN
+          SELECT RAISE(ABORT, 'panne de libération orpheline');
+        END;
+      `));
+      assert.throws(() => registre.cloreOrphelineLabo(cible), /panne de libération orpheline/u);
+      assert.equal(registre.lireDisponibilite().motif, 'travail_ouvert');
+      assert.equal(lireDb((db) => db.prepare('SELECT count(*) AS total FROM clotures_orphelines_labo').get().total), 0);
+      lireDb((db) => db.exec('DROP TRIGGER refuser_liberation_orpheline'));
+      assert.equal(registre.cloreOrphelineLabo(cible), true);
+    } finally { registre.fermer(); }
+    const reprise = ouvrir();
+    try {
+      assert.equal(reprise.lireDisponibilite().motif, undefined);
+      assert.equal(reprise.cloreOrphelineLabo(cible), false);
+      assert.equal(reprise.attesterFin({ ...cible, statut: 'interrupted' }), false);
+      assert.equal(reprise.reserver(intention).verdict, 'intention_deja_enregistree');
+      assert.equal(reprise.verifierHistorique(thread), true);
+      assert.equal(reprise.verifierFinale({ ...finale, session: thread.id, tour: tour.id }), false);
+      assert.equal(lireDb((db) => db.prepare('SELECT successeur FROM clotures_orphelines_labo').get().successeur), successeur);
+    } finally { reprise.fermer(); }
+  });
 }
