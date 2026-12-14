@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 // L’appelant utilise la transaction SQLite de l’intention. Le registre de
 // laboratoire est initialisé indépendamment par l’autorité Core X.
-export function attacherAdmissionPartagee(db) {
+export function attacherAdmissionPartagee(db, { recetteLabo = false } = {}) {
   const phase = db.prepare('SELECT phase FROM admission WHERE singleton = 1');
   if (!phase.get()) throw new Error('Registre d’admission Core X absent.');
   const occupe = db.prepare('SELECT 1 FROM travaux_ouverts LIMIT 1');
@@ -35,7 +35,30 @@ export function attacherAdmissionPartagee(db) {
     'UPDATE admission SET generation = generation + 1 WHERE singleton = 1; DELETE FROM preparations;',
   );
 
+  let recette;
+  if (recetteLabo) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS recettes_intentions_oxx_labo (
+        epoque TEXT PRIMARY KEY NOT NULL,
+        client TEXT NOT NULL UNIQUE REFERENCES intentions(client)
+      ) STRICT;
+    `);
+    const titulaire = db.prepare("SELECT 1 FROM admission WHERE singleton = 1 AND phase = 'reservee' AND epoque = ? AND jeton = ?");
+    const dejaConsommee = db.prepare('SELECT 1 FROM recettes_intentions_oxx_labo WHERE epoque = ?');
+    const consommer = db.prepare('INSERT INTO recettes_intentions_oxx_labo (epoque, client) VALUES (?, ?)');
+    recette = {
+      motifRefus(epoque, jeton) {
+        if (phase.get()?.phase !== 'reservee') return 'admission_non_reservee';
+        if (!titulaire.get(epoque, jeton)) return 'titulaire_invalide';
+        if (dejaConsommee.get(epoque)) return 'recette_deja_consommee';
+        if (occupe.get()) return 'travail_ouvert';
+      },
+      consommer: (epoque, clientId) => consommer.run(epoque, clientId),
+    };
+  }
+
   return {
+    ...(recette && { recette }),
     motifRefus() {
       if (phase.get()?.phase !== 'ouverte') return 'admissions_fermees';
       return occupe.get() ? 'travail_ouvert' : undefined;

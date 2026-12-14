@@ -5,11 +5,22 @@ import { attacherAdmissionPartagee } from './admission-partagee.mjs';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const statutsTerminaux = new Set(['completed', 'interrupted', 'failed']);
+const champsRecette = ['session', 'generation', 'clientId', 'texte'];
+const champsMandat = ['epoque', 'jeton', ...champsRecette];
 
 function verifierIdentites(...identites) {
   if (identites.some((id) => typeof id !== 'string' || !uuid.test(id))) {
     throw new TypeError('Identifiants opaques UUID requis.');
   }
+}
+
+function lireRecette(recette, champs) {
+  if (recette === null || typeof recette !== 'object' || Reflect.ownKeys(recette).length !== champs.length) return;
+  const valeurs = champs.map((champ) => Object.getOwnPropertyDescriptor(recette, champ)?.value);
+  const texte = valeurs.at(-1);
+  if (valeurs.slice(0, -1).some((valeur) => typeof valeur !== 'string' || !uuid.test(valeur)) ||
+      typeof texte !== 'string' || !texte.trim() || texte.length > 2000) return;
+  return Object.fromEntries(champs.map((champ, index) => [champ, valeurs[index]]));
 }
 
 function finaleRenseignee(finale) {
@@ -29,7 +40,7 @@ function finaleConcordante(finale, tour) {
 }
 
 export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
-  admissionPartagee = false, verifierPreuveDrainageLabo, verifierPreuveOrphelineLabo,
+  admissionPartagee = false, verifierPreuveDrainageLabo, verifierPreuveOrphelineLabo, mandatRecetteLabo,
 } = {}) {
   if (typeof chemin !== 'string' || !isAbsolute(chemin) || !Buffer.isBuffer(cleEmpreinte) || cleEmpreinte.length !== 32) {
     throw new TypeError('Fichier SQLite local absolu et clé stable de 32 octets requis.');
@@ -41,6 +52,11 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
   if (verifierPreuveOrphelineLabo !== undefined &&
       (!verifierPreuveDrainageLabo || typeof verifierPreuveOrphelineLabo !== 'function')) {
     throw new TypeError('La clôture orpheline exige le drainage et un vérificateur de laboratoire.');
+  }
+  const mandat = mandatRecetteLabo === undefined ? undefined : lireRecette(mandatRecetteLabo, champsMandat);
+  if (mandatRecetteLabo !== undefined && (!mandat || admissionPartagee !== true ||
+      !verifierPreuveDrainageLabo || /^[\\/]{2}/u.test(chemin))) {
+    throw new TypeError('La recette locale exige un mandat exact, le registre partagé et un vérificateur de drainage.');
   }
   const db = new DatabaseSync(chemin);
   const cle = Buffer.from(cleEmpreinte);
@@ -86,7 +102,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
         successeur TEXT NOT NULL
       ) STRICT;
       `);
-      if (admissionPartagee) admission = attacherAdmissionPartagee(db);
+      if (admissionPartagee) admission = attacherAdmissionPartagee(db, { recetteLabo: Boolean(mandat) });
       else if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'travaux_intentions_oxx'").get()) {
         throw new Error('L’admission commune est requise pour ce registre.');
       }
@@ -164,6 +180,24 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
       if (motif) return { verdict: 'admission_indisponible', motif };
       reserverLigne.run(clientId, session, generation, empreinte);
       admission?.inscrire(clientId, exigerDrainageLabo);
+      return { verdict: 'reservee' };
+    });
+  }
+
+  function reserverRecetteLabo(intention) {
+    // La preuve du titulaire vient du mandat local d’ouverture, jamais d’une demande de tour.
+    const demande = lireRecette(intention, champsRecette);
+    return transaction(() => {
+      const refuser = (motif) => ({ verdict: 'admission_indisponible', motif });
+      if (!demande || champsRecette.some((champ) => demande[champ] !== mandat[champ])) return refuser('mandat_invalide');
+      const { epoque, jeton } = mandat;
+      const { session, generation, clientId, texte } = demande;
+      const motif = admission.recette.motifRefus(epoque, jeton);
+      if (motif) return refuser(motif);
+      if (lire.get(clientId) || intentionOuverte.get()) return refuser('intention_indisponible');
+      reserverLigne.run(clientId, session, generation, hacher(session, texte));
+      admission.recette.consommer(epoque, clientId);
+      admission.inscrire(clientId, true);
       return { verdict: 'reservee' };
     });
   }
@@ -322,6 +356,6 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
     });
   }
 
-  return { reserver, attesterDepart, attesterFin, lireSessionEnAttente, lireDisponibilite, verifierHistorique,
+  return { reserver, ...(mandat && { reserverRecetteLabo }), attesterDepart, attesterFin, lireSessionEnAttente, lireDisponibilite, verifierHistorique,
     reconcilier, attesterDrainageLabo, cloreOrphelineLabo, verifierFinale, fermer: () => db.close() };
 }

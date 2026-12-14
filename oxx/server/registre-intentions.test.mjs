@@ -173,8 +173,8 @@ async function creerBancFinale(t, { admissionPartagee = false } = {}) {
   }
   if (admissionPartagee) {
     lireDb((db) => db.exec(`
-      CREATE TABLE admission (singleton INTEGER PRIMARY KEY, phase TEXT, generation INTEGER);
-      INSERT INTO admission VALUES (1, 'ouverte', 0);
+      CREATE TABLE admission (singleton INTEGER PRIMARY KEY, phase TEXT, generation INTEGER, epoque TEXT, jeton TEXT);
+      INSERT INTO admission (singleton, phase, generation) VALUES (1, 'ouverte', 0);
       CREATE TABLE preparations (id TEXT PRIMARY KEY);
       CREATE TABLE travaux_ouverts (id TEXT PRIMARY KEY);
       CREATE TABLE travail_exclusif (
@@ -188,8 +188,28 @@ async function creerBancFinale(t, { admissionPartagee = false } = {}) {
   };
 }
 
+async function creerBancRecette(t) {
+  const banc = await creerBancFinale(t, { admissionPartagee: true });
+  const mandat = { ...banc.intention, epoque: randomUUID(), jeton: randomUUID() };
+  banc.lireDb((db) => db.prepare("UPDATE admission SET phase = 'reservee', epoque = ?, jeton = ?").run(mandat.epoque, mandat.jeton));
+  const verifierPreuveDrainageLabo = (attendu, preuve) => attendu.travail === preuve?.travail;
+  return { ...banc, mandat, verifierPreuveDrainageLabo,
+    ouvrirRecette: (mandatRecetteLabo = mandat) => banc.ouvrir({ mandatRecetteLabo, verifierPreuveDrainageLabo }) };
+}
+
 if (process.argv[2] === '--enfant') {
   await traiterEnfant();
+} else if (process.argv[2] === '--enfant-recette') {
+  const [{ fichier, cle, mandat, intention }] = await once(process, 'message');
+  const registre = ouvrirRegistreIntentions(fichier, Buffer.from(cle, 'base64'), {
+    admissionPartagee: true, mandatRecetteLabo: mandat, verifierPreuveDrainageLabo: () => false,
+  });
+  try {
+    process.send('pret');
+    await once(process, 'message');
+    process.send('depart');
+    process.send(registre.reserverRecetteLabo(intention));
+  } finally { registre.fermer(); process.disconnect(); }
 } else {
   test('la disponibilité lit les intentions et les admissions sans ouvrir de travail ni changer leur génération', async (t) => {
     const banc = await creerBancFinale(t, { admissionPartagee: true });
@@ -459,6 +479,124 @@ if (process.argv[2] === '--enfant') {
         }
       });
     }
+  });
+
+  test('la recette opt-in vérifie le mandat et le titulaire sans rouvrir l’admission générale', async (t) => {
+    const banc = await creerBancRecette(t);
+    const { mandat, intention } = banc;
+    assert.throws(() => banc.ouvrir({ mandatRecetteLabo: mandat }), /mandat exact/u);
+    assert.throws(() => banc.ouvrirRecette({ ...mandat, extra: true }), /mandat exact/u);
+    const ordinaire = banc.ouvrir();
+    const recette = banc.ouvrirRecette();
+    try {
+      assert.equal(ordinaire.reserverRecetteLabo, undefined);
+      const refus = (motif) => ({ verdict: 'admission_indisponible', motif });
+      assert.deepEqual(ordinaire.reserver(banc.intention), refus('admissions_fermees'));
+      for (const champ of ['session', 'generation', 'clientId', 'texte']) {
+        assert.deepEqual(recette.reserverRecetteLabo({ ...intention, [champ]: randomUUID() }), refus('mandat_invalide'));
+      }
+      assert.deepEqual(recette.reserverRecetteLabo({ ...intention, jeton: mandat.jeton }), refus('mandat_invalide'));
+      const changer = (phase, epoque, jeton) => banc.lireDb((db) =>
+        db.prepare('UPDATE admission SET phase = ?, epoque = ?, jeton = ?').run(phase, epoque, jeton));
+      changer('effet_enregistre', mandat.epoque, mandat.jeton);
+      assert.deepEqual(recette.reserverRecetteLabo(intention), refus('admission_non_reservee'));
+      changer('reservee', randomUUID(), mandat.jeton);
+      assert.deepEqual(recette.reserverRecetteLabo(intention), refus('titulaire_invalide'));
+      changer('reservee', mandat.epoque, randomUUID());
+      assert.deepEqual(recette.reserverRecetteLabo(intention), refus('titulaire_invalide'));
+      changer('reservee', mandat.epoque, mandat.jeton);
+      banc.lireDb((db) => db.prepare('INSERT INTO travaux_ouverts VALUES (?)').run(randomUUID()));
+      assert.deepEqual(recette.reserverRecetteLabo(intention), refus('travail_ouvert'));
+      assert.equal(colonnes(banc).length, 0);
+      assert.equal(banc.lireDb((db) => db.prepare('SELECT count(*) AS total FROM recettes_intentions_oxx_labo').get()).total, 0);
+    } finally { recette.fermer(); ordinaire.fermer(); }
+  });
+
+  test('la consommation de recette survit à la réouverture et au drainage après fin native', async (t) => {
+    const banc = await creerBancRecette(t);
+    const { mandat, intention, tour, thread, finale } = banc;
+    const initial = banc.ouvrirRecette();
+    try { assert.deepEqual(initial.reserverRecetteLabo(intention), { verdict: 'reservee' }); }
+    finally { initial.fermer(); }
+    const repris = banc.ouvrirRecette();
+    const autreIntention = { ...intention, clientId: randomUUID() };
+    const autreMandat = { ...mandat, ...autreIntention };
+    const concurrent = banc.ouvrirRecette(autreMandat);
+    const ordinaire = banc.ouvrir();
+    try {
+      const dejaConsommee = { verdict: 'admission_indisponible', motif: 'recette_deja_consommee' };
+      assert.deepEqual(repris.reserverRecetteLabo(intention), dejaConsommee);
+      assert.deepEqual(concurrent.reserverRecetteLabo(autreIntention), dejaConsommee);
+      assert.equal(ordinaire.reserver(autreIntention).verdict, 'intention_en_attente');
+      const travaux = () => banc.lireDb((db) => db.prepare('SELECT id FROM travaux_ouverts').all());
+      const [travail] = travaux();
+      const contexte = { ...intention, tour: tour.id };
+      const preuve = { travail: travail.id };
+      assert.equal(repris.attesterDrainageLabo({ ...contexte, preuve }), false);
+      assert.deepEqual(repris.reconcilier({ generation: intention.generation, thread, finale }),
+        { verdict: 'reconciliee', statut: 'completed', finalePersistee: true });
+      assert.deepEqual(travaux(), [travail]);
+      assert.equal(repris.verifierFinale(banc.verification), true);
+      assert.equal(repris.attesterDrainageLabo({ ...contexte, preuve: {} }), false);
+      assert.equal(repris.attesterDrainageLabo({ ...contexte, preuve }), true);
+      assert.deepEqual(travaux(), []);
+      assert.deepEqual(concurrent.reserverRecetteLabo(autreIntention), dejaConsommee);
+      assert.deepEqual(ordinaire.reserver(autreIntention), { verdict: 'admission_indisponible', motif: 'admissions_fermees' });
+      assert.equal(banc.lireDb((db) => db.prepare('SELECT phase FROM admission').get()).phase, 'reservee');
+    } finally { ordinaire.fermer(); concurrent.fermer(); repris.fermer(); }
+  });
+
+  test('un changement de phase concurrent sous verrou gagne contre une recette déjà préparée', async (t) => {
+    const banc = await creerBancRecette(t);
+    const enfant = fork(fileURLToPath(import.meta.url), ['--enfant-recette'], {
+      execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true,
+    });
+    const signal = AbortSignal.timeout(6000);
+    const fin = once(enfant, 'exit', { signal });
+    fin.catch(() => {});
+    const autorite = new DatabaseSync(banc.fichier);
+    try {
+      const pret = once(enfant, 'message', { signal });
+      enfant.send({ fichier: banc.fichier, cle: banc.cle.toString('base64'), mandat: banc.mandat, intention: banc.intention });
+      assert.equal((await pret)[0], 'pret');
+      autorite.exec("BEGIN IMMEDIATE; UPDATE admission SET phase = 'effet_enregistre';");
+      const verdict = (async () => {
+        assert.equal((await once(enfant, 'message', { signal }))[0], 'depart');
+        const resultat = once(enfant, 'message', { signal });
+        autorite.exec('COMMIT');
+        return resultat;
+      })();
+      enfant.send('reserver');
+      assert.deepEqual((await verdict)[0], { verdict: 'admission_indisponible', motif: 'admission_non_reservee' });
+      assert.deepEqual(await fin, [0, null]);
+      assert.equal(colonnes(banc).length, 0);
+    } finally {
+      if (autorite.isTransaction) autorite.exec('ROLLBACK');
+      autorite.close();
+      if (enfant.exitCode === null && enfant.signalCode === null) enfant.kill();
+    }
+  });
+
+  test('la panne SQLite à l’inscription du drainage annule toute la réservation de recette', async (t) => {
+    const banc = await creerBancRecette(t);
+    const registre = banc.ouvrirRecette();
+    try {
+      banc.lireDb((db) => db.exec(`
+        CREATE TRIGGER refuser_recette BEFORE INSERT ON drainages_intentions_oxx BEGIN
+          SELECT RAISE(ABORT, 'panne de recette simulée');
+        END;
+      `));
+      assert.throws(() => registre.reserverRecetteLabo(banc.intention), /panne de recette simulée/u);
+      banc.lireDb((db) => {
+        for (const table of ['intentions', 'travaux_ouverts', 'travail_exclusif', 'travaux_intentions_oxx',
+          'drainages_intentions_oxx', 'recettes_intentions_oxx_labo']) {
+          assert.equal(db.prepare(`SELECT count(*) AS nombre FROM ${table}`).get().nombre, 0);
+        }
+        assert.equal(db.prepare('SELECT generation FROM admission').get().generation, 0);
+        db.exec('DROP TRIGGER refuser_recette');
+      });
+      assert.deepEqual(registre.reserverRecetteLabo(banc.intention), { verdict: 'reservee' });
+    } finally { registre.fermer(); }
   });
 
   test('la clôture orpheline exige une relecture et un repos concordants et persiste sans finale', async (t) => {
