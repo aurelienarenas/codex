@@ -1,6 +1,6 @@
 #Requires -Version 7.4
 [CmdletBinding()]
-param()
+param([switch]$Transfert)
 
 $ErrorActionPreference = 'Stop'
 $chronometre = [Diagnostics.Stopwatch]::StartNew()
@@ -22,6 +22,7 @@ $hoteFictif = 'oxx-deploiement.example.invalid'
 $enregistree = $false
 $proprietaire = $null
 $client = $null
+$console = $null
 
 function Attendre($Etape, [scriptblock]$Verifier) {
     $attente = [Diagnostics.Stopwatch]::StartNew()
@@ -47,12 +48,15 @@ function Lire-Passerelle {
         $parent.CommandLine -notmatch [regex]::Escape($configuration)) { return }
     $compte = Invoke-CimMethod -InputObject $processus -MethodName GetOwnerSid
     if ($compte.ReturnValue -ne 0 -or $compte.Sid -ne $identite.User.Value) { return }
-    return [pscustomobject]@{ pid = $processus.ProcessId; creation = $processus.CreationDate; nonce = $lancement.nonce }
+    return [pscustomobject]@{
+        pid = $processus.ProcessId; creation = $processus.CreationDate; nonce = $lancement.nonce; parent = $parent.ProcessId
+    }
 }
 
 function Verifier-Refus([string]$Hote, [string]$Verdict) {
     $requete = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, "http://127.0.0.1:$port/sessions")
     $requete.Headers.Host = $Hote
+    $requete.Headers.ConnectionClose = $true
     try {
         $reponse = $client.Send($requete)
         try {
@@ -64,7 +68,24 @@ function Verifier-Refus([string]$Hote, [string]$Verdict) {
     } finally { $requete.Dispose() }
 }
 
-function Attendre-Arret {
+function Verifier-IntervalleSansEcoute {
+    $sonde = [Net.Sockets.Socket]::new(
+        [Net.Sockets.AddressFamily]::InterNetwork, [Net.Sockets.SocketType]::Stream, [Net.Sockets.ProtocolType]::Tcp)
+    $limite = [Threading.CancellationTokenSource]::new(200)
+    $adresse = [Net.IPEndPoint]::new([Net.IPAddress]::Loopback, $port)
+    try {
+        $sonde.ConnectAsync($adresse, $limite.Token).AsTask().GetAwaiter().GetResult()
+        throw 'Une écoute inattendue répond entre les deux contrôleurs.'
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [OperationCanceledException]) { return }
+        if ($cause -is [Net.Sockets.SocketException] -and
+            $cause.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused) { return }
+        throw
+    } finally { $limite.Dispose(); $sonde.Dispose() }
+}
+
+function Attendre-Arret([switch]$ConsoleSeule) {
     Attendre 'fermeture du port et sortie du contrôleur' {
         $processus = if ($proprietaire) {
             Get-CimInstance Win32_Process -Filter ('ProcessId = ' + [int]$proprietaire.pid)
@@ -74,8 +95,18 @@ function Attendre-Arret {
         @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue).Count -eq 0 -and
         (Get-ScheduledTask -TaskPath '\' -TaskName $nomTache).State -ne 'Running'
     } | Out-Null
-    if ((Get-ScheduledTaskInfo -TaskPath '\' -TaskName $nomTache).LastTaskResult -ne 0) {
+    if (!$ConsoleSeule -and (Get-ScheduledTaskInfo -TaskPath '\' -TaskName $nomTache).LastTaskResult -ne 0) {
         throw 'Le Planificateur a signalé un arrêt en échec.'
+    }
+}
+
+function Demarrer-ConsoleDirecte {
+    Start-Process -FilePath $executable -ArgumentList $argsTache -WorkingDirectory $dossier -WindowStyle Hidden -PassThru
+}
+
+function Verifier-Console([Diagnostics.Process]$Controleur, $Ecoute) {
+    if ($Controleur.HasExited -or $Ecoute.parent -ne $Controleur.Id) {
+        throw 'Le contrôleur direct doit être le parent de la passerelle.'
     }
 }
 
@@ -103,6 +134,79 @@ try {
     $handler.UseProxy = $false
     $client = [Net.Http.HttpClient]::new($handler)
     $client.Timeout = [TimeSpan]::FromSeconds(3)
+
+    if ($Transfert) {
+        $empreinteConfiguration = (Get-FileHash -LiteralPath $configuration).Hash
+        $console = Demarrer-ConsoleDirecte
+        $proprietaire = Attendre 'écoute du lanceur direct' { Lire-Passerelle }
+        Verifier-Console $console $proprietaire
+        Verifier-Refus -Hote $hoteFictif -Verdict 'acces_interdit'
+        $premier = $proprietaire
+        $avant = Get-ScheduledTaskInfo -TaskName $nomTache -TaskPath '\'
+        Start-ScheduledTask -TaskName $nomTache -TaskPath '\'
+        $collision = Attendre 'refus du double démarrage' {
+            $info = Get-ScheduledTaskInfo -TaskName $nomTache -TaskPath '\'
+            if ($info.LastRunTime -gt $avant.LastRunTime -and $info.LastTaskResult -ne 0 -and
+                (Get-ScheduledTask -TaskName $nomTache -TaskPath '\').State -ne 'Running') { $info }
+        }
+        $encore = Lire-Passerelle
+        if ($encore.nonce -ne $premier.nonce -or $encore.creation -ne $premier.creation -or
+            $collision.LastTaskResult -eq 0) {
+            throw 'La tentative planifiée doit préserver le lanceur direct.'
+        }
+        Verifier-Refus -Hote $hoteFictif -Verdict 'acces_interdit'
+
+        $chronoTransfert = [Diagnostics.Stopwatch]::StartNew()
+        & $lanceur -Configuration $configuration -Composant Passerelle -Arreter
+        Attendre-Arret -ConsoleSeule
+        if (!$console.WaitForExit(3000) -or $console.ExitCode -ne 0) { throw 'Sortie du lanceur direct non attestée.' }
+        $ancienControleur = $console.Id
+        $console.Dispose()
+        $console = $null
+        $proprietaire = $null
+        Verifier-IntervalleSansEcoute
+        Start-ScheduledTask -TaskName $nomTache -TaskPath '\'
+        $proprietaire = Attendre 'écoute planifiée après transfert' { Lire-Passerelle }
+        if ($proprietaire.parent -eq $ancienControleur -or $proprietaire.creation -le $premier.creation -or
+            (Get-ScheduledTask -TaskName $nomTache -TaskPath '\').State -ne 'Running') {
+            throw 'La tâche doit servir avec un nouveau contrôleur.'
+        }
+        Verifier-Refus -Hote $hoteFictif -Verdict 'acces_interdit'
+        $chronoTransfert.Stop()
+        $planifie = $proprietaire
+
+        $retour = [Diagnostics.Stopwatch]::StartNew()
+        & $lanceur -Configuration $configuration -Composant Passerelle -Arreter
+        Attendre-Arret
+        $proprietaire = $null
+        Disable-ScheduledTask -TaskName $nomTache -TaskPath '\' | Out-Null
+        Verifier-IntervalleSansEcoute
+        $console = Demarrer-ConsoleDirecte
+        $proprietaire = Attendre 'restauration du lanceur direct' { Lire-Passerelle }
+        Verifier-Console $console $proprietaire
+        if ($proprietaire.creation -le $planifie.creation -or
+            (Get-FileHash -LiteralPath $configuration).Hash -ne $empreinteConfiguration) {
+            throw 'La restauration doit conserver la configuration et ouvrir un nouveau processus.'
+        }
+        Verifier-Refus -Hote $hoteFictif -Verdict 'acces_interdit'
+        $retour.Stop()
+        & $lanceur -Configuration $configuration -Composant Passerelle -Arreter
+        Attendre-Arret -ConsoleSeule
+        if (!$console.WaitForExit(3000) -or $console.ExitCode -ne 0) { throw 'Sortie après restauration non attestée.' }
+        $console.Dispose()
+        $console = $null
+        $proprietaire = $null
+        [pscustomobject]@{
+            refusDoubleLancement = $true
+            refusHttp = 4
+            connexionsIndisponibles = 2
+            configurationIdentique = $true
+            transfertSecondes = [Math]::Round($chronoTransfert.Elapsed.TotalSeconds, 2)
+            retourSecondes = [Math]::Round($retour.Elapsed.TotalSeconds, 2)
+            dureeSecondes = [Math]::Round($chronometre.Elapsed.TotalSeconds, 2)
+        } | ConvertTo-Json -Compress
+        return
+    }
 
     Start-ScheduledTask -TaskName $nomTache -TaskPath '\'
     $proprietaire = Attendre 'première écoute loopback' { Lire-Passerelle }
@@ -137,6 +241,14 @@ try {
     } | ConvertTo-Json -Compress
 } finally {
     if ($client) { $client.Dispose() }
+    if ($console) {
+        if (!$console.HasExited) {
+            & $lanceur -Configuration $configuration -Composant Passerelle -Arreter
+            if (!$console.WaitForExit(14000)) { throw 'Le contrôleur direct de laboratoire est encore actif.' }
+        }
+        $console.Dispose()
+        $proprietaire = $null
+    }
     if ($enregistree) {
         if ($proprietaire -or (Test-Path -LiteralPath $etat)) {
             & $lanceur -Configuration $configuration -Composant Passerelle -Arreter
@@ -154,6 +266,9 @@ try {
         }
     }
     if (Test-Path -LiteralPath $dossier) {
+        if ($port -and @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue).Count) {
+            throw 'Le port de laboratoire est encore occupé.'
+        }
         $temporaire = Get-Item -LiteralPath $dossier
         $dossierReel = $temporaire.FullName
         if ($dossierReel -ne $dossier -or (Split-Path -Parent $dossierReel) -ne $racineTemp.TrimEnd('\') -or

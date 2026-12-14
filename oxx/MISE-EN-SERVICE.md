@@ -45,6 +45,14 @@ Le transfert de la passerelle publique reste à exécuter dans une fenêtre où 
 
 Le relevé du 14 décembre confirme que les deux tâches de service sont déjà enregistrées et désactivées sous le compte courant. Chacune utilise PowerShell 7, des droits limités, un déclencheur à la connexion et trois relances. La relecture des définitions répond aux contrôles sans réenregistrement. La passerelle de production répond toujours depuis son lancement interactif sur 18504.
 
+La répétition `-Transfert` utilise le même port de laboratoire pour un lancement direct, la tâche du Planificateur, puis un retour au lancement direct. Une tentative de lancer la tâche avant la sortie du premier propriétaire échoue et laisse la passerelle initiale joignable. Deux parcours passent avec un premier refus HTTP conforme après 3,33 à 3,62 s depuis l’ordre de transfert et 2,27 à 2,74 s depuis l’ordre de retour. Chacun observe aussi une connexion indisponible avant le transfert et avant le retour, puis vérifie la même configuration et un nouveau propriétaire à chaque fois. Le passage complet prend 10,57 à 12,30 s.
+
+```powershell
+& .\oxx\deploiement\eprouver-tache-passerelle.ps1 -Transfert
+```
+
+Cette durée locale inclut les contrôles du banc. Elle donne un repère pour choisir la fenêtre de transfert. La passerelle actuelle ferme son écoute avant que la suivante puisse la reprendre. Le terminal encore ouvert peut exécuter une révision du contrôleur antérieure au correctif d’arrêt. Avant activation sur 18504, vérifier le propriétaire, le même fil via HTTPS avec les droits du compte, puis la sortie de l’ancien processus et la libération de l’écoute. Une fois la tâche démarrée, répéter la lecture authentifiée et le renouvellement des droits. En retour arrière, empêcher d’abord les relances de la tâche et vérifier la sortie de son propre processus avant de relancer la version précédente.
+
 ## Disponibilité du service
 
 La passerelle consulte la route locale versionnée `/disponibilite`. L’app-server doit répondre en RPC et confirmer que les fils attendus sont chargés. Le moteur doit répondre au catalogue authentifié et annoncer Qwen4. Le registre d’admission est consulté sans prendre de réservation ni réconcilier un tour. La sonde n’envoie aucune génération au moteur.
