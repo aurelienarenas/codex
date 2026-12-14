@@ -160,7 +160,8 @@ function identifiantTransport(entree, nom) {
   return Array.isArray(valeurs) && valeurs.length === 1 && motifIdentifiant.test(valeurs[0]) ? valeurs[0] : null;
 }
 
-function empreinteMessage(sortie) {
+function texteAssistantUnique(sortie) {
+  // Un seul message assistant fait de output_text, raisonnement toléré, aucun outil mêlé ; sinon null.
   if (!Array.isArray(sortie)) return null;
   const messages = sortie.filter((element) => element?.type === 'message');
   if (messages.length !== 1 || sortie.some((element) => element?.type !== 'message' && element?.type !== 'reasoning')) {
@@ -169,7 +170,29 @@ function empreinteMessage(sortie) {
   const [{ role, content }] = messages;
   if (role !== 'assistant' || !Array.isArray(content) || content.length === 0
       || !content.every((partie) => partie?.type === 'output_text' && typeof partie.text === 'string')) return null;
-  return 'sha256:' + createHash('sha256').update(content.map((partie) => partie.text).join(''), 'utf8').digest('hex');
+  return content.map((partie) => partie.text).join('');
+}
+
+// Métadonnée native du fork llama.cpp (patch b13083) : response.llama_cpp_stop = { type, truncated }.
+const typesArretNatif = new Set(['eos', 'word', 'limit']);
+// Clé littérale hors chaîne JSON : dans une chaîne, chaque guillemet est échappé et ne peut pas correspondre.
+const cleMotifNatif = /"llama_cpp_stop"\s*:/gu;
+
+function lireMotifNatif(reponse) {
+  if (!Object.hasOwn(reponse, 'llama_cpp_stop')) return 'absent';
+  const valeur = reponse.llama_cpp_stop;
+  if (valeur === null || typeof valeur !== 'object' || Array.isArray(valeur)) return 'invalide';
+  const cles = Object.keys(valeur);
+  if (cles.length !== 2 || !Object.hasOwn(valeur, 'type') || !Object.hasOwn(valeur, 'truncated')
+      || !typesArretNatif.has(valeur.type) || typeof valeur.truncated !== 'boolean') return 'invalide';
+  return Object.freeze({ type: valeur.type, truncated: valeur.truncated });
+}
+
+function lireRaisonIncomplete(details) {
+  // null : raison standard absente ; undefined : forme illisible.
+  if (details === null || details === undefined) return null;
+  if (typeof details !== 'object' || Array.isArray(details) || typeof details.reason !== 'string') return undefined;
+  return details.reason;
 }
 
 function resumerTerminal(type, evenement, modeleAttendu) {
@@ -182,17 +205,24 @@ function resumerTerminal(type, evenement, modeleAttendu) {
       || usage.total_tokens !== usage.input_tokens + usage.output_tokens
       || (reponse.max_output_tokens != null && !entier(reponse.max_output_tokens))
       || (reponse.status === 'completed' && reponse.incomplete_details != null)) return null;
+  const texte = texteAssistantUnique(reponse.output);
   return {
     statut: reponse.status, reponseId: reponse.id,
     usage: { entree: usage.input_tokens, sortie: usage.output_tokens, total: usage.total_tokens },
     maximumDeclare: reponse.max_output_tokens ?? null,
     troncatureNative: reponse.status === 'incomplete' && reponse.incomplete_details?.reason === 'max_output_tokens',
-    empreinte: empreinteMessage(reponse.output),
+    empreinte: texte === null ? null : 'sha256:' + createHash('sha256').update(texte, 'utf8').digest('hex'),
+    texteNonVide: texte !== null && texte.trim().length > 0,
+    raisonIncomplete: lireRaisonIncomplete(reponse.incomplete_details),
+    motifNatif: lireMotifNatif(reponse),
   };
 }
 
-function creerObservationSse(modeleAttendu) {
-  const etat = { illisible: false, incoherent: false, terminaux: 0, terminal: null, idReponse: null };
+function creerObservationSse(modeleAttendu, motifNatifExige = false) {
+  const etat = {
+    illisible: false, incoherent: false, terminaux: 0, terminal: null, idReponse: null,
+    motifNatifHorsTerminal: false, clesMotifTerminal: 0,
+  };
   const decodeur = new TextDecoder('utf-8', { fatal: true });
   let tampon = '';
   let nom = '';
@@ -210,10 +240,15 @@ function creerObservationSse(modeleAttendu) {
       etat.idReponse ??= id;
       if (id !== etat.idReponse) etat.incoherent = true;
     }
+    // Mode strict seulement : la métadonnée native doit n’apparaître qu’une fois, sur la réponse terminale.
+    const clesMotif = motifNatifExige ? texte.match(cleMotifNatif)?.length ?? 0 : 0;
     if (typesTerminaux.has(genre)) {
       etat.terminaux += 1;
-      if (etat.terminaux === 1) etat.terminal = resumerTerminal(genre, objet, modeleAttendu);
-    }
+      if (etat.terminaux === 1) {
+        etat.terminal = resumerTerminal(genre, objet, modeleAttendu);
+        etat.clesMotifTerminal = clesMotif;
+      }
+    } else if (clesMotif > 0) etat.motifNatifHorsTerminal = true;
   }
   function ligne(texte) {
     if (texte === '') {
@@ -273,26 +308,70 @@ function creerObservationSse(modeleAttendu) {
   };
 }
 
-function etablirPreuve({ etat, budget, maximum, declare, threadId, requeteClientId, dureeMs }) {
+// Mode strict : seules trois combinaisons terminales sont reconnues, toutes les autres sont incohérentes.
+//   completed + eos|word non tronqué                                   -> issue completed habituelle
+//   incomplete + reason max_output_tokens + limit non tronqué + sortie = budget -> troncature_native
+//   incomplete + incomplete_details nul + limit tronqué + sortie < budget       -> troncature_contexte
+// Aucune raison n’est inventée : une limite sans raison standard n’est lue que par le motif natif.
+function verifierMotifNatif(etat, budget) {
+  const terminal = etat.terminal;
+  const natif = terminal.motifNatif;
+  const present = natif !== 'absent';
+  // Hors terminal, répété, ou présent sous une forme non littérale : ambigu.
+  if (etat.motifNatifHorsTerminal || etat.clesMotifTerminal > 1 || (etat.clesMotifTerminal === 1) !== present) {
+    return { motif: 'motif_natif_ambigu' };
+  }
+  if (terminal.statut === 'failed') return {};
+  if (!present) return { motif: 'motif_natif_absent' };
+  if (natif === 'invalide') return { motif: 'motif_natif_invalide' };
+  const { statut, raisonIncomplete: raison, usage: { sortie } } = terminal;
+  const { type, truncated } = natif;
+  if (statut === 'completed' && (type === 'eos' || type === 'word') && !truncated) return {};
+  if (statut === 'incomplete') {
+    if (raison === 'max_output_tokens' && type === 'limit' && sortie === budget) {
+      return { issue: truncated ? 'troncature_contexte' : 'troncature_native' };
+    }
+    if (raison === null) {
+      if (truncated) return { issue: 'troncature_contexte' };
+      if (type === 'limit') return { issue: 'troncature_native' };
+    }
+  }
+  return { motif: 'motif_natif_incoherent' };
+}
+
+function etablirPreuve({ etat, budget, maximum, declare, threadId, requeteClientId, dureeMs, motifNatifExige = false }) {
   const terminal = etat.terminal;
   let motif = 'ok';
+  let verdict = null;
   if (etat.illisible) motif = 'flux_illisible';
   else if (etat.terminaux === 0) motif = 'terminal_absent';
   else if (etat.terminaux > 1) motif = 'terminal_duplique';
   else if (terminal === null || etat.incoherent || terminal.usage.sortie > budget
       || (terminal.maximumDeclare !== null && terminal.maximumDeclare !== budget)) motif = 'terminal_incoherent';
+  else if (motifNatifExige && (verdict = verifierMotifNatif(etat, budget)).motif !== undefined) motif = verdict.motif;
   else if (threadId === null || requeteClientId === null) motif = 'correlation_absente';
   const retenu = motif === 'ok' || motif === 'correlation_absente' ? terminal : null;
   let issue = 'indeterminee';
   if (retenu?.statut === 'completed') issue = retenu.usage.sortie < budget ? 'sous_plafond' : 'plafond_atteint';
+  else if (motifNatifExige) issue = (retenu && verdict?.issue) || 'indeterminee';
   else if (retenu?.troncatureNative) issue = 'troncature_native';
   if (motif === 'ok' && issue === 'indeterminee') motif = 'issue_indeterminee';
+  // concluante : l’issue observée (y compris partielle) est établie sans ambiguïté.
+  // finAttestable : en plus, la réponse est une fin naturelle complète, non tronquée, d’un texte assistant unique.
+  let strict = {};
+  if (motifNatifExige) {
+    const motifNatif = retenu && typeof retenu.motifNatif === 'object' ? retenu.motifNatif : null;
+    const finAttestable = motif === 'ok' && retenu.statut === 'completed' && motifNatif !== null
+      && (motifNatif.type === 'eos' || motifNatif.type === 'word') && motifNatif.truncated === false
+      && retenu.empreinte !== null && retenu.texteNonVide === true;
+    strict = { motifNatif, finAttestable };
+  }
   return Object.freeze({
-    version: 1, concluante: motif === 'ok', motif, threadId, requeteClientId,
+    version: motifNatifExige ? 2 : 1, concluante: motif === 'ok', motif, threadId, requeteClientId,
     budget: Object.freeze({ origine: declare ? 'declare' : 'injecte', transmis: budget, maximum }),
     issue, statut: retenu?.statut ?? null, reponseId: retenu?.reponseId ?? null,
     modele: retenu ? MODELE_QWEN_LABO : null, usage: retenu ? Object.freeze({ ...retenu.usage }) : null,
-    empreinteMessage: retenu?.empreinte ?? null, dureeMs,
+    empreinteMessage: retenu?.empreinte ?? null, ...strict, dureeMs,
   });
 }
 
@@ -321,10 +400,15 @@ export async function demarrerRelaisQwenLabo({
   }
   if (preuveBudgetLabo !== undefined && (production === true || adaptateurPatchLabo !== undefined
       || !Number.isSafeInteger(preuveBudgetLabo?.maximum) || preuveBudgetLabo.maximum < 1
-      || preuveBudgetLabo.maximum > budgetMaxPreuve || typeof preuveBudgetLabo.observer !== 'function')) {
+      || preuveBudgetLabo.maximum > budgetMaxPreuve || typeof preuveBudgetLabo.observer !== 'function'
+      // Opt-in exact : la clé, si elle est présente, ne vaut que true.
+      || (Object.hasOwn(preuveBudgetLabo, 'exigerMotifNatif') && preuveBudgetLabo.exigerMotifNatif !== true))) {
     throw new Error('La preuve de budget est réservée au relais de laboratoire sans adaptateur.');
   }
-  const preuve = preuveBudgetLabo && { maximum: preuveBudgetLabo.maximum, observer: preuveBudgetLabo.observer };
+  const preuve = preuveBudgetLabo && {
+    maximum: preuveBudgetLabo.maximum, observer: preuveBudgetLabo.observer,
+    motifNatif: preuveBudgetLabo.exigerMotifNatif === true,
+  };
   const autorisationApp = Buffer.from('Bearer ' + cleApp);
   const entetesSse = { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' };
   const serveur = createServer({ headersTimeout: 5000, requestTimeout: 10_000, connectionsCheckingInterval: 1000 },
@@ -428,13 +512,13 @@ export async function demarrerRelaisQwenLabo({
         }
         sortie.writeHead(200, entetesSse);
         // Écouteur passif : mêmes fragments que le tuyau, sans copie ni effet sur la contre-pression.
-        const observation = preuve ? creerObservationSse(selection.model) : undefined;
+        const observation = preuve ? creerObservationSse(selection.model, preuve.motifNatif) : undefined;
         if (observation) flux.on('data', observation.pousser);
         await pipeline(flux, sortie);
         if (observation) {
           publierPreuve(preuve.observer, etablirPreuve({
             etat: observation.terminer(), budget: budget.valeur, maximum: preuve.maximum, declare: budget.declare,
-            threadId, requeteClientId, dureeMs: Math.round(performance.now() - debut),
+            threadId, requeteClientId, dureeMs: Math.round(performance.now() - debut), motifNatifExige: preuve.motifNatif,
           }));
         }
       } catch {

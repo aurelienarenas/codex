@@ -363,7 +363,8 @@ function moteurPreuve(recus, portes) {
     const [modeComplet, id] = demande.input.split(':');
     const attente = modeComplet.startsWith('attente-');
     const mode = attente ? modeComplet.slice('attente-'.length) : modeComplet;
-    const { debut, terminal } = sseFactice(mode, id, demande.max_output_tokens);
+    const { debut, terminal } = mode.startsWith('n-')
+      ? sseNatif(mode.slice(2), id, demande.max_output_tokens) : sseFactice(mode, id, demande.max_output_tokens);
     recus.push({ brut, entetes: { ...req.headers }, envoye: debut + terminal });
     res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
     if (mode === 'interrompu') {
@@ -566,6 +567,186 @@ test('terminal incomplet, dupliqué, incohérent ou trame illisible : aucune pre
     });
   }
   sansDonneeBrute(preuves);
+});
+
+// --- Motif natif llama_cpp_stop (opt-in exigerMotifNatif: true) ---
+
+const messageTexte = (texte) => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: texte }] });
+
+function sseNatif(nom, id, budget) {
+  const limite = { statut: 'incomplete', details: { reason: 'max_output_tokens' }, stop: { type: 'limit', truncated: false }, sortie: budget };
+  const contexte = { statut: 'incomplete', details: null, stop: { type: 'limit', truncated: true }, sortie: 28 };
+  const scenarios = {
+    eos: {},
+    word: { stop: { type: 'word', truncated: false }, sortie: 13 },
+    limite,
+    contexte,
+    mixte: { items: [{ type: 'function_call', name: 'outil', call_id: 'c1', arguments: '{}' }, messageTexte(texteFactice)] },
+    vide: { items: [messageTexte('')] },
+    blancs: { items: [messageTexte('   ')] },
+    absent: { stop: undefined },
+    'stop-nul': { stop: null },
+    'type-inconnu': { stop: { type: 'stop', truncated: false } },
+    'tronque-texte': { stop: { type: 'eos', truncated: 'false' } },
+    'cle-en-trop': { stop: { type: 'eos', truncated: false, n: 1 } },
+    'complet-limite': { stop: { type: 'limit', truncated: false } },
+    'complet-tronque': { stop: { type: 'eos', truncated: true } },
+    'limite-eos': { ...limite, stop: { type: 'eos', truncated: false } },
+    'limite-courte': { ...limite, sortie: budget - 1 },
+    'limite-tronquee': { ...limite, stop: { type: 'limit', truncated: true } },
+    'contexte-non-tronque': { ...contexte, stop: { type: 'limit', truncated: false } },
+    'contexte-au-plafond': { ...contexte, sortie: budget },
+    'contexte-eos': { ...contexte, stop: { type: 'eos', truncated: true } },
+    'autre-raison': { ...limite, details: { reason: 'content_filter' }, sortie: 17 },
+    'evenement-contradictoire': { ...contexte, evenement: 'response.completed' },
+    excede: { sortie: budget + 1 },
+    'stop-precoce': { precoce: true },
+    'stop-double': { double: true },
+    'stop-evenement': { surEvenement: true },
+  };
+  assert.ok(Object.hasOwn(scenarios, nom), 'scénario inconnu ' + nom);
+  const s = { statut: 'completed', stop: { type: 'eos', truncated: false }, sortie: 17, items: [messageTexte(texteFactice)],
+    ...scenarios[nom] };
+  const reponse = {
+    id, object: 'response', model: MODELE_QWEN_LABO, status: s.statut,
+    ...(s.details !== undefined ? { incomplete_details: s.details } : {}),
+    output: s.items, usage: { input_tokens: 9, output_tokens: s.sortie, total_tokens: 9 + s.sortie },
+    ...(s.stop !== undefined && !s.surEvenement ? { llama_cpp_stop: s.stop } : {}),
+  };
+  const creee = { id, model: MODELE_QWEN_LABO, status: 'in_progress', ...(s.precoce ? { llama_cpp_stop: s.stop } : {}) };
+  const debut = trame('response.created', { response: creee }, '\n')
+    + trame('response.output_text.delta', { delta: texteFactice }, '\n');
+  const evenement = s.evenement ?? (s.statut === 'completed' ? 'response.completed' : 'response.incomplete');
+  let terminal = trame(evenement, { response: reponse, ...(s.surEvenement ? { llama_cpp_stop: s.stop } : {}) }, '\n');
+  if (s.double) {
+    terminal = terminal.replace('"llama_cpp_stop":', '"llama_cpp_stop":{"type":"limit","truncated":true},"llama_cpp_stop":');
+  }
+  return { debut, terminal };
+}
+
+function preuveStricte(fil, req, reponseId, sortie, issue, statut, motifNatif, finAttestable,
+  { origine = 'injecte', transmis = 64, empreinte = empreinteAttendue } = {}) {
+  return {
+    version: 2, concluante: true, motif: 'ok', threadId: fil, requeteClientId: req,
+    budget: { origine, transmis, maximum: 64 }, issue, statut, reponseId, modele: MODELE_QWEN_LABO,
+    usage: { entree: 9, sortie, total: 9 + sortie }, empreinteMessage: empreinte, motifNatif, finAttestable,
+  };
+}
+
+test('exigerMotifNatif est un opt-in exact qui hérite des gardes du laboratoire', async () => {
+  const observer = () => assert.fail('Aucune preuve attendue.');
+  const ouvrirRequete = () => assert.fail('Aucune connexion attendue.');
+  const adaptateurPatchLabo = { demande: (demande) => demande, flux: async () => '' };
+  for (const options of [
+    { production: true, env: envProd, preuveBudgetLabo: { maximum: 48, observer, exigerMotifNatif: true } },
+    { cleMoteur: cle, adaptateurPatchLabo, preuveBudgetLabo: { maximum: 48, observer, exigerMotifNatif: true } },
+    { cleMoteur: cle, preuveBudgetLabo: { maximum: 0, observer, exigerMotifNatif: true } },
+    { cleMoteur: cle, preuveBudgetLabo: { maximum: 48, exigerMotifNatif: true } },
+    ...[false, 'true', 1, null, undefined, {}].map((exigerMotifNatif) => ({
+      cleMoteur: cle, preuveBudgetLabo: { maximum: 48, observer, exigerMotifNatif } })),
+  ]) {
+    await assert.rejects(demarrerRelaisQwenLabo({ cleApp, ouvrirRequete, ...options }),
+      /preuve de budget est réservée au relais de laboratoire/u);
+  }
+});
+
+test('motif natif : EOS 17/32 et word 13/48 attestables, limite 48/48 et contexte 28/64 concluants non attestables', async (t) => {
+  const { envoyer, attendre, preuves, recus, appels } = await ouvrirPreuve(t, { maximum: 64, exigerMotifNatif: true });
+  assert.equal((await envoyer('n-eos:resp_refus', correlation('fil-r', 'req-r'), 65)).status, 400);
+  assert.equal(appels.length, 0);
+  const cas = [
+    ['eos', 32, preuveStricte('fil-eos', 'req-eos', 'resp_eos', 17, 'sous_plafond', 'completed',
+      { type: 'eos', truncated: false }, true, { origine: 'declare', transmis: 32 })],
+    ['word', 48, preuveStricte('fil-word', 'req-word', 'resp_word', 13, 'sous_plafond', 'completed',
+      { type: 'word', truncated: false }, true, { origine: 'declare', transmis: 48 })],
+    ['limite', 48, preuveStricte('fil-limite', 'req-limite', 'resp_limite', 48, 'troncature_native', 'incomplete',
+      { type: 'limit', truncated: false }, false, { origine: 'declare', transmis: 48 })],
+    ['contexte', undefined, preuveStricte('fil-contexte', 'req-contexte', 'resp_contexte', 28, 'troncature_contexte',
+      'incomplete', { type: 'limit', truncated: true }, false)],
+    ['contexte-non-tronque', undefined, preuveStricte('fil-contexte-non-tronque', 'req-contexte-non-tronque',
+      'resp_contexte-non-tronque', 28, 'troncature_native', 'incomplete', { type: 'limit', truncated: false }, false)],
+    ['contexte-au-plafond', undefined, preuveStricte('fil-contexte-au-plafond', 'req-contexte-au-plafond',
+      'resp_contexte-au-plafond', 64, 'troncature_contexte', 'incomplete', { type: 'limit', truncated: true }, false)],
+    ['limite-tronquee', undefined, preuveStricte('fil-limite-tronquee', 'req-limite-tronquee', 'resp_limite-tronquee',
+      64, 'troncature_contexte', 'incomplete', { type: 'limit', truncated: true }, false)],
+    ['contexte-eos', undefined, preuveStricte('fil-contexte-eos', 'req-contexte-eos', 'resp_contexte-eos',
+      28, 'troncature_contexte', 'incomplete', { type: 'eos', truncated: true }, false)],
+    ['mixte', undefined, preuveStricte('fil-mixte', 'req-mixte', 'resp_mixte', 17, 'sous_plafond', 'completed',
+      { type: 'eos', truncated: false }, false, { empreinte: null })],
+    ['vide', undefined, preuveStricte('fil-vide', 'req-vide', 'resp_vide', 17, 'sous_plafond', 'completed',
+      { type: 'eos', truncated: false }, false,
+      { empreinte: 'sha256:' + createHash('sha256').update('', 'utf8').digest('hex') })],
+    ['blancs', undefined, preuveStricte('fil-blancs', 'req-blancs', 'resp_blancs', 17, 'sous_plafond', 'completed',
+      { type: 'eos', truncated: false }, false,
+      { empreinte: 'sha256:' + createHash('sha256').update('   ', 'utf8').digest('hex') })],
+  ];
+  for (const [index, [nom, budget, attendu]] of cas.entries()) {
+    const reponse = await envoyer(`n-${nom}:resp_${nom}`, correlation('fil-' + nom, 'req-' + nom), budget);
+    assert.equal(reponse.status, 200);
+    assert.deepEqual(Buffer.from(await reponse.arrayBuffer()), Buffer.from(recus[index].envoye));
+    await attendre(index + 1);
+    assert.deepEqual(sansDuree(preuves[index]), attendu, nom);
+    assert.ok(Object.isFrozen(preuves[index].motifNatif));
+  }
+  sansDonneeBrute(preuves);
+});
+
+test('motif natif absent, invalide, contradictoire ou ambigu : jamais concluant ni attestable', async (t) => {
+  const { envoyer, attendre, preuves, recus } = await ouvrirPreuve(t, { maximum: 64, exigerMotifNatif: true });
+  const cas = [
+    ['absent', 'motif_natif_absent'],
+    ...['stop-nul', 'type-inconnu', 'tronque-texte', 'cle-en-trop'].map((nom) => [nom, 'motif_natif_invalide']),
+    ...['complet-limite', 'complet-tronque', 'limite-eos', 'limite-courte', 'autre-raison']
+      .map((nom) => [nom, 'motif_natif_incoherent']),
+    ...['stop-precoce', 'stop-double', 'stop-evenement'].map((nom) => [nom, 'motif_natif_ambigu']),
+    ['evenement-contradictoire', 'terminal_incoherent'],
+    ['excede', 'terminal_incoherent'],
+  ];
+  for (const [index, [nom, motif]] of cas.entries()) {
+    const reponse = await envoyer(`n-${nom}:resp_${index}`, correlation('fil-' + nom, 'req-' + nom));
+    assert.equal(reponse.status, 200);
+    assert.equal(await reponse.text(), recus[index].envoye);
+    await attendre(index + 1);
+    assert.deepEqual(sansDuree(preuves[index]), {
+      version: 2, concluante: false, motif, threadId: 'fil-' + nom, requeteClientId: 'req-' + nom,
+      budget: { origine: 'injecte', transmis: 64, maximum: 64 }, issue: 'indeterminee', statut: null,
+      reponseId: null, modele: null, usage: null, empreinteMessage: null, motifNatif: null, finAttestable: false,
+    }, nom);
+  }
+  sansDonneeBrute(preuves);
+});
+
+test('motif natif valide sans corrélation : exposé mais ni concluant ni attestable', async (t) => {
+  const { envoyer, attendre, preuves } = await ouvrirPreuve(t, { maximum: 64, exigerMotifNatif: true });
+  await (await envoyer('n-eos:resp_sans', [['thread-id', 'fil-seul']])).text();
+  await attendre(1);
+  assert.deepEqual(sansDuree(preuves[0]), {
+    ...preuveStricte('fil-seul', null, 'resp_sans', 17, 'sous_plafond', 'completed', { type: 'eos', truncated: false }, false),
+    concluante: false, motif: 'correlation_absente',
+  });
+});
+
+test('sans exigerMotifNatif, le chemin ancien ignore le motif natif et garde ses issues', async (t) => {
+  const { envoyer, attendre, preuves, recus } = await ouvrirPreuve(t, { maximum: 64 });
+  const commun = (nom, sortie) => ({
+    version: 1, threadId: 'fil-' + nom, requeteClientId: 'req-' + nom, budget: { origine: 'injecte', transmis: 64, maximum: 64 },
+    reponseId: 'resp_' + nom, modele: MODELE_QWEN_LABO, usage: { entree: 9, sortie, total: 9 + sortie },
+    empreinteMessage: empreinteAttendue,
+  });
+  const cas = [
+    ['eos', { ...commun('eos', 17), concluante: true, motif: 'ok', issue: 'sous_plafond', statut: 'completed' }],
+    ['contexte', { ...commun('contexte', 28), concluante: false, motif: 'issue_indeterminee', issue: 'indeterminee',
+      statut: 'incomplete' }],
+    ['absent', { ...commun('absent', 17), concluante: true, motif: 'ok', issue: 'sous_plafond', statut: 'completed' }],
+    ['stop-precoce', { ...commun('stop-precoce', 17), concluante: true, motif: 'ok', issue: 'sous_plafond',
+      statut: 'completed' }],
+  ];
+  for (const [index, [nom, attendu]] of cas.entries()) {
+    const reponse = await envoyer(`n-${nom}:resp_${nom}`, correlation('fil-' + nom, 'req-' + nom));
+    assert.equal(await reponse.text(), recus[index].envoye);
+    await attendre(index + 1);
+    assert.deepEqual(sansDuree(preuves[index]), attendu, nom);
+  }
 });
 
 test('un flux interrompu ne publie rien et un observateur fautif ne touche pas au flux', { timeout: 5000 }, async (t) => {
