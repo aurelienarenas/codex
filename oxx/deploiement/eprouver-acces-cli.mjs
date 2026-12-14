@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
@@ -15,10 +15,18 @@ import { demarrerPontLoopback } from '../server/pont-loopback.mjs';
 import { chargerRessourcesWeb } from '../server/ressources-web.mjs';
 
 const [artefacts, openssl, ...extra] = process.argv.slice(2);
-assert.ok((!extra.length || (extra.length === 2 && extra[0] === '--web-cli' && /\.[cm]?js$/u.test(extra[1]) &&
-  isAbsolute(extra[1]))) && [artefacts, openssl].every((chemin) => isAbsolute(chemin ?? '')),
-  'Indiquer les chemins absolus du dossier d’artefacts existant et d’OpenSSL, puis éventuellement --web-cli CHEMIN_ABSOLU.');
-const webCli = extra[1];
+const optionsExtra = new Map();
+for (let i = 0; i < extra.length; i += 2) {
+  assert.ok(['--web-cli', '--windows-exe'].includes(extra[i]) && !optionsExtra.has(extra[i]) && isAbsolute(extra[i + 1] ?? ''),
+    'Option inconnue, répétée ou sans chemin absolu : ' + extra[i]);
+  optionsExtra.set(extra[i], extra[i + 1]);
+}
+assert.ok(extra.length % 2 === 0 && [artefacts, openssl].every((chemin) => isAbsolute(chemin ?? '')) &&
+  (!optionsExtra.has('--web-cli') || /\.[cm]?js$/u.test(optionsExtra.get('--web-cli'))) &&
+  (!optionsExtra.has('--windows-exe') || (process.platform === 'win32' && /\.exe$/iu.test(optionsExtra.get('--windows-exe')))),
+  'Indiquer les chemins absolus du dossier d’artefacts existant et d’OpenSSL, puis éventuellement --web-cli CHEMIN_ABSOLU et --windows-exe CHEMIN_ABSOLU.');
+const webCli = optionsExtra.get('--web-cli');
+const windowsExe = optionsExtra.has('--windows-exe') ? await realpath(optionsExtra.get('--windows-exe')) : undefined;
 const depot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
 const parent = await realpath(artefacts);
 const versParent = relative(depot, parent);
@@ -75,7 +83,7 @@ const filB = { projet: 'projet-labo-b', session: 'fil-labo-b', epoque: 'epoque-l
 const texteB = 'Finale synthétique du second compte.';
 const jetonsWeb = new Set();
 let modeWeb = false;
-const ressourcesWeb = webCli ? await chargerRessourcesWeb() : undefined;
+const ressourcesWeb = webCli || windowsExe ? await chargerRessourcesWeb() : undefined;
 
 function aucunIdentifiantOxx(entetes) {
   for (const nom of ['authorization', 'cookie', 'set-cookie', 'proxy-authorization']) {
@@ -240,6 +248,101 @@ try {
   const bilan = { commandesCliSession: commandes.length, requetesTls: versEdge.length, requetesPont: versPont.length,
     lecturesMemeFil: 2, refusJwt: 2, tlsNonApprouveSansRequeteHttp: true, bearerOuCookie: 0, tours,
     lecturesLocalesJwk: appelsCles, secondes: (performance.now() - debut) / 1000 };
+
+  if (windowsExe) {
+    const chronoWindows = performance.now();
+    const debutEdgeWin = versEdge.length;
+    const debutPontWin = versPont.length;
+    const debutTlsWin = erreursTls.length;
+    jetonEnCours = valide;
+    const spki = new X509Certificate(tls.cert).publicKey.export({ type: 'spki', format: 'der' });
+    const empreinte = createHash('sha256').update(spki).digest('base64');
+    const envPs = Object.fromEntries(Object.entries(process.env).filter(([nom]) =>
+      /^(path|systemroot|windir|comspec|pathext|temp|tmp|localappdata|appdata|userprofile|homedrive|homepath|programdata|programfiles(\(x86\))?)$/iu.test(nom)));
+    // Confiance TLS limitée à la clé de la fixture ; toute résolution hors boucle locale est refusée.
+    const envClient = { ...envPs, OXX_ACCESS_TOKEN: valide, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:
+      '--ignore-certificate-errors-spki-list=' + empreinte + ' --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"' };
+    const pwsh = join(process.env.WINDIR, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const litteral = (valeur) => "'" + valeur.replaceAll("'", "''") + "'";
+    const client = spawn(windowsExe, ['--access-origine', origineHttps],
+      { windowsHide: false, stdio: 'ignore', env: envClient });
+    const ferme = once(client, 'close');
+    let vueUia;
+    try {
+      const script = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$client = Get-Process -Id ${client.pid}
+$attendu = ${litteral(texte)}
+$interdits = @('Connexion à OXX', 'Se connecter', 'Identifiant', 'Secret')
+$limite = (Get-Date).AddSeconds(20)
+$noms = @()
+do {
+  $client.Refresh()
+  $handle = $client.MainWindowHandle
+  if ($handle -ne [IntPtr]::Zero) {
+    $racine = [Windows.Automation.AutomationElement]::FromHandle($handle)
+    $noms = @($racine.FindAll([Windows.Automation.TreeScope]::Descendants,
+      [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name })
+    if ($noms -ccontains $attendu) {
+      $presents = @($interdits | Where-Object { $noms -contains $_ })
+      @{texteExactVisible=$true; formulaireConnexion=($presents.Count -gt 0); handle=$handle.ToInt64()} | ConvertTo-Json -Compress
+      exit 0
+    }
+  }
+  Start-Sleep -Milliseconds 150
+} while ((Get-Date) -lt $limite)
+throw 'Texte exact du fil absent de la fenêtre.'
+`;
+      const observation = new Promise((resolve, reject) => {
+        const ps = spawn(pwsh, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+          Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, env: envPs, stdio: ['ignore', 'pipe', 'pipe'] });
+        let sortiePs = '';
+        let erreurPs = '';
+        const alarme = setTimeout(() => ps.kill(), 25000);
+        ps.stdout.setEncoding('utf8').on('data', (data) => { sortiePs += data; });
+        ps.stderr.setEncoding('utf8').on('data', (data) => { erreurPs += data; });
+        ps.on('error', reject);
+        ps.on('close', (code) => {
+          clearTimeout(alarme);
+          if (code === 0) resolve(sortiePs); else reject(new Error('Observation UI Automation impossible. ' + erreurPs));
+        });
+      });
+      const sortieClient = await Promise.race([observation,
+        ferme.then(() => { throw new Error('Le client Windows s’est arrêté avant la preuve.'); })]);
+      vueUia = JSON.parse(sortieClient);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    } finally {
+      if (client.exitCode === null && client.signalCode === null && client.pid) {
+        const limite = setTimeout(() => client.kill(), 6000);
+        try {
+          execFileSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command',
+            '[void](Get-Process -Id ' + client.pid + ').CloseMainWindow()'],
+          { windowsHide: true, timeout: 4000, env: envPs });
+          await ferme;
+        } finally { clearTimeout(limite); if (client.exitCode === null && client.signalCode === null) client.kill(); }
+      }
+    }
+    assert.equal(client.exitCode, 0, 'Fermeture propre du client Windows attendue.');
+    assert.ifError(erreurRelais);
+    assert.equal(vueUia.texteExactVisible, true);
+    assert.equal(vueUia.formulaireConnexion, false, 'Formulaire « Connexion à OXX » visible.');
+    const routesWin = versEdge.slice(debutEdgeWin);
+    const lectureJournal = routesWin.filter(({ route, statut }) => route === journal && statut === 200);
+    assert.ok(lectureJournal.length >= 1, 'Requête /journal du fil exact en HTTP 200 absente.');
+    assert.ok(routesWin.every(({ route, statut }) => statut === 200 && !/\/auth\/connexion|\/tour(\/|\?|$)/u.test(route)),
+      'Requête inattendue du client Windows : ' + JSON.stringify(routesWin));
+    assert.ok(!routesWin.some(({ route }) => route.startsWith('GET /journal?') && route !== journal),
+      'Lecture d’un autre fil.');
+    assert.equal(versPont.length - debutPontWin, routesWin.length);
+    assert.equal(erreursTls.length, debutTlsWin);
+    assert.equal(tours, 0);
+    Object.assign(bilan, { windows: { texteMemeFilVisible: true, formulaireConnexion: false,
+      journalExact200: lectureJournal.length, requetesTls: routesWin.length, authConnexionEtTour: 0, tours,
+      secondes: (performance.now() - chronoWindows) / 1000 } });
+  }
 
   if (webCli) {
     const chronoWeb = performance.now();
