@@ -43,6 +43,8 @@ Trois répétitions de la sonde ci-dessous passent, soit six démarrages, six ar
 
 Le transfert de la passerelle publique reste à exécuter dans une fenêtre où l’ancien propriétaire peut sortir proprement. Vérifier la compatibilité avec `/disponibilite` du backend 8507, puis retrouver le même fil dans le navigateur HTTPS authentifié après avoir démarré la tâche sur 18504. Si la vérification échoue, désactiver la tâche et rétablir la passerelle précédente sur le même port. La route du tunnel reste identique.
 
+Le relevé du 14 décembre confirme que les deux tâches de service sont déjà enregistrées et désactivées sous le compte courant. Chacune utilise PowerShell 7, des droits limités, un déclencheur à la connexion et trois relances. La relecture des définitions répond aux contrôles sans réenregistrement. La passerelle de production répond toujours depuis son lancement interactif sur 18504.
+
 ## Disponibilité du service
 
 La passerelle consulte la route locale versionnée `/disponibilite`. L’app-server doit répondre en RPC et confirmer que les fils attendus sont chargés. Le moteur doit répondre au catalogue authentifié et annoncer Qwen4. Le registre d’admission est consulté sans prendre de réservation ni réconcilier un tour. La sonde n’envoie aucune génération au moteur.
