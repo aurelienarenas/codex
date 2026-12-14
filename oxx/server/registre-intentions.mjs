@@ -124,6 +124,8 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
   }
   const db = new DatabaseSync(chemin);
   const cle = Buffer.from(cleEmpreinte);
+  // Politique d’attestation propre au registre : fixée pour chaque nouvelle intention à sa réservation.
+  const politiqueOuverture = preuveNativeStricteLabo ? 'stricte_native' : 'historique';
 
   function transaction(operation) {
     db.exec('BEGIN IMMEDIATE');
@@ -135,6 +137,46 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
       if (db.isTransaction) db.exec('ROLLBACK');
       throw erreur;
     }
+  }
+
+  function tableRecusPresente() {
+    return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'recus_natifs_labo'").get());
+  }
+
+  function recuNatifPresent(client) {
+    return tableRecusPresente() &&
+      Boolean(db.prepare('SELECT 1 FROM recus_natifs_labo WHERE client = ?').get(client));
+  }
+
+  // Classement d’une ligne sans politique (base antérieure au correctif, ou réservée depuis par un binaire antérieur).
+  //  - Sans table des reçus natifs, aucun registre strict n’a jamais ouvert la base : la ligne est historique,
+  //    ses preuves v1 restent valides et peuvent encore être écrites.
+  //  - Avec un reçu natif, la ligne garde son classement natif et devient stricte : une preuve v1 voisine,
+  //    issue du défaut corrigé, n’est plus acceptée (elle reste en base, non supprimée).
+  //  - Sinon la provenance est ambiguë : indeterminee. Impact exact : une preuve v1 déjà écrite reste acceptée tant
+  //    qu’aucun reçu natif n’est joint ; aucune nouvelle preuve v1 n’est écrite pour elle ; un reçu natif tardif
+  //    authentique reste joignable et, une fois joint, la preuve v1 n’est plus acceptée.
+  function politiqueHeritee(client) {
+    if (!tableRecusPresente()) return 'historique';
+    return recuNatifPresent(client) ? 'stricte_native' : 'indeterminee';
+  }
+
+  // Idempotente : n’inscrit que les lignes encore sans politique et ne modifie jamais une politique déjà fixée.
+  function migrerPolitiques() {
+    const classement = tableRecusPresente()
+      ? `CASE WHEN EXISTS (SELECT 1 FROM recus_natifs_labo AS recu WHERE recu.client = intentions.client)
+          THEN 'stricte_native' ELSE 'indeterminee' END`
+      : "'historique'";
+    db.exec(`
+      INSERT INTO politiques_recu (client, politique, origine)
+      SELECT client, ${classement}, 'migration' FROM intentions
+      WHERE NOT EXISTS (SELECT 1 FROM politiques_recu AS fixee WHERE fixee.client = intentions.client)
+    `);
+  }
+
+  // Une preuve v1 ne classe qu’une intention historique, ou ambiguë sans aucun reçu natif.
+  function finaleV1Admise(client, politique) {
+    return politique === 'historique' || (politique === 'indeterminee' && !recuNatifPresent(client));
   }
 
   let admission;
@@ -166,6 +208,33 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
         successeur TEXT NOT NULL
       ) STRICT;
       `);
+      // Politique d’attestation par intention, dans une table annexe : le schéma des tables existantes ne change pas,
+      // si bien qu’un binaire antérieur rouvre la base, lit et écrit ses lignes comme avant (voir migrerPolitiques).
+      //  - historique : seule la preuve finale v1 peut classer le tour ; aucun reçu natif n’y est joint.
+      //  - stricte_native : seul un reçu natif v2 classe le tour ; aucune preuve v1 n’est écrite ni acceptée.
+      //  - indeterminee : ligne antérieure sans provenance (voir migrerPolitiques).
+      // Les déclencheurs protègent aussi contre un binaire antérieur : la politique est immuable, et une preuve v1
+      // n’est jamais insérée pour une intention non historique (insertion ignorée, la fin reste enregistrée).
+      db.exec(`
+      CREATE TABLE IF NOT EXISTS politiques_recu (
+        client TEXT PRIMARY KEY NOT NULL REFERENCES intentions (client),
+        politique TEXT NOT NULL CHECK (politique IN ('historique', 'stricte_native', 'indeterminee')),
+        origine TEXT NOT NULL CHECK (origine IN ('reservation', 'migration'))
+      ) STRICT;
+      CREATE TRIGGER IF NOT EXISTS politique_recu_immuable BEFORE UPDATE ON politiques_recu BEGIN
+        SELECT RAISE(ABORT, 'politique de reçu immuable');
+      END;
+      CREATE TRIGGER IF NOT EXISTS politique_recu_permanente BEFORE DELETE ON politiques_recu BEGIN
+        SELECT RAISE(ABORT, 'politique de reçu immuable');
+      END;
+      CREATE TRIGGER IF NOT EXISTS finale_v1_politique_historique BEFORE INSERT ON preuves_finales
+      WHEN EXISTS (SELECT 1 FROM politiques_recu WHERE client = NEW.client AND politique <> 'historique') BEGIN
+        SELECT RAISE(IGNORE);
+      END;
+      `);
+      // La migration précède la création éventuelle de la table des reçus : sa présence signale qu’un registre
+      // strict a déjà ouvert cette base avant le correctif.
+      migrerPolitiques();
       // Reçus v2 séparés : aucune colonne de texte ni d’en-tête, seulement des identifiants et un sceau HMAC.
       if (preuveNativeStricteLabo) db.exec(`
       CREATE TABLE IF NOT EXISTS recus_natifs_labo (
@@ -183,6 +252,10 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
         UNIQUE (session, tour),
         UNIQUE (session, item)
       ) STRICT;
+      CREATE TRIGGER IF NOT EXISTS recu_natif_politique_compatible BEFORE INSERT ON recus_natifs_labo
+      WHEN EXISTS (SELECT 1 FROM politiques_recu WHERE client = NEW.client AND politique = 'historique') BEGIN
+        SELECT RAISE(ABORT, 'reçu natif refusé pour une intention historique');
+      END;
       `);
       if (admissionPartagee) admission = attacherAdmissionPartagee(db, { recetteLabo: Boolean(mandat) });
       else if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'travaux_intentions_oxx'").get()) {
@@ -210,11 +283,29 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
   const inscrireFinale = db.prepare('INSERT INTO preuves_finales (client, empreinte) VALUES (?, ?)');
   const lireFinale = db.prepare(`
     SELECT intentions.client, intentions.generation, intentions.phase, intentions.statut_terminal,
-      preuves_finales.empreinte
-    FROM intentions LEFT JOIN preuves_finales USING (client)
+      preuves_finales.empreinte, politiques_recu.politique
+    FROM intentions LEFT JOIN preuves_finales ON preuves_finales.client = intentions.client
+      LEFT JOIN politiques_recu ON politiques_recu.client = intentions.client
     WHERE intentions.session = ? AND intentions.tour = ?
     LIMIT 2
   `);
+  const lirePolitique = db.prepare('SELECT politique FROM politiques_recu WHERE client = ?');
+  const inscrirePolitique = db.prepare('INSERT INTO politiques_recu (client, politique, origine) VALUES (?, ?, ?)');
+
+  // Dans une transaction : lit la politique fixée, ou fixe celle d’une ligne écrite par un binaire antérieur.
+  function politiqueFixee(client) {
+    const lue = lirePolitique.get(client)?.politique;
+    if (lue) return lue;
+    const heritee = politiqueHeritee(client);
+    inscrirePolitique.run(client, heritee, 'migration');
+    return heritee;
+  }
+
+  // Réservation : intention et politique sont inscrites dans la même transaction.
+  function inscrireIntention(clientId, session, generation, empreinte) {
+    reserverLigne.run(clientId, session, generation, empreinte);
+    inscrirePolitique.run(clientId, politiqueOuverture, 'reservation');
+  }
 
   function hacher(session, texte) {
     return createHmac('sha256', cle).update(JSON.stringify([session, texte])).digest();
@@ -233,9 +324,11 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
     try {
       const lignes = lireFinale.all(session, tour);
       if (lignes.length !== 1) return false;
-      const [{ client, generation, phase, statut_terminal: statut, empreinte }] = lignes;
+      const [{ client, generation, phase, statut_terminal: statut, empreinte, politique }] = lignes;
       if (phase !== 'terminee' || statut !== 'completed' || !uuid.test(client) || !uuid.test(generation) ||
           !(empreinte instanceof Uint8Array) || empreinte.length !== 32) return false;
+      // Une intention stricte n’est jamais classée par une empreinte v1, même présente ou injectée.
+      if (!finaleV1Admise(client, politique ?? politiqueHeritee(client))) return false;
       return timingSafeEqual(empreinte, hacherFinale(finale, { session, client, generation, tour, statut }));
     } catch {
       return false;
@@ -260,7 +353,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
       if (!admettreNouvelle || intentionOuverte.get()) return { verdict: 'intention_en_attente' };
       const motif = admission?.motifRefus();
       if (motif) return { verdict: 'admission_indisponible', motif };
-      reserverLigne.run(clientId, session, generation, empreinte);
+      inscrireIntention(clientId, session, generation, empreinte);
       admission?.inscrire(clientId, exigerDrainageLabo);
       return { verdict: 'reservee' };
     });
@@ -277,7 +370,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
       const motif = admission.recette.motifRefus(epoque, jeton);
       if (motif) return refuser(motif);
       if (lire.get(clientId) || intentionOuverte.get()) return refuser('intention_indisponible');
-      reserverLigne.run(clientId, session, generation, hacher(session, texte));
+      inscrireIntention(clientId, session, generation, hacher(session, texte));
       admission.recette.consommer(epoque, clientId);
       admission.inscrire(clientId, true);
       return { verdict: 'reservee' };
@@ -359,11 +452,13 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
       noterFin.run(tour.status, ligne.client);
       admission?.finir(ligne.client);
       const resultat = { verdict: 'reconciliee', statut: tour.status };
-      if (!finaleConcordante(finale, tour)) return resultat;
-      inscrireFinale.run(ligne.client, hacherFinale(finale, {
+      // La politique fixée à la réservation décide, pas le mode du registre qui reconcilie : une intention stricte
+      // ou ambiguë est close avec son statut natif, sans preuve v1 ; son reçu natif reste joignable ensuite.
+      if (politiqueFixee(ligne.client) !== 'historique' || !finaleConcordante(finale, tour)) return resultat;
+      const { changes } = inscrireFinale.run(ligne.client, hacherFinale(finale, {
         session: ligne.session, client: ligne.client, generation: ligne.generation, tour: tour.id, statut: tour.status,
       }));
-      return { ...resultat, finalePersistee: true };
+      return changes === 1 ? { ...resultat, finalePersistee: true } : resultat;
     });
   }
 
@@ -449,8 +544,10 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
     `),
     lire: db.prepare(`
       SELECT recus.client, recus.reponse, recus.item, recus.statut, recus.issue, recus.motif, recus.tronque, recus.sceau,
-        intentions.session, intentions.tour, intentions.generation, intentions.phase, intentions.statut_terminal
-      FROM recus_natifs_labo AS recus JOIN intentions USING (client)
+        intentions.session, intentions.tour, intentions.generation, intentions.phase, intentions.statut_terminal,
+        politiques_recu.politique
+      FROM recus_natifs_labo AS recus JOIN intentions ON intentions.client = recus.client
+        LEFT JOIN politiques_recu ON politiques_recu.client = recus.client
       WHERE recus.session = ? AND recus.tour = ?
       LIMIT 2
     `),
@@ -477,6 +574,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
       const ligne = lire.get(clientId);
       if (!ligne) return refus('intention_inconnue');
       if (ligne.generation !== generation) return refus('generation_invalide');
+      if (politiqueFixee(clientId) === 'historique') return refus('politique_historique');
       if (ligne.phase === 'reservee' || ligne.tour !== lue.tourId || ligne.session !== lue.threadId ||
           lireClotureOrpheline.get(clientId)) return refus('tour_non_atteste');
       const tour = lireTourNatif(ligne, thread);
@@ -516,6 +614,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
       if (lignes.length !== 1) return null;
       const [recu] = lignes;
       if (recu.session !== session || recu.tour !== tour ||
+          recu.politique === 'historique' ||
           recu.phase !== 'terminee' || recu.statut_terminal !== recu.statut || recu.item !== itemId ||
           !uuid.test(recu.generation) || lireClotureOrpheline.get(recu.client) ||
           !(recu.sceau instanceof Uint8Array) || recu.sceau.length !== 32) return null;

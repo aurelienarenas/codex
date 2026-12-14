@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -240,6 +240,37 @@ async function creerBancNatif(t, { admissionPartagee = false } = {}) {
     verifier: (registre, tour, message = tour.items.at(-1)) =>
       registre.verifierPreuveNativeLabo({ session, tour: tour.id, itemId: message.id, texte: message.text }),
   };
+}
+
+// Politique d’attestation par intention : outils de simulation d’une base antérieure au correctif.
+const finaleDe = (tour) => ({ projet: 'projet-A', itemId: tour.items.at(-1).id, texte: tour.items.at(-1).text });
+const verificationDe = (session, tour) => ({ ...finaleDe(tour), session, tour: tour.id });
+const colonnesHistoriques = ['client', 'session', 'generation', 'empreinte', 'phase', 'tour', 'statut_terminal'];
+
+// Empreinte v1 forgée hors registre, au format exact de la preuve finale historique.
+function injecterV1(banc, intention, tour) {
+  const { projet, itemId, texte: texteFinal } = finaleDe(tour);
+  const empreinte = createHmac('sha256', banc.cle).update(JSON.stringify([
+    'oxx/finale-app-server', 1, projet, intention.session, intention.clientId, intention.generation, tour.id,
+    itemId, texteFinal, tour.status,
+  ])).digest();
+  banc.lireDb((db) => db.prepare('INSERT INTO preuves_finales (client, empreinte) VALUES (?, ?)').run(intention.clientId, empreinte));
+}
+
+const finalesV1 = (banc, client) => banc.lireDb((db) =>
+  db.prepare('SELECT count(*) AS total FROM preuves_finales WHERE client = ?').get(client).total);
+
+const politiques = (banc) => banc.lireDb((db) => Object.fromEntries(
+  db.prepare('SELECT client, politique, origine FROM politiques_recu').all()
+    .map(({ client, politique, origine }) => [client, politique + '/' + origine])));
+
+// Ramène la base au schéma antérieur au correctif : ni table de politiques, ni déclencheurs associés.
+function retirerPolitiques(banc) {
+  banc.lireDb((db) => db.exec(`
+    DROP TRIGGER IF EXISTS finale_v1_politique_historique;
+    DROP TRIGGER IF EXISTS recu_natif_politique_compatible;
+    DROP TABLE IF EXISTS politiques_recu;
+  `));
 }
 
 if (process.argv[2] === '--enfant') {
@@ -1023,6 +1054,276 @@ if (process.argv[2] === '--enfant') {
       assert.equal(registre.attesterDrainageLabo({ ...intention, tour: tour.id, preuve: { travail: ouverts[0].id } }), true);
       assert.deepEqual(travaux(), []);
       assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
+    } finally { registre.fermer(); }
+  });
+
+  test('reprise stricte, historique puis stricte : aucune preuve v1, reçu absent puis tardif authentique', async (t) => {
+    const banc = await creerBancNatif(t);
+    const { intention } = banc;
+    const tour = tourNatif(intention);
+    const finale = finaleDe(tour);
+    const verification = verificationDe(banc.session, tour);
+    let registre = banc.ouvrirNatif();
+    try {
+      assert.equal(registre.reserver(intention).verdict, 'reservee');
+      assert.equal(registre.attesterDepart({ ...intention, tour: tour.id }), true);
+      banc.thread.turns.push(tour);
+    } finally { registre.fermer(); }
+
+    // Arrêt puis reprise par un lanceur historique : la finale concorde, mais la politique fixée gouverne.
+    registre = banc.ouvrir();
+    try {
+      assert.equal(registre.reserver(intention).verdict, 'intention_deja_enregistree');
+      assert.deepEqual(registre.reconcilier({ generation: banc.generation, thread: banc.thread, finale }),
+        { verdict: 'reconciliee', statut: 'completed' });
+      assert.equal(registre.verifierFinale(verification), false);
+    } finally { registre.fermer(); }
+    assert.equal(finalesV1(banc, intention.clientId), 0);
+    assert.deepEqual(politiques(banc), { [intention.clientId]: 'stricte_native/reservation' });
+    assert.deepEqual([colonnes(banc)[0].phase, colonnes(banc)[0].statut_terminal], ['terminee', 'completed']);
+    assert.ok(!(await readFile(banc.fichier)).includes(Buffer.from(finale.texte)));
+
+    // Reprise stricte : reçu absent, mauvais tour refusé, puis reçu tardif authentique.
+    registre = banc.ouvrirNatif();
+    const joindre = (preuve) => registre.attesterPreuveNativeLabo({ ...intention, thread: banc.thread, preuve }).verdict;
+    try {
+      assert.equal(banc.verifier(registre, tour), null);
+      assert.equal(joindre(preuveNative(intention, tour, { tourId: randomUUID() })), 'tour_non_atteste');
+      assert.equal(banc.recus(), 0);
+      assert.equal(joindre(preuveNative(intention, tour)), 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
+      assert.equal(registre.verifierFinale(verification), false);
+
+      // Empreinte v1 injectée : ignorée par le déclencheur, puis refusée par la vérification si elle passe.
+      injecterV1(banc, intention, tour);
+      assert.equal(finalesV1(banc, intention.clientId), 0);
+      banc.lireDb((db) => db.exec('DROP TRIGGER finale_v1_politique_historique'));
+      injecterV1(banc, intention, tour);
+      assert.equal(finalesV1(banc, intention.clientId), 1);
+      assert.equal(registre.verifierFinale(verification), false);
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
+      assert.equal(colonnes(banc)[0].statut_terminal, 'completed');
+    } finally { registre.fermer(); }
+
+    // Même en mode historique, l’empreinte v1 présente ne classe pas l’intention stricte.
+    registre = banc.ouvrir();
+    try { assert.equal(registre.verifierFinale(verification), false); }
+    finally { registre.fermer(); }
+  });
+
+  test('une insertion ignorée ne publie pas une preuve historique absente', async (t) => {
+    const banc = await creerBancFinale(t);
+    const { intention, thread, finale, verification } = banc;
+    const registre = banc.ouvrir();
+    try {
+      assert.equal(registre.reserver(intention).verdict, 'reservee');
+      banc.lireDb((db) => db.exec(`
+        CREATE TRIGGER ignorer_preuve_v1 BEFORE INSERT ON preuves_finales BEGIN
+          SELECT RAISE(IGNORE);
+        END;
+      `));
+      assert.deepEqual(registre.reconcilier({ generation: intention.generation, thread, finale }),
+        { verdict: 'reconciliee', statut: 'completed' });
+      assert.equal(registre.verifierHistorique(thread), true);
+      assert.equal(registre.verifierFinale(verification), false);
+    } finally { registre.fermer(); }
+  });
+
+  test('un tour partiel strict garde son classement partiel malgré un ancien candidat et une empreinte v1', async (t) => {
+    const banc = await creerBancNatif(t);
+    const { intention } = banc;
+    // Plafond atteint sur un tour natif achevé : l’ancien candidat de finale concorde quand même.
+    const tour = tourNatif(intention, { texteReponse: 'Réponse coupée au plafond PAR-01' });
+    const verification = verificationDe(banc.session, tour);
+    let registre = banc.ouvrirNatif();
+    try {
+      assert.equal(registre.reserver(intention).verdict, 'reservee');
+      banc.thread.turns.push(tour);
+    } finally { registre.fermer(); }
+    registre = banc.ouvrir();
+    try {
+      assert.deepEqual(registre.reconcilier({ generation: banc.generation, thread: banc.thread, finale: finaleDe(tour) }),
+        { verdict: 'reconciliee', statut: 'completed' });
+    } finally { registre.fermer(); }
+    banc.lireDb((db) => db.exec('DROP TRIGGER finale_v1_politique_historique'));
+    injecterV1(banc, intention, tour);
+    registre = banc.ouvrirNatif();
+    const joindre = (preuve) => registre.attesterPreuveNativeLabo({ ...intention, thread: banc.thread, preuve }).verdict;
+    try {
+      assert.equal(registre.verifierFinale(verification), false);
+      assert.equal(banc.verifier(registre, tour), null);
+      assert.equal(joindre(preuveNative(intention, tour, { ...plafond, tourId: randomUUID() })), 'tour_non_atteste');
+      assert.equal(joindre(preuveNative(intention, tour, plafond)), 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'partielle' });
+      assert.equal(registre.verifierFinale(verification), false);
+      assert.deepEqual(politiques(banc), { [intention.clientId]: 'stricte_native/reservation' });
+    } finally { registre.fermer(); }
+  });
+
+  test('deux politiques mêlées dans une base et un fil restent chacune dans sa voie', async (t) => {
+    const banc = await creerBancNatif(t);
+    const histo = banc.intention;
+    const strict = banc.nouvelleIntention('Question stricte fictive MIX-01.');
+    const tourH = tourNatif(histo);
+    const tourS = tourNatif(strict, { texteReponse: 'Réponse stricte fictive MIX-01.' });
+    const ordinaire = banc.ouvrir();
+    const natif = banc.ouvrirNatif();
+    try {
+      assert.equal(ordinaire.reserver(histo).verdict, 'reservee');
+      banc.thread.turns.push(tourH);
+      assert.deepEqual(ordinaire.reconcilier({ generation: banc.generation, thread: banc.thread, finale: finaleDe(tourH) }),
+        { verdict: 'reconciliee', statut: 'completed', finalePersistee: true });
+      assert.equal(natif.reserver(strict).verdict, 'reservee');
+      banc.thread.turns.push(tourS);
+      assert.deepEqual(natif.reconcilier({ generation: banc.generation, thread: banc.thread, finale: finaleDe(tourS) }),
+        { verdict: 'reconciliee', statut: 'completed' });
+
+      for (const registre of [ordinaire, natif]) {
+        assert.equal(registre.verifierFinale(verificationDe(banc.session, tourH)), true);
+        assert.equal(registre.verifierFinale(verificationDe(banc.session, tourS)), false);
+        assert.equal(registre.verifierHistorique(banc.thread), true);
+      }
+      const joindre = (intention, tour) => natif.attesterPreuveNativeLabo({
+        ...intention, thread: banc.thread, preuve: preuveNative(intention, tour) }).verdict;
+      assert.equal(joindre(histo, tourH), 'politique_historique');
+      assert.equal(joindre(strict, tourS), 'preuve_enregistree');
+      assert.equal(banc.verifier(natif, tourH), null);
+      assert.deepEqual(banc.verifier(natif, tourS), { issue: 'complete' });
+      assert.throws(() => banc.lireDb((db) => db.prepare(`
+        INSERT INTO recus_natifs_labo VALUES (?, ?, ?, ?, ?, 'completed', 'complete', 'word', 0, zeroblob(32))
+      `).run(histo.clientId, banc.session, tourH.id, idOpaque('resp_'), tourH.items[1].id)), /intention historique/u);
+      assert.equal(banc.recus(), 1);
+      assert.deepEqual(politiques(banc), {
+        [histo.clientId]: 'historique/reservation', [strict.clientId]: 'stricte_native/reservation',
+      });
+    } finally { natif.fermer(); ordinaire.fermer(); }
+  });
+
+  test('répéter un client connu ne promeut ni ne rétrograde sa politique, immuable en base', async (t) => {
+    const banc = await creerBancNatif(t);
+    const strict = banc.intention;
+    const histo = banc.nouvelleIntention('Question historique fictive REP-01.');
+    const tourS = tourNatif(strict);
+    const natif = banc.ouvrirNatif();
+    const ordinaire = banc.ouvrir();
+    const attendu = () => ({
+      [strict.clientId]: 'stricte_native/reservation', [histo.clientId]: 'historique/reservation',
+    });
+    try {
+      banc.demarrer(natif, strict, tourS);
+      for (const registre of [ordinaire, natif]) {
+        assert.equal(registre.reserver(strict).verdict, 'intention_deja_enregistree');
+        assert.equal(registre.reserver({ ...strict, texte: conflit }).verdict, 'intention_conflictuelle');
+      }
+      banc.finir(ordinaire, strict, tourS);
+      assert.equal(ordinaire.reserver(histo).verdict, 'reservee');
+      for (const registre of [natif, ordinaire, natif]) {
+        assert.equal(registre.reserver(histo).verdict, 'intention_deja_enregistree');
+        assert.equal(registre.reserver(strict).verdict, 'intention_deja_enregistree');
+      }
+      assert.deepEqual(politiques(banc), attendu());
+      assert.throws(() => banc.lireDb((db) => db.exec("UPDATE politiques_recu SET politique = 'stricte_native'")),
+        /immuable/u);
+      assert.throws(() => banc.lireDb((db) => db.exec('DELETE FROM politiques_recu')), /immuable/u);
+      assert.deepEqual(politiques(banc), attendu());
+    } finally { ordinaire.fermer(); natif.fermer(); }
+  });
+
+  test('une base purement historique migre deux fois sans toucher ses preuves v1 ni l’admission', async (t) => {
+    const banc = await creerBancFinale(t, { admissionPartagee: true });
+    const { intention, finale, thread, verification } = banc;
+    const suivante = { ...intention, clientId: randomUUID(), texte: conflit };
+    let registre = banc.ouvrir();
+    try {
+      assert.equal(registre.reserver(intention).verdict, 'reservee');
+      assert.equal(registre.reconcilier({ generation: intention.generation, thread, finale }).finalePersistee, true);
+      assert.equal(registre.reserver(suivante).verdict, 'reservee');
+    } finally { registre.fermer(); }
+    retirerPolitiques(banc);
+    const etat = () => banc.lireDb((db) => ({
+      admission: { ...db.prepare('SELECT * FROM admission').get() },
+      travaux: db.prepare('SELECT id FROM travaux_ouverts').all().map(({ id }) => id),
+      intentions: db.prepare('SELECT * FROM intentions ORDER BY client').all().map((ligne) => ({ ...ligne })),
+      finales: db.prepare('SELECT count(*) AS total FROM preuves_finales').get().total,
+    }));
+    const avant = etat();
+    assert.equal(avant.travaux.length, 1);
+
+    // Première ouverture historique, puis stricte : la seconde migration ne change rien.
+    for (const options of [{}, { preuveNativeStricteLabo: true }]) {
+      registre = banc.ouvrir(options);
+      try {
+        assert.deepEqual(politiques(banc), {
+          [intention.clientId]: 'historique/migration', [suivante.clientId]: 'historique/migration',
+        });
+        assert.equal(registre.verifierFinale(verification), true);
+        assert.equal(registre.lireDisponibilite().motif, 'travail_ouvert');
+        assert.equal(registre.reserver({ ...intention, clientId: randomUUID() }).verdict, 'intention_en_attente');
+        assert.equal(registre.reserver(suivante).verdict, 'intention_deja_enregistree');
+        assert.deepEqual(etat(), avant);
+        assert.deepEqual(Object.keys(colonnes(banc)[0]), colonnesHistoriques);
+      } finally { registre.fermer(); }
+    }
+  });
+
+  test('une base antérieure ouverte en strict conserve ses reçus et traite prudemment les lignes ambiguës', async (t) => {
+    const banc = await creerBancNatif(t);
+    const avecRecu = banc.intention;
+    const ambigue = banc.nouvelleIntention('Question ambiguë fictive MIG-01.');
+    const ouverte = banc.nouvelleIntention('Question ouverte fictive MIG-02.');
+    const tour1 = tourNatif(avecRecu);
+    const tour2 = tourNatif(ambigue, { texteReponse: 'Réponse ambiguë fictive MIG-01.' });
+    const tour3 = tourNatif(ouverte, { texteReponse: 'Réponse tardive fictive MIG-02.' });
+    const verifier = (registre, tour) => registre.verifierFinale(verificationDe(banc.session, tour));
+    let registre = banc.ouvrirNatif();
+    try {
+      banc.demarrer(registre, avecRecu, tour1);
+      banc.finir(registre, avecRecu, tour1);
+      assert.equal(registre.attesterPreuveNativeLabo({ ...avecRecu, thread: banc.thread,
+        preuve: preuveNative(avecRecu, tour1) }).verdict, 'preuve_enregistree');
+      banc.demarrer(registre, ambigue, tour2);
+      banc.finir(registre, ambigue, tour2);
+      banc.demarrer(registre, ouverte, tour3);
+    } finally { registre.fermer(); }
+    // Schéma antérieur, et preuves v1 écrites par le défaut corrigé (reçu présent) ou sans provenance (sans reçu).
+    retirerPolitiques(banc);
+    injecterV1(banc, avecRecu, tour1);
+    injecterV1(banc, ambigue, tour2);
+    const migrees = {
+      [avecRecu.clientId]: 'stricte_native/migration', [ambigue.clientId]: 'indeterminee/migration',
+      [ouverte.clientId]: 'indeterminee/migration',
+    };
+
+    for (let passage = 0; passage < 2; passage += 1) {
+      registre = banc.ouvrir();
+      try {
+        assert.deepEqual(politiques(banc), migrees);
+        assert.equal(verifier(registre, tour1), false);
+        assert.equal(verifier(registre, tour2), true);
+        assert.equal(registre.lireDisponibilite().intention.clientId, ouverte.clientId);
+      } finally { registre.fermer(); }
+    }
+
+    registre = banc.ouvrirNatif();
+    const joindre = (intention, tour) => registre.attesterPreuveNativeLabo({
+      ...intention, thread: banc.thread, preuve: preuveNative(intention, tour) }).verdict;
+    try {
+      assert.deepEqual(banc.verifier(registre, tour1), { issue: 'complete' });
+      assert.equal(verifier(registre, tour1), false);
+      assert.equal(verifier(registre, tour2), true);
+      // Ligne ouverte ambiguë : close avec son statut natif, sans nouvelle preuve v1 ; reçu tardif joignable.
+      assert.deepEqual(registre.reconcilier({ generation: banc.generation, thread: banc.thread, finale: finaleDe(tour3) }),
+        { verdict: 'reconciliee', statut: 'completed' });
+      assert.equal(finalesV1(banc, ouverte.clientId), 0);
+      assert.equal(verifier(registre, tour3), false);
+      assert.equal(joindre(ouverte, tour3), 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour3), { issue: 'complete' });
+      // Un reçu tardif authentique sur la ligne ambiguë prime sur sa preuve v1, sans changer la politique stockée.
+      assert.equal(joindre(ambigue, tour2), 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour2), { issue: 'complete' });
+      assert.equal(verifier(registre, tour2), false);
+      assert.deepEqual(politiques(banc), migrees);
+      assert.equal(registre.lireDisponibilite().intention, undefined);
     } finally { registre.fermer(); }
   });
 }

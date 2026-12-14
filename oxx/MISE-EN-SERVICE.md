@@ -235,6 +235,8 @@ En copie, le registre scelle un reçu natif strict pour le message et le tour ex
 
 Le lanceur du pont expose cette voie en copie via `--qwen4-labo-preuve-native`, avec un budget explicite et le moteur de laboratoire sur `127.0.0.1:18081`. Trois passages avec le vrai pont et un moteur CPU recompilé retrouvent le texte complet attesté et le texte partiel après arrêt et relance du pont. Chaque passage traite deux demandes de génération, refuse les deux rejeux et dure de 2,17 à 2,34 s. Un passage avec le moteur sans motif natif conserve les deux textes sans attestation. Les 191 tests passent en 6,47 s. La recette terrain avec Qwen4 et les trois clients reste à faire.
 
+Le registre du candidat fixe la politique de reçu à la réservation. Une intention native sans reçu garde son texte et le statut du tour, même après réouverture en mode historique. Le mode strict peut joindre ensuite le reçu natif vérifié. Les preuves historiques valides restent lisibles. Un binaire antérieur ignore cette politique à la lecture. Sa reprise doit partir d’une sauvegarde vérifiée d’avant migration et tenir compte des tours créés depuis le point de retour. La qualification de cette reprise se fait en copie.
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
