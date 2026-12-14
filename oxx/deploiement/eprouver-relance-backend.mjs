@@ -8,9 +8,19 @@ import { createInterface } from 'node:readline';
 import { setTimeout as attendre } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { examinerEtatReprise, qualifierRepriseAutomatique } from './verifier-etat-reprise.mjs';
 
 const codePanne = 42;
 const commande = (dossier, action) => join(dossier, `ordre-${action}`);
+const arretCampagne = (dossier) => join(dossier, 'ordre-arret-campagne');
+const scriptPlanificateur = fileURLToPath(new URL('eprouver-relance-backend.ps1', import.meta.url));
+
+async function appelerPlanificateur(dossier, identifiant, operation, options = []) {
+  const { stdout } = await promisify(execFile)('pwsh', ['-NoProfile', '-NonInteractive', '-File', scriptPlanificateur,
+    '-Operation', operation, '-Dossier', dossier, '-Identifiant', identifiant, ...options],
+  { windowsHide: true, timeout: 15_000 });
+  if (stdout.trim()) return JSON.parse(stdout);
+}
 
 async function lireSiPresent(chemin) {
   try { return await readFile(chemin, 'utf8'); }
@@ -28,14 +38,14 @@ async function attendrePreuve(lire, delai, message, signal) {
   assert.fail(message);
 }
 
-async function executerAction(configuration) {
-  const { dossier, demo, binaire, env } = JSON.parse(await readFile(configuration, 'utf8'));
+async function publier(chemin, valeur) {
+  await writeFile(chemin + '.tmp', JSON.stringify(valeur), { flag: 'wx' });
+  await rename(chemin + '.tmp', chemin);
+}
+
+async function executerBackend({ dossier, demo, binaire, env, superviser, identifiant }) {
   const action = randomUUID();
-  async function preuve(nom, valeur) {
-    const chemin = join(dossier, `${nom}-${action}.json`);
-    await writeFile(chemin + '.tmp', JSON.stringify(valeur), { flag: 'wx' });
-    await rename(chemin + '.tmp', chemin);
-  }
+  const preuve = (nom, valeur) => publier(join(dossier, `${nom}-${action}.json`), valeur);
   const injection = `import { readFileSync } from 'node:fs';
     process.once('beforeExit', () => {
       try {
@@ -57,17 +67,39 @@ async function executerAction(configuration) {
       fin.then(() => assert.fail('Le backend planifié a quitté avant écoute. ' + diagnostic)),
     ]);
     assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+$/u);
-    await preuve('ecoute', { action, url, pid: backend.pid, controleur: process.pid });
-    await Promise.race([
-      attendrePreuve(() => lireSiPresent(commande(dossier, action)), 130_000, 'Aucun ordre terminal du banc.', attenteOrdre.signal),
+    const options = ['-Backend', String(backend.pid), '-Controleur', String(process.pid), '-Port', new URL(url).port];
+    let appServer;
+    if (superviser) {
+      const observation = await appelerPlanificateur(dossier, identifiant, 'Observer', options);
+      assert.equal(observation.ecouteVerifiee, true);
+      assert.equal(observation.descendants.length, 1, 'Le superviseur doit identifier le descendant avant la panne.');
+      [appServer] = observation.descendants;
+    }
+    await preuve('ecoute', { action, url, pid: backend.pid, controleur: process.pid, ecouteMs: Date.now() });
+    async function lireOrdre() {
+      return await lireSiPresent(commande(dossier, action)) ?? await lireSiPresent(arretCampagne(dossier));
+    }
+    const ordre = await Promise.race([
+      attendrePreuve(lireOrdre, 130_000, 'Aucun ordre terminal du banc.', attenteOrdre.signal),
       fin.then(() => assert.fail('Le backend planifié a quitté sans ordre. ' + diagnostic)),
     ]);
+    assert.ok(ordre === 'panne' || ordre === 'arreter', 'Ordre de laboratoire inconnu.');
     backend.stdin.end('q\n');
     const [code, signal] = await fin;
-    await preuve('sortie', { code, signal });
+    const sortieMs = Date.now();
+    let etatArrete;
+    let reprise;
+    if (superviser && code === codePanne) {
+      const observation = await appelerPlanificateur(dossier, identifiant, 'Observer', [...options, '-AppServer', String(appServer)]);
+      const sortieAppServer = observation.appServerAbsent === true && !observation.descendants.length &&
+        !observation.backendPresent && observation.portLibre;
+      etatArrete = examinerEtatReprise(dossier);
+      reprise = qualifierRepriseAutomatique(etatArrete, sortieAppServer);
+    }
+    await preuve('sortie', { code, signal, sortieMs, etatArrete, reprise });
     assert.equal(signal, null);
     assert.ok(code === 0 || code === codePanne, diagnostic);
-    process.exitCode = code;
+    return { code, ordre, reprise };
   } finally {
     attenteOrdre.abort();
     lignes.close();
@@ -77,21 +109,34 @@ async function executerAction(configuration) {
   }
 }
 
-export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal }) {
+async function executerAction(configuration) {
+  const labo = JSON.parse(await readFile(configuration, 'utf8'));
+  let resultat = await executerBackend(labo);
+  if (labo.superviser) {
+    const abandon = await lireSiPresent(arretCampagne(labo.dossier)) === 'arreter';
+    const relances = Number(!abandon && resultat.code === codePanne &&
+      resultat.ordre !== 'arreter' && resultat.reprise?.autorisee === true);
+    if (relances) resultat = await executerBackend(labo);
+    let motif = resultat.reprise?.motif ?? 'budget_epuise';
+    if (abandon || resultat.ordre === 'arreter') motif = 'arret_volontaire';
+    await publier(join(labo.dossier, 'superviseur.json'), {
+      controleur: process.pid, relances, codeFinal: resultat.code, motif,
+    });
+  }
+  process.exitCode = resultat.code;
+}
+
+export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal, superviser = false }) {
   assert.equal(process.platform, 'win32');
   const identifiant = randomUUID();
-  const script = fileURLToPath(new URL('eprouver-relance-backend.ps1', import.meta.url));
   const connus = new Set();
   let actif;
   let premier;
   let relance;
+  let premiereSortie;
+  let bilanSuperviseur;
 
-  async function planificateur(operation, options = []) {
-    const { stdout } = await promisify(execFile)('pwsh', ['-NoProfile', '-NonInteractive', '-File', script,
-      '-Operation', operation, '-Dossier', dossier, '-Identifiant', identifiant, ...options],
-    { windowsHide: true, timeout: 15_000 });
-    if (stdout.trim()) return JSON.parse(stdout);
-  }
+  const planificateur = (operation, options) => appelerPlanificateur(dossier, identifiant, operation, options);
 
   async function lireEcoute() {
     const entrees = (await readdir(dossier)).filter((nom) =>
@@ -112,32 +157,59 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
     assert.equal(etat.etat, 'Running');
     assert.equal(etat.ecouteVerifiee, true, 'Le port loopback doit appartenir au backend planifié.');
     assert.equal(etat.descendants.length, 1, 'Le descendant app-server est absent ou ambigu.');
-    return { ...ecoute, appServer: etat.descendants[0] };
+    assert.ok(Number.isFinite(Date.parse(etat.creationBackend)), 'La création du backend doit être datée par CIM.');
+    return { ...ecoute, appServer: etat.descendants[0], creation: etat.creationBackend };
   }
 
-  async function arreter(panne = false) {
+  async function arreter(panne = false, motifRefus) {
     if (!actif) return;
-    const { action, pid } = actif;
+    const { action, pid, controleur, url } = actif;
     await writeFile(commande(dossier, action), panne ? 'panne' : 'arreter', { flag: 'wx' });
     const sortie = await attendrePreuve(() => lireSiPresent(join(dossier, `sortie-${action}.json`)),
-      10_000, 'Aucune sortie du backend planifié.');
-    assert.deepEqual(JSON.parse(sortie), { code: panne ? codePanne : 0, signal: null });
+      20_000, 'Aucune sortie du backend planifié.');
+    const preuve = JSON.parse(sortie);
+    assert.equal(preuve.code, panne ? codePanne : 0);
+    assert.equal(preuve.signal, null);
     actif = undefined;
-    const etat = await planificateur('Observer', ['-Backend', String(pid)]);
+    const options = ['-Backend', String(pid), '-Controleur', String(controleur), '-Port', new URL(url).port];
+    const etat = await planificateur('Observer', options);
     assert.deepEqual(etat.descendants, [], 'L’ancien backend possède encore un descendant app-server.');
-    if (panne) assert.equal(etat.dernierCode, codePanne, 'Le Planificateur doit constater la sortie en échec.');
+    assert.equal(etat.backendPresent, false);
+    assert.equal(etat.portLibre, true);
+    if (!superviser && panne) {
+      assert.equal(etat.dernierCode, codePanne, 'Le Planificateur doit constater la sortie en échec.');
+    }
+    if (superviser && panne && !relance) {
+      premiereSortie = preuve;
+      assert.deepEqual(preuve.reprise, motifRefus ? { autorisee: false, motif: motifRefus } : { autorisee: true });
+    }
+    if (superviser && (!panne || relance || motifRefus)) {
+      const recu = await attendrePreuve(() => lireSiPresent(join(dossier, 'superviseur.json')),
+        5000, 'Le superviseur n’a pas attesté sa sortie.');
+      bilanSuperviseur = JSON.parse(recu);
+      assert.deepEqual(bilanSuperviseur, { controleur, relances: Number(Boolean(relance)),
+        codeFinal: panne ? codePanne : 0, motif: motifRefus ?? (panne ? 'budget_epuise' : 'arret_volontaire') });
+      await attendrePreuve(async () => {
+        const fin = await planificateur('Observer', options);
+        if (fin.etat === 'Ready' && !fin.controleurPresent && fin.dernierCode === preuve.code) return true;
+      }, 5000, 'Le superviseur ou la tâche de laboratoire ne s’est pas arrêté.');
+      const ecoutes = (await readdir(dossier)).filter((nom) => /^ecoute-[a-f0-9-]+\.json$/u.test(nom));
+      assert.equal(ecoutes.length, relance ? 2 : 1, 'Un backend supplémentaire a démarré.');
+    }
+    return preuve.etatArrete;
   }
 
-  await writeFile(join(dossier, 'planificateur.json'), JSON.stringify({ dossier, demo, binaire, env }), { flag: 'wx' });
+  await writeFile(join(dossier, 'planificateur.json'), JSON.stringify({ dossier, demo, binaire, env, superviser, identifiant }), { flag: 'wx' });
   return {
     async demarrer() {
       if (!premier) {
-        await planificateur('Demarrer', ['-Node', process.execPath]);
-        const ecoute = await attendrePreuve(lireEcoute, 12_000, 'Le Planificateur n’a pas lancé le backend.', signal);
+        await planificateur('Demarrer', ['-Node', process.execPath, ...(superviser ? ['-Superviser'] : [])]);
+        const ecoute = await attendrePreuve(lireEcoute, 20_000, 'Le Planificateur n’a pas lancé le backend.', signal);
         premier = await verifierEcoute(ecoute);
         return premier.url;
       }
-      const limite = performance.now() + 78_000;
+      const attenteMs = superviser ? 20_000 : 78_000;
+      const limite = performance.now() + attenteMs;
       let ecoute;
       while (performance.now() < limite && !ecoute) {
         signal?.throwIfAborted();
@@ -145,26 +217,37 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
         if (!ecoute) await attendre(100, undefined, { signal });
       }
       if (!ecoute) {
-        const etat = await planificateur('Observer', ['-Backend', String(premier.pid)]);
-        assert.fail('Aucune relance native dans les 78 s après un seul Start-ScheduledTask et une sortie 42 attestée. ' +
+        const etat = await planificateur('Observer', ['-Backend', String(premier.pid),
+          '-Controleur', String(premier.controleur), '-Port', new URL(premier.url).port,
+          '-AppServer', String(premier.appServer)]);
+        assert.fail(`Aucune relance dans les ${attenteMs / 1000} s après un seul Start-ScheduledTask et une sortie 42 attestée. ` +
           JSON.stringify({ etat, backend: premier }));
       }
       relance = await verifierEcoute(ecoute);
+      assert.notEqual(relance.action, premier.action);
       assert.notEqual(relance.pid, premier.pid);
-      assert.notEqual(relance.controleur, premier.controleur);
+      assert.equal(relance.controleur === premier.controleur, superviser);
       assert.notEqual(relance.appServer, premier.appServer);
-      assert.notEqual(relance.url, premier.url);
+      assert.ok(Date.parse(relance.creation) > Date.parse(premier.creation));
       return relance.url;
     },
     arreter,
     bilan() {
-      return { demarragesManuels: 1, sortiesInjectees: 1, relancesNatives: 1, codePanne,
-        backendPids: [premier.pid, relance.pid], appServerPids: [premier.appServer, relance.appServer],
-        ports: [premier.url, relance.url].map((url) => Number(new URL(url).port)) };
+      const processus = [premier, relance].filter(Boolean);
+      return { demarragesManuels: 1, codePanne,
+        ...(superviser ? { ...bilanSuperviseur, repriseQualifiee: premiereSortie.reprise.autorisee,
+          ...(relance && { repriseEnMs: relance.ecouteMs - premiereSortie.sortieMs }) } :
+          { sortiesInjectees: 1, relancesNatives: 1 }),
+        backendPids: processus.map(({ pid }) => pid), appServerPids: processus.map(({ appServer }) => appServer),
+        ports: processus.map(({ url }) => Number(new URL(url).port)) };
     },
     async nettoyer() {
-      try { await arreter(); }
-      finally { await planificateur('Nettoyer'); }
+      try {
+        if (superviser) await writeFile(arretCampagne(dossier), 'arreter', { flag: 'wx' });
+        await arreter();
+      } finally {
+        await planificateur('Nettoyer', superviser ? ['-Superviser'] : []);
+      }
     },
   };
 }

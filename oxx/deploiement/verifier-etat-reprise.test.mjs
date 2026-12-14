@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { examinerEtatReprise } from './verifier-etat-reprise.mjs';
+import { examinerEtatReprise, qualifierRepriseAutomatique } from './verifier-etat-reprise.mjs';
 
 test('observe sans écriture le profil local, une référence extérieure et une intention ouverte', async (t) => {
   const racine = await mkdtemp(join(tmpdir(), 'oxx-etat-reprise-'));
@@ -46,6 +46,15 @@ test('observe sans écriture le profil local, une référence extérieure et une
     assert.equal(positif.registre.preuvesFinales, 1);
     assert.equal(positif.profilVerrouille, false);
     assert.deepEqual(await Promise.all(fichiers.map((fichier) => readFile(fichier))), avant);
+    assert.deepEqual(qualifierRepriseAutomatique(positif, true), { autorisee: true });
+    for (const sortie of [false, undefined, 'observee']) {
+      assert.deepEqual(qualifierRepriseAutomatique(positif, sortie),
+        { autorisee: false, motif: 'sortie_app_server_non_prouvee' });
+    }
+    await writeFile(join(etat, '.verrou'), 'Témoin de verrou.');
+    const profilOccupe = examinerEtatReprise(racine);
+    assert.equal(profilOccupe.verdict, 'coherent');
+    assert.deepEqual(qualifierRepriseAutomatique(profilOccupe, true), { autorisee: false, motif: 'profil_verrouille' });
 
     const mettreAJour = natif.prepare('UPDATE threads SET rollout_path = ?');
     mettreAJour.run(externe);
@@ -53,11 +62,12 @@ test('observe sans écriture le profil local, une référence extérieure et une
     assert.equal(examinerEtatReprise(racine).verdict, 'a_verifier');
     mettreAJour.run(local);
     registre.exec("INSERT INTO intentions VALUES ('depart_atteste')");
-    await writeFile(join(etat, '.verrou'), 'Témoin de verrou.');
+    await rm(join(etat, '.verrou'));
     const enCours = examinerEtatReprise(racine);
     assert.equal(enCours.verdict, 'a_verifier');
     assert.equal(enCours.registre.intentionsOuvertes, 1);
-    assert.ok(enCours.profilVerrouille);
+    assert.equal(enCours.profilVerrouille, false);
+    assert.deepEqual(qualifierRepriseAutomatique(enCours, true), { autorisee: false, motif: 'etat_incoherent' });
   } finally {
     natif.close();
     registre.close();

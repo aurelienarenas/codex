@@ -17,10 +17,15 @@ import { examinerEtatReprise } from './verifier-etat-reprise.mjs';
 
 const [binaire, option, ...extra] = process.argv.slice(2);
 const repriseFermee = option === '--reprise-fermee';
-const reprisePlanifiee = option === '--relance-planifiee';
+const epuiserBudget = option === '--relance-supervisee-budget';
+const conserverIntention = option === '--relance-supervisee-fermee';
+const repriseSupervisee = option === '--relance-supervisee' || epuiserBudget || conserverIntention;
+const reprisePlanifiee = option === '--relance-planifiee' || repriseSupervisee;
 assert.ok(isAbsolute(binaire ?? '') && !extra.length &&
-  [undefined, '--migration', '--transfert-passerelle', '--reprise-fermee', '--relance-planifiee'].includes(option),
-  'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX [--migration|--transfert-passerelle|--reprise-fermee|--relance-planifiee]');
+  (reprisePlanifiee || [undefined, '--migration', '--transfert-passerelle', '--reprise-fermee'].includes(option)),
+  'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX ' +
+    '[--migration|--transfert-passerelle|--reprise-fermee|--relance-planifiee|' +
+    '--relance-supervisee|--relance-supervisee-budget|--relance-supervisee-fermee]');
 
 const hote = '127.0.0.1';
 const portService = 8507;
@@ -94,11 +99,11 @@ async function demarrerBackend(script = demo) {
   portBackend = port;
 }
 
-async function arreterBackend(panne = false) {
+async function arreterBackend(panne = false, motifRefus) {
   if (planification) {
-    await planification.arreter(panne);
+    const etatArrete = await planification.arreter(panne, motifRefus);
     portBackend = undefined;
-    return;
+    return etatArrete;
   }
   if (!backend) return;
   const { lancement, fin, lignes } = backend;
@@ -278,7 +283,8 @@ campagne: try {
   } finally { db.close(); }
 
   if (reprisePlanifiee) {
-    planification = await ouvrirRelanceBackend({ dossier, demo, binaire, env, signal: interruption.signal });
+    planification = await ouvrirRelanceBackend({ dossier, demo, binaire, env,
+      signal: interruption.signal, superviser: repriseSupervisee });
   }
 
   passerelle.listen(0, hote);
@@ -390,11 +396,33 @@ campagne: try {
     await verifierFermeture(accesAvant, avant.epoque);
   }
 
+  if (conserverIntention) {
+    const demandeOuverte = { epoque: avant.epoque, texte: 'Attends une interruption.', clientId: randomUUID() };
+    const tourOuvert = await appeler(demarrageTour, { ...accesAvant, donnees: demandeOuverte });
+    assert.equal(tourOuvert.statut, 200);
+    const attenteOuverture = performance.now();
+    for (;;) {
+      const journal = await lireJournal(cible, accesAvant);
+      if (journal.elements.some((ligne) => ligne.tour === tourOuvert.corps.tour && ligne.texte?.includes('Le flux reste ouvert'))) break;
+      assert.ok(mesurer(attenteOuverture) < 8000, 'Le simulateur doit signaler que son flux reste ouvert.');
+      await attendre(35);
+    }
+    const etatArrete = await arreterBackend(true, 'etat_incoherent');
+    assert.equal(etatArrete.registre.intentionsOuvertes, 1);
+    assert.equal(etatArrete.profilVerrouille, false);
+    const preuvesApres = lirePreuves();
+    assert.deepEqual(preuvesApres.find(({ client }) => client === intention.clientId), preuves[0]);
+    assert.equal(preuvesApres.find(({ client }) => client === demandeOuverte.clientId)?.statut_terminal, null);
+    await verifierEtat(503, 'inconnu', false);
+    bilan = { version, superviseur: planification.bilan(), etatArrete, dureeMs: mesurer(debut) };
+    break campagne;
+  }
+
   const arret = performance.now();
-  await arreterBackend(reprisePlanifiee);
+  const etatEntreProcessus = await arreterBackend(reprisePlanifiee);
   const arretMs = mesurer(arret);
   const reprise = performance.now();
-  const etatArrete = examinerEtatReprise(dossier);
+  const etatArrete = etatEntreProcessus ?? examinerEtatReprise(dossier);
   assert.equal(etatArrete.verdict, 'coherent');
   assert.equal(etatArrete.profilVerrouille, false);
   assert.equal(etatArrete.tracesLocales, 1);
@@ -426,7 +454,7 @@ campagne: try {
     retourHistorique = { health: 503, disponibiliteBackend: 404, disponibiliteMs, compteEtJournalMs: mesurer(retour) };
   }
 
-  await arreterBackend();
+  await arreterBackend(epuiserBudget);
   const artefacts = (await readdir(dossier)).filter((nom) => nom.startsWith('web-codex-cpu-'));
   assert.equal(artefacts.length, historiqueDemo ? 3 : 2);
   const mesures = await Promise.all(artefacts.map(async (nom) =>
@@ -437,7 +465,7 @@ campagne: try {
     assert.equal(panne, undefined);
   }
   bilan = { version, ...(historiqueDemo && { revisionHistorique, disponibiliteBackendHistorique: 404, retourHistorique }),
-    ...(planification && { planificateur: planification.bilan() }),
+    ...(planification && (repriseSupervisee ? { superviseur: planification.bilan() } : { planificateur: planification.bilan() })),
     disponibilite: repriseFermee ? [200, 503, 503, 503, 200] : [historiqueDemo ? 503 : 200, 503, 200],
     ...(repriseFermee && { maintenance: { lecturesAuthentifiees: 2, refusAvantAdmission: 2, requetesAjoutees: 0 } }),
     disponibiliteBackend: 'pret', compteReauthentifie: true,

@@ -90,6 +90,13 @@ export function examinerEtatReprise(chemin) {
   }
 }
 
+export function qualifierRepriseAutomatique(etat, preuveSortieAppServer) {
+  if (etat?.verdict !== 'coherent') return { autorisee: false, motif: 'etat_incoherent' };
+  if (etat.profilVerrouille !== false) return { autorisee: false, motif: 'profil_verrouille' };
+  if (preuveSortieAppServer !== true) return { autorisee: false, motif: 'sortie_app_server_non_prouvee' };
+  return { autorisee: true };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const resultat = examinerEtatReprise(process.argv[2]);
   console.log(JSON.stringify(resultat));
