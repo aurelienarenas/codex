@@ -93,6 +93,16 @@ La passerelle consulte la route locale versionnée `/disponibilite`. L’app-ser
 
 Sur `/health`, les verdicts `pret` et `occupe` renvoient HTTP 200 quand les journaux sont consultables. `indisponible` et `inconnu` renvoient HTTP 503. Le champ `lecture` signale séparément l’accès aux journaux. Une ancienne version du backend dépourvue du contrat renvoie `inconnu` à travers la nouvelle passerelle. Vérifier les deux composants sur la même révision avant de juger la disponibilité. Une réponse de santé ne réserve pas de GPU.
 
+### Précontrôle du moteur depuis OXX
+
+```powershell
+pwsh -NoProfile -File oxx/deploiement/precontroler-corex.ps1
+```
+
+Le relevé consulte la passerelle, le backend, le registre local OXX et les slots de Qwen4, sans appeler Pi Web ni Bonsai. Il lit le catalogue du profil et les compteurs d’intentions en lecture seule. La clé du moteur sert uniquement à l’appel local `/slots`. La sonde encadre cet appel par deux observations du même processus propriétaire.
+
+Le 14 décembre à 08 h 43, le relevé indique `pret` sur la passerelle, HTTP 404 sur `/disponibilite`, zéro travail dans le registre OXX, zéro connexion moteur établie et un slot inactif. Qwen4 écoute aussi hors boucle locale sur 8081. Le résultat décrit un instant d’observation. Avant une permutation, la fermeture des départs doit inclure OXX, les secours et les accès qui peuvent joindre directement le moteur. Le repli Pi Web/Bonsai reste séparé du portail OXX public.
+
 ## Vérification des clients
 
 Les quatre accès utilisent le même backend, le même moteur et les mêmes droits par projet. Le contrôle final se fait dans un projet de test avec un fil commun. Laisser Pi Web disponible jusqu’à la validation du retour arrière.
