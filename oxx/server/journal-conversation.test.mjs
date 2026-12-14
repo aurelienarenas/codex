@@ -386,3 +386,147 @@ test('une demande d’écriture hors du périmètre est refusée avant publicati
   assert.deepEqual(await journal.repondre({ ...choix, choix: { ecriture: 'Autoriser' } }, assert.fail),
     { verdict: 'demande_indisponible' });
 });
+
+// Tour natif après un appel MCP écho (forme relue sur l’app-server 0.174) : commentaire, appel, finale explicite.
+const commentaireOutil = 'Je consulte l’outil écho fictif.';
+const tourOutil = (texteFinal = texteComplet) => [
+  { id: 'u', type: 'userMessage', content: [{ type: 'text', text: 'Question fictive.' }] },
+  { id: 'c', type: 'agentMessage', phase: 'commentary', text: commentaireOutil },
+  { id: 'call_echo', type: 'mcpToolCall', server: 'echo-synthetique', tool: 'echo', status: 'completed' },
+  { id: 'f', type: 'agentMessage', phase: 'final_answer', text: texteFinal },
+];
+// Vérificateur volontairement permissif : seule la sélection du journal peut alors refuser un classement.
+const permissif = ({ texte }) => ({ issue: texte === textePartiel ? 'partielle' : 'complete' });
+
+function jouerTour(journal, items, status = 'completed') {
+  emettre(journal, 'turn/started', { turn: { id: tour } });
+  for (const item of items) {
+    emettre(journal, 'item/started', { item });
+    emettre(journal, 'item/completed', { item });
+  }
+  emettre(journal, 'turn/completed', { turn: { id: tour, status, itemsView: 'summary',
+    items: [items.findLast(({ type }) => type === 'agentMessage')] } });
+}
+
+const classer = (journal, itemId, issue = 'complete') =>
+  journal.classerReponseNative({ session, epoque, tour, itemId, issue });
+
+test('en mode strict, la finale explicite après commentaire et appel MCP est seule classée, sans rien déplacer', () => {
+  const journal = strict(permissif);
+  jouerTour(journal, tourOutil());
+  const avant = journal.lire({ session });
+  const vue = (elements) => elements.map(({ type, position, etat, texte, phase }) => [type, position, etat, texte, phase]);
+  assert.deepEqual(avant.elements.map(({ type, etat }) => [type, etat]), [
+    ['userMessage', 'termine'], ['agentMessage', 'termine'], ['mcpToolCall', 'termine'], ['agentMessage', 'termine'],
+  ]);
+  const [, commentaire, appel, finale] = avant.elements;
+  assert.ok(commentaire.position < appel.position && appel.position < finale.position);
+  assert.deepEqual([commentaire.phase, commentaire.texte, commentaire.finaleAttestee], ['commentary', commentaireOutil, false]);
+  assert.equal(appel.titre, 'echo');
+  // Aucune attestation déduite de la phase final_answer.
+  assert.deepEqual([finale.phase, finale.finaleAttestee, finale.classementNatif], ['final_answer', false, undefined]);
+
+  // Un reçu désignant le commentaire ou l’appel n’est jamais classé, même avec un vérificateur complaisant.
+  assert.equal(classer(journal, 'c').verdict, 'message_indisponible');
+  assert.equal(classer(journal, 'c', 'partielle').verdict, 'message_indisponible');
+  assert.equal(classer(journal, 'call_echo').verdict, 'message_indisponible');
+  assert.deepEqual(classer(journal, 'f'), { verdict: 'classee', issue: 'complete' });
+  assert.deepEqual(classer(journal, 'f'), { verdict: 'deja_classee', issue: 'complete' });
+  assert.equal(classer(journal, 'f', 'partielle').verdict, 'preuve_absente');
+
+  // Reprise par curseur : seule la finale est republiée, à sa position.
+  const reprise = journal.lire({ session, epoque, apres: avant.curseur });
+  assert.deepEqual(reprise.elements.map(({ type, position, classementNatif, finaleAttestee, preuveFinale }) =>
+    [type, position, classementNatif, finaleAttestee, preuveFinale]),
+  [['agentMessage', finale.position, 'complete', true, 'reponse_native_v2']]);
+  const apres = journal.lire({ session }).elements;
+  assert.deepEqual(vue(apres), vue(avant.elements));
+  assert.deepEqual([apres[1].classementNatif, apres[1].finaleAttestee], [undefined, false]);
+});
+
+test('en mode strict, la finale explicite coupée garde son texte partiel, et une panne du registre ne classe rien', () => {
+  const journal = strict(permissif);
+  jouerTour(journal, tourOutil(textePartiel), 'failed');
+  assert.equal(classer(journal, 'f').verdict, 'preuve_absente');
+  assert.deepEqual(classer(journal, 'f', 'partielle'), { verdict: 'classee', issue: 'partielle' });
+  const [, commentaire, appel, finale] = journal.lire({ session }).elements;
+  assert.deepEqual([finale.texte, finale.classementNatif, finale.finaleAttestee, finale.statutTour],
+    [textePartiel, 'partielle', false, 'failed']);
+  assert.deepEqual([commentaire.etat, commentaire.statutTour, commentaire.finaleAttestee, commentaire.classementNatif],
+    ['termine', 'failed', false, undefined]);
+  assert.deepEqual([appel.type, appel.etat, appel.statutTour], ['mcpToolCall', 'termine', 'failed']);
+
+  const enPanne = strict(() => { throw new Error('Registre indisponible fictif.'); });
+  jouerTour(enPanne, tourOutil(textePartiel), 'failed');
+  assert.equal(classer(enPanne, 'f', 'partielle').verdict, 'preuve_absente');
+  const restant = enPanne.lire({ session }).elements.at(-1);
+  assert.deepEqual([restant.texte, restant.classementNatif, restant.finaleAttestee], [textePartiel, undefined, false]);
+});
+
+test('en mode strict, phases implicites, deux finales, texte égal ou item après la finale ne sont pas classés', async (t) => {
+  const cas = [
+    ['finale sans phase', (items) => { delete items[3].phase; }],
+    ['finale de phase inconnue', (items) => { items[3].phase = 'answer'; }],
+    ['commentaire sans phase', (items) => { delete items[1].phase; }],
+    ['commentaire de phase inconnue', (items) => { items[1].phase = 'analysis'; }],
+    ['deux finales', (items) => { items[1].phase = 'final_answer'; }],
+    ['texte égal', (items) => { items[1].text = items[3].text; }],
+    ['appel MCP après la finale', (items) => { items.push(...items.splice(2, 1)); }],
+    ['commentaire après la finale', (items) => { items.push(...items.splice(1, 1)); }],
+  ];
+  for (const [nom, modifier] of cas) {
+    await t.test(nom, () => {
+      const items = structuredClone(tourOutil());
+      modifier(items);
+      const journal = strict(permissif);
+      jouerTour(journal, items);
+      for (const itemId of ['f', 'c']) assert.equal(classer(journal, itemId).verdict, 'message_indisponible');
+      for (const element of journal.lire({ session }).elements) {
+        assert.equal(element.finaleAttestee === true, false);
+        assert.equal(element.classementNatif, undefined);
+      }
+    });
+  }
+});
+
+test('en mode strict, la restauration classe la finale après commentaire et appel MCP, jamais ses variantes', () => {
+  const journal = strict(permissif);
+  const restaure = (id, status, modifier, texteFinal = texteComplet) => {
+    const items = tourOutil(texteFinal).map((item) => ({ ...item, id: item.id + '-' + id }));
+    modifier?.(items);
+    return { id, status, itemsView: 'full', items };
+  };
+  const tours = [
+    restaure('t-complet', 'completed'),
+    restaure('t-partiel', 'failed', undefined, textePartiel),
+    restaure('t-deux-finales', 'completed', (items) => { items[1].phase = 'final_answer'; }),
+    restaure('t-finale-sans-phase', 'completed', (items) => { delete items[3].phase; }),
+    restaure('t-commentaire-sans-phase', 'completed', (items) => { delete items[1].phase; }),
+    restaure('t-texte-egal', 'completed', (items) => { items[1].text = items[3].text; }),
+    restaure('t-mcp-apres', 'completed', (items) => { items.push(...items.splice(2, 1)); }),
+    // Un item non affiché après la finale suffit à refuser : la sélection porte d’abord sur les items relus.
+    restaure('t-raisonnement-apres', 'completed', (items) => { items.push({ type: 'reasoning', id: 'rs' }); }),
+    { id: 't-historique', status: 'completed', itemsView: 'full', items: [
+      { type: 'userMessage', id: 'u-h', content: [{ type: 'text', text: 'Question fictive.' }] },
+      { type: 'agentMessage', id: 'm-h', text: texteComplet },
+    ] },
+  ];
+  journal.restaurer({ id: session, tours });
+  const { elements } = journal.lire({ session });
+  const classements = (id) => elements.filter((element) => element.tour === id && element.type === 'agentMessage')
+    .map(({ classementNatif, finaleAttestee }) => [classementNatif ?? null, finaleAttestee]);
+  assert.deepEqual(classements('t-complet'), [[null, false], ['complete', true]]);
+  assert.deepEqual(classements('t-partiel'), [[null, false], ['partielle', false]]);
+  for (const id of ['t-deux-finales', 't-finale-sans-phase', 't-commentaire-sans-phase', 't-texte-egal',
+    't-mcp-apres', 't-raisonnement-apres']) {
+    assert.deepEqual(classements(id), [[null, false], [null, false]], id);
+  }
+  assert.deepEqual(classements('t-historique'), [['complete', true]]);
+  assert.deepEqual(elements.filter((element) => element.tour === 't-complet')
+    .map(({ type, etat, titre }) => [type, etat, titre ?? null]), [
+    ['userMessage', 'termine', null], ['agentMessage', 'termine', null], ['mcpToolCall', 'termine', 'echo'],
+    ['agentMessage', 'termine', null],
+  ]);
+  const partiel = elements.filter((element) => element.tour === 't-partiel').at(-1);
+  assert.deepEqual([partiel.texte, partiel.statutTour], [textePartiel, 'failed']);
+});

@@ -1,4 +1,5 @@
 import { basename, dirname, isAbsolute } from 'node:path';
+import { projeterItemNatif, selectionnerMessageNatif } from './selection-message-natif.mjs';
 
 const statutsTerminaux = new Set(['completed', 'interrupted', 'failed']);
 const outilsVisibles = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall']);
@@ -149,12 +150,18 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
 
   // Transition commune au direct et à la restauration : le texte reste affiché tel quel,
   // seul le classement natif (complète ou partielle) s’y ajoute après vérification par le registre.
+  // La sélection porte sur toutes les lignes du tour, dans l’ordre de la vue (confirmations comprises) :
+  // la ligne classée doit être la dernière, avec la même règle que le registre sur les items relus.
   function classerNatif(tour, itemId, attendue) {
     const cle = identite(tour, itemId);
     const ligne = lignes.get(cle);
-    const messages = [...lignes.values()].filter((autre) => autre.tour === tour && autre.type === 'agentMessage');
-    if (!ligne || ligne.type !== 'agentMessage' || messages.length !== 1 || messages[0] !== ligne ||
-        typeof ligne.texte !== 'string' || !ligne.texte.trim()) return { verdict: 'message_indisponible' };
+    const lignesTour = [];
+    for (const [cleAutre, autre] of lignes) {
+      if (autre.tour === tour) {
+        lignesTour.push({ type: autre.type, id: cleAutre, phase: autre.phase, texte: autre.texte, source: autre });
+      }
+    }
+    if (!ligne || selectionnerMessageNatif(lignesTour)?.source !== ligne) return { verdict: 'message_indisponible' };
     let issue;
     try { issue = verifierPreuveNative({ session, tour, itemId, texte: ligne.texte })?.issue; }
     catch { issue = undefined; }
@@ -365,11 +372,9 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       }
       let classeeNative = false;
       if (preuveNativeStricte && (tour.status === 'completed' || tour.status === 'failed')) {
-        const messages = tour.items.filter((item) => item?.type === 'agentMessage');
-        const [message] = messages;
-        classeeNative = messages.length === 1 && tour.items.at(-1) === message && typeof message.id === 'string' &&
-          tour.items.filter((item) => item?.id === message.id).length === 1 &&
-          classerNatif(tour.id, message.id).verdict === 'classee';
+        // Même sélection que le registre sur les items relus, puis sur les lignes reconstruites.
+        const message = selectionnerMessageNatif(tour.items.map(projeterItemNatif))?.source;
+        classeeNative = Boolean(message) && classerNatif(tour.id, message.id).verdict === 'classee';
       }
       // Les preuves historiques (v1) restent lisibles, y compris dans un journal strict.
       if (!classeeNative && (preuveFinaleDurable || preuveNativeStricte) && typeof verifierFinale === 'function' &&

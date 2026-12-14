@@ -237,6 +237,8 @@ Le lanceur du pont expose cette voie en copie via `--qwen4-labo-preuve-native`, 
 
 Le registre du candidat fixe la politique de reçu à la réservation. Une intention native sans reçu garde son texte et le statut du tour, même après réouverture en mode historique. Le mode strict peut joindre ensuite le reçu natif vérifié. Les preuves historiques valides restent lisibles. Un binaire antérieur ignore cette politique à la lecture. Sa reprise doit partir d’une sauvegarde vérifiée d’avant migration et tenir compte des tours créés depuis le point de retour. La qualification de cette reprise se fait en copie.
 
+Si un tour de copie contient un commentaire, un appel MCP puis une finale explicitement typée, le registre et le journal vérifient la preuve native sur le dernier message. Les phases ambiguës, les deux finales et un texte répété ne sont pas classés. En direct et à la reprise, seul le reçu concordant classe la finale. Le passage par le relais et le vrai pont avec un tour outil demeure une épreuve distincte.
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.

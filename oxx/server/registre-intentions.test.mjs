@@ -219,6 +219,20 @@ function preuveNative(intention, tour, surcharge = {}) {
 
 const plafond = { motifNatif: { type: 'limit', truncated: false }, issue: 'partielle', finAttestable: false };
 
+// Tour relu comme l’app-server 0.174 après un appel MCP écho : commentaire, appel, puis finale explicite.
+const commentaireNatif = 'Je consulte l’outil écho fictif NAT-MCP.';
+function tourAvecOutil(intention, { texteReponse = reponseNative, status = 'completed', error = null } = {}) {
+  const id = randomUUID();
+  const appel = idOpaque('call_');
+  return { id, itemsView: 'full', status, error, items: [
+    { type: 'userMessage', id: idOpaque('u_'), clientId: intention.clientId, content: [{ type: 'text', text: intention.texte }] },
+    { type: 'agentMessage', id: idOpaque('msg_'), phase: 'commentary', text: commentaireNatif },
+    { type: 'mcpToolCall', id: appel, server: 'echo-synthetique', tool: 'echo', status: 'completed',
+      arguments: { texte: 'ping fictif' }, result: { content: [{ type: 'text', text: 'ping fictif' }] }, error: null },
+    { type: 'agentMessage', id: idOpaque('msg_'), phase: 'final_answer', text: texteReponse },
+  ] };
+}
+
 async function creerBancNatif(t, { admissionPartagee = false } = {}) {
   const banc = await creerBancFinale(t, { admissionPartagee });
   const session = banc.intention.session;
@@ -1324,6 +1338,126 @@ if (process.argv[2] === '--enfant') {
       assert.equal(verifier(registre, tour2), false);
       assert.deepEqual(politiques(banc), migrees);
       assert.equal(registre.lireDisponibilite().intention, undefined);
+    } finally { registre.fermer(); }
+  });
+
+  test('une finale explicite après commentaire et appel MCP reçoit seule le reçu, y compris après reprise', async (t) => {
+    const banc = await creerBancNatif(t);
+    const { intention } = banc;
+    const tour = tourAvecOutil(intention);
+    const [, commentaire, appel, finale] = tour.items;
+    const preuve = preuveNative(intention, tour);
+    const recuCommentaire = preuveNative(intention, tour, { itemIdNatif: commentaire.id,
+      empreinteMessage: 'sha256:' + empreinteHex(commentaire.text) });
+    let registre = banc.ouvrirNatif();
+    const joindre = (variante) => registre.attesterPreuveNativeLabo({ ...intention, thread: banc.thread, preuve: variante });
+    try {
+      banc.demarrer(registre, intention, tour);
+      banc.finir(registre, intention, tour);
+      // Aucune attestation déduite de la phase final_answer ; le reçu du commentaire ne désigne pas la finale.
+      assert.equal(banc.verifier(registre, tour), null);
+      assert.equal(joindre(recuCommentaire).verdict, 'message_discordant');
+      assert.equal(banc.recus(), 0);
+      assert.equal(banc.verifier(registre, tour, commentaire), null);
+      assert.deepEqual(joindre(preuve),
+        { verdict: 'preuve_enregistree', tour: tour.id, itemId: finale.id, issue: 'complete' });
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
+      assert.equal(banc.verifier(registre, tour, commentaire), null);
+      assert.equal(banc.verifier(registre, tour, { id: appel.id, text: finale.text }), null);
+      assert.equal(joindre(recuCommentaire).verdict, 'message_discordant');
+      assert.equal(banc.recus(), 1);
+    } finally { registre.fermer(); }
+
+    // Reprise : le reçu scellé reste lisible, la répétition reste idempotente, l’historique reste vérifiable.
+    registre = banc.ouvrirNatif();
+    try {
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
+      assert.equal(banc.verifier(registre, tour, commentaire), null);
+      assert.equal(joindre(preuve).verdict, 'preuve_deja_enregistree');
+      assert.equal(joindre(recuCommentaire).verdict, 'message_discordant');
+      assert.equal(registre.verifierHistorique(banc.thread), true);
+      assert.equal(registre.verifierFinale(verificationDe(banc.session, tour)), false);
+    } finally { registre.fermer(); }
+    const ordinaire = banc.ouvrir();
+    try {
+      assert.equal(ordinaire.verifierFinale(verificationDe(banc.session, tour)), false);
+      assert.equal(ordinaire.verifierHistorique(banc.thread), true);
+    } finally { ordinaire.fermer(); }
+    assert.ok(!(await readFile(banc.fichier)).includes(Buffer.from(commentaireNatif)));
+  });
+
+  test('une finale explicite après commentaire et appel MCP garde l’issue partielle sur un tour échoué', async (t) => {
+    const banc = await creerBancNatif(t);
+    const { intention } = banc;
+    const tour = tourAvecOutil(intention, { texteReponse: 'Réponse coupée au plafond MCP-02', status: 'failed',
+      error: { message: 'Plafond fictif.' } });
+    const registre = banc.ouvrirNatif();
+    const joindre = (preuve) => registre.attesterPreuveNativeLabo({ ...intention, thread: banc.thread, preuve }).verdict;
+    try {
+      banc.demarrer(registre, intention, tour);
+      banc.finir(registre, intention, tour);
+      assert.equal(joindre(preuveNative(intention, tour)), 'issue_incoherente');
+      assert.equal(banc.recus(), 0);
+      assert.equal(joindre(preuveNative(intention, tour, plafond)), 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'partielle' });
+      assert.equal(banc.verifier(registre, tour, tour.items[1]), null);
+    } finally { registre.fermer(); }
+  });
+
+  test('plusieurs messages sans phases explicites, deux finales, texte égal ou item après la finale restent sans reçu', async (t) => {
+    const banc = await creerBancNatif(t);
+    const { intention } = banc;
+    const tour = tourAvecOutil(intention);
+    const preuve = preuveNative(intention, tour);
+    const registre = banc.ouvrirNatif();
+    const essayer = (lu) => registre.attesterPreuveNativeLabo({ ...intention,
+      thread: { id: banc.session, turns: [lu] }, preuve }).verdict;
+    try {
+      banc.demarrer(registre, intention, tour);
+      const cas = [
+        ['finale sans phase', (lu) => { delete lu.items[3].phase; }],
+        ['finale de phase nulle', (lu) => { lu.items[3].phase = null; }],
+        ['finale de phase inconnue', (lu) => { lu.items[3].phase = 'answer'; }],
+        ['commentaire sans phase', (lu) => { delete lu.items[1].phase; }],
+        ['commentaire de phase nulle', (lu) => { lu.items[1].phase = null; }],
+        ['commentaire de phase inconnue', (lu) => { lu.items[1].phase = 'analysis'; }],
+        ['deux finales', (lu) => { lu.items[1].phase = 'final_answer'; }],
+        ['commentaire au texte égal', (lu) => { lu.items[1].text = lu.items[3].text; }],
+        ['commentaire au texte égal aux blancs près', (lu) => { lu.items[1].text = lu.items[3].text + '\n'; }],
+        ['commentaire sans texte', (lu) => { delete lu.items[1].text; }],
+        ['commentaire au même identifiant', (lu) => { lu.items[1].id = lu.items[3].id; }],
+        ['appel au même identifiant', (lu) => { lu.items[2].id = lu.items[3].id; }],
+        ['appel MCP après la finale', (lu) => { lu.items.push(...lu.items.splice(2, 1)); }],
+        ['commentaire après la finale', (lu) => { lu.items.push(...lu.items.splice(1, 1)); }],
+        ['raisonnement après la finale', (lu) => { lu.items.push({ type: 'reasoning', id: idOpaque('rs_') }); }],
+        ['finale blanche', (lu) => { lu.items[3].text = ' \n '; }],
+      ];
+      for (const [nom, modifier] of cas) {
+        const lu = structuredClone(tour);
+        modifier(lu);
+        assert.equal(essayer(lu), 'lecture_insuffisante', nom);
+      }
+      assert.equal(banc.recus(), 0);
+      banc.finir(registre, intention, tour);
+      assert.equal(banc.verifier(registre, tour), null);
+      assert.equal(essayer(structuredClone(tour)), 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
+    } finally { registre.fermer(); }
+  });
+
+  test('le message unique sans propriété de phase reste éligible comme avant', async (t) => {
+    const banc = await creerBancNatif(t);
+    const { intention } = banc;
+    const tour = tourNatif(intention);
+    delete tour.items[1].phase;
+    const registre = banc.ouvrirNatif();
+    try {
+      banc.demarrer(registre, intention, tour);
+      banc.finir(registre, intention, tour);
+      assert.equal(banc.verifier(registre, tour), null);
+      assert.equal(registre.attesterPreuveNativeLabo({ ...intention, thread: banc.thread,
+        preuve: preuveNative(intention, tour) }).verdict, 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
     } finally { registre.fermer(); }
   });
 }

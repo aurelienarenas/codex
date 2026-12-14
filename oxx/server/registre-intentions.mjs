@@ -2,13 +2,14 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { attacherAdmissionPartagee } from './admission-partagee.mjs';
+import { projeterItemNatif, selectionnerMessageNatif } from './selection-message-natif.mjs';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const statutsTerminaux = new Set(['completed', 'interrupted', 'failed']);
 const champsRecette = ['session', 'generation', 'clientId', 'texte'];
 const champsMandat = ['epoque', 'jeton', ...champsRecette];
 
-// Preuve native stricte v2, produite par le relais pour un tour et son message natif unique.
+// Preuve native stricte v2, produite par le relais pour un tour et son message natif sélectionné.
 const champsPreuveNative = ['concluante', 'finAttestable', 'threadId', 'tourId', 'reponseId', 'itemIdNatif',
   'empreinteMessage', 'motifNatif', 'issue'];
 const champsMotifNatif = ['type', 'truncated'];
@@ -48,15 +49,13 @@ export function empreinteMessageNatif(texte) {
   return 'sha256:' + createHash('sha256').update(texte, 'utf8').digest('hex');
 }
 
-// Le message natif est l’unique agentMessage du tour relu, et son dernier item.
-function messageNatifUnique(tour) {
+// Le message natif est le dernier item du tour relu : soit son unique agentMessage (phase absente ou
+// final_answer), soit une finale explicite après des commentaires explicites (voir selection-message-natif.mjs).
+// La sélection désigne l’item ; seule la preuve scellée et le statut du tour décident de l’issue.
+function messageNatifSelectionne(tour) {
   if (tour.items.length > itemsMaxTourNatif) return;
-  const messages = tour.items.filter((item) => item?.type === 'agentMessage');
-  const [message] = messages;
-  if (messages.length !== 1 || tour.items.at(-1) !== message || typeof message.id !== 'string' ||
-      !idNatif.test(message.id) || tour.items.filter((item) => item?.id === message.id).length !== 1 ||
-      (message.phase != null && message.phase !== 'final_answer') ||
-      typeof message.text !== 'string' || !message.text.trim() || message.text.length > longueurMaxMessageNatif) return;
+  const message = selectionnerMessageNatif(tour.items.map(projeterItemNatif))?.source;
+  if (!message || !idNatif.test(message.id) || message.text.length > longueurMaxMessageNatif) return;
   return message;
 }
 
@@ -580,7 +579,7 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
       const tour = lireTourNatif(ligne, thread);
       if (!tour || tour.id !== lue.tourId ||
           (ligne.phase === 'terminee' && ligne.statut_terminal !== tour.status)) return refus('lecture_insuffisante');
-      const message = messageNatifUnique(tour);
+      const message = messageNatifSelectionne(tour);
       if (!message) return refus('lecture_insuffisante');
       const empreinte = empreinteMessageNatif(message.text);
       if (message.id !== lue.itemIdNatif || empreinte !== lue.empreinteMessage) return refus('message_discordant');
