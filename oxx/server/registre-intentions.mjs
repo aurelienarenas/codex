@@ -286,24 +286,29 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
     });
   }
 
-  function cloreOrphelineLabo({ clientId, session, generation, tour, successeur, thread, preuve }) {
-    verifierIdentites(clientId, session, generation, tour, successeur);
+  function cloreOrphelineLabo({ clientId, session, generation, tour = null, successeur, thread, preuve }) {
+    verifierIdentites(clientId, session, generation, successeur);
+    if (tour !== null) verifierIdentites(tour);
     if (!verifierPreuveOrphelineLabo || successeur === generation) return false;
     return transaction(() => {
       const ligne = lire.get(clientId);
-      if (ligne?.phase !== 'depart_atteste' || ligne.session !== session ||
-          ligne.generation !== generation || ligne.tour !== tour) return false;
+      if (!ligne || ligne.phase === 'terminee' || ligne.session !== session || ligne.generation !== generation) return false;
+      const departNonAtteste = ligne.phase === 'reservee';
+      if (ligne.tour !== tour) return false;
       const historique = lireTourNatif(ligne, thread);
       if (historique?.status !== 'interrupted' || thread.turns.at(-1) !== historique ||
           thread.turns.some((lu) => !statutsTerminaux.has(lu.status)) ||
           historique.items.filter((item) => item?.type === 'userMessage').length !== 1) return false;
+      const { id: tourAtteste } = historique;
+      if (departNonAtteste && tourExistant.get(session, generation, tourAtteste)) return false;
       const arretProuve = admission.attesterDrainage(clientId, (travail) => {
-        const attendue = { clientId, session, generation, tour, travail };
+        const attendue = { clientId, session, generation, tour: tourAtteste, travail };
         // Le successeur reconstruit l’interruption. Le vérificateur doit relier cette lecture au processus réel.
         return verifierPreuveOrphelineLabo({ ...attendue, successeur }, preuve, thread) === true &&
           verifierPreuveDrainageLabo(attendue, preuve) === true;
       });
       if (!arretProuve) return false;
+      if (departNonAtteste) noterDepart.run(tourAtteste, clientId);
       inscrireClotureOrpheline.run(clientId, successeur);
       noterFin.run('interrupted', clientId);
       admission.finir(clientId);

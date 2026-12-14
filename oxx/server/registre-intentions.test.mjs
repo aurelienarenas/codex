@@ -503,4 +503,41 @@ if (process.argv[2] === '--enfant') {
       assert.equal(lireDb((db) => db.prepare('SELECT successeur FROM clotures_orphelines_labo').get().successeur), successeur);
     } finally { reprise.fermer(); }
   });
+
+  test('un départ non attesté ne retrouve son tour qu’à partir de son message natif exact', async (t) => {
+    const banc = await creerBancFinale(t, { admissionPartagee: true });
+    const { intention, tour, thread } = banc;
+    const { texte: _, ...identite } = intention;
+    const successeur = randomUUID();
+    const cible = { ...identite, tour: null, successeur, thread, preuve: 'repos-observe' };
+    const oracles = [];
+    const registre = banc.ouvrir({
+      verifierPreuveDrainageLabo(attendue, preuve) {
+        oracles.push(attendue.tour);
+        return preuve === cible.preuve;
+      },
+      verifierPreuveOrphelineLabo(attendue) {
+        oracles.push(attendue.tour);
+        return attendue.successeur === successeur;
+      },
+    });
+    try {
+      assert.equal(registre.reserver(intention, { exigerDrainageLabo: true }).verdict, 'reservee');
+      tour.status = 'interrupted';
+      assert.equal(registre.cloreOrphelineLabo({ ...cible, tour: tour.id }), false);
+      assert.equal(registre.cloreOrphelineLabo({ ...cible, thread: { ...thread, turns: [] } }), false);
+      const utilisateur = tour.items[0];
+      utilisateur.clientId = randomUUID();
+      assert.equal(registre.cloreOrphelineLabo(cible), false);
+      assert.deepEqual(oracles, []);
+      assert.equal(registre.lireDisponibilite().intention.tour, null);
+      utilisateur.clientId = identite.clientId;
+      assert.equal(registre.cloreOrphelineLabo({ ...cible, preuve: 'incertaine' }), false);
+      assert.deepEqual(oracles, [tour.id, tour.id]);
+      assert.equal(registre.lireDisponibilite().intention.tour, null);
+      assert.equal(registre.cloreOrphelineLabo(cible), true);
+      assert.equal(registre.cloreOrphelineLabo(cible), false);
+      assert.equal(registre.verifierHistorique(thread), true);
+    } finally { registre.fermer(); }
+  });
 }
