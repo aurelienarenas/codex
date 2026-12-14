@@ -22,7 +22,32 @@ Pour déplacer le client, garder `OXX.exe`, `Microsoft.Web.WebView2.Core.dll`, `
 
 Le client accepte HTTP vers `127.0.0.1` pour le démonstrateur et HTTPS vers l’instance désignée. L’adresse initiale se limite à l’origine et à un chemin éventuel. Le client ne sauvegarde ni adresse ni jeton dans un fichier de configuration. WebView2 utilise une session InPrivate et un dossier temporaire propre à chaque ouverture, nettoyé après une fermeture normale lorsque le système libère les fichiers.
 
-La fenêtre bloque les navigations et ressources WebView2 vers une autre origine, les fenêtres surgissantes, les téléchargements, les autorisations du navigateur et les protocoles externes. L’application Web doit donc fonctionner sur une seule origine. Les certificats HTTPS suivent la validation WebView2. Les épreuves ci-dessous couvrent le démonstrateur synthétique sur la boucle IPv4, avec et sans authentification. Le raccord à une instance HTTPS reste à qualifier.
+La fenêtre bloque les navigations et ressources WebView2 vers une autre origine, les fenêtres surgissantes, les téléchargements, les autorisations du navigateur et les protocoles externes. L’application Web doit donc fonctionner sur une seule origine. Les certificats HTTPS suivent la validation WebView2. Les épreuves ci-dessous couvrent le démonstrateur synthétique sur la boucle IPv4, avec et sans authentification, et la remise du jeton Access en HTTPS local. La connexion au portail Access déployé reste à qualifier.
+
+## Portail Cloudflare Access
+
+`--access-origine` attend le schéma HTTPS, l’hôte et le port éventuel de l’instance. Le processus OXX lit `OXX_ACCESS_TOKEN`, efface sa variable avant le démarrage de WebView2 et conserve le jeton en mémoire. Seules les requêtes vers l’origine déclarée reçoivent `CF-Access-Token`. Les droits OXX continuent de s’appliquer dans le service. [Authentification CLI Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/authenticate-agents/)
+
+Utiliser le chemin approuvé de `cloudflared.exe` et réaliser l’authentification hors de la fenêtre OXX si Cloudflare ouvre le navigateur. La commande PowerShell capture le jeton sans l’afficher. [Commande `cloudflared access token`](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/#token)
+
+```powershell
+$origineAccess = 'https://oxx.example.com'
+$cloudflaredOxx = 'C:\chemin\approuve\cloudflared.exe'
+$programmeOxx = (Resolve-Path .\oxx\windows\.build\OXX.exe).Path
+try {
+    $jetonAccess = @(& $cloudflaredOxx access token "--app=$origineAccess")
+    if ($LASTEXITCODE -ne 0 -or $jetonAccess.Count -ne 1 -or !$jetonAccess[0].Trim()) {
+        throw 'Impossible de récupérer le jeton Cloudflare Access.'
+    }
+    $env:OXX_ACCESS_TOKEN = $jetonAccess[0].Trim()
+    Start-Process -FilePath $programmeOxx -ArgumentList @('--access-origine', $origineAccess)
+} finally {
+    Remove-Variable jetonAccess -ErrorAction SilentlyContinue
+    Remove-Item Env:OXX_ACCESS_TOKEN -ErrorAction SilentlyContinue
+}
+```
+
+Un jeton fourni par un canal local peut aussi être saisi avec `Read-Host -MaskInput`. La fenêtre oublie le jeton avant la requête de déconnexion Access, lors du passage à une autre origine ou à la fermeture. Pour renouer l’accès après déconnexion ou expiration, ouvrir une nouvelle fenêtre avec un jeton neuf.
 
 ## Tests
 
@@ -35,6 +60,12 @@ node oxx/windows/eprouver-client-windows.mjs (Get-Command codex).Source $env:TEM
 ```
 
 Le premier test vérifie l’exécutable GUI, sa fenêtre native et le rendu JavaScript sur une origine locale. Il tente une navigation, une iframe, une ouverture surgissante et une requête vers une seconde origine locale, qui ne doit recevoir aucune requête.
+
+Le banc Access lance deux serveurs HTTPS de boucle locale. Il épingle le certificat synthétique pour le test positif et vérifie aussi le refus du même certificat sans épinglage. Il couvre la correction d’un en-tête fourni par la page, les redirections, l’ouverture sans option et l’oubli du jeton à la déconnexion et au retour sur la même origine.
+
+```powershell
+node oxx/windows/eprouver-access-windows.mjs $programmeOxx $env:TEMP (Get-Command openssl.exe).Source
+```
 
 L’épreuve JavaScript utilise Codex 0.174.0 et un moteur simulé. En mode démonstration, elle observe les deux sessions avec Windows UI Automation et vérifie l’affichage d’un tour envoyé depuis la CLI. Avec `--labo-authentifie`, elle remplit le formulaire de connexion dans la fenêtre native et vérifie que le compte voit uniquement le projet catalogue. Elle attend l’expiration de l’accès, puis vérifie que la même fenêtre affiche encore le tour initial et affiche également le tour suivant envoyé depuis la CLI. Chaque épreuve écrit un bilan JSON dans un dossier temporaire.
 

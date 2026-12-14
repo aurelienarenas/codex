@@ -21,13 +21,13 @@ const scope = ['--projet', projet, '--session', session];
 const contexte = [...scope, '--epoque', epoque];
 const demarrage = ['demarrer', ...contexte, '--texte', '  Texte du tour  ', '--client-id', clientId];
 
-async function lancer(url, args, variables = {}, entree) {
+async function lancer(url, args, variables = {}, entree, prechargement) {
   const env = { ...process.env };
-  for (const nom of ['OXX_URL', 'OXX_TOKEN', 'OXX_IDENTIFIANT', 'OXX_SECRET', 'OXX_RENOUVELLEMENT', 'NODE_DEBUG']) {
+  for (const nom of ['OXX_URL', 'OXX_TOKEN', 'OXX_IDENTIFIANT', 'OXX_SECRET', 'OXX_RENOUVELLEMENT', 'OXX_ACCESS_TOKEN', 'NODE_DEBUG']) {
     delete env[nom];
   }
   try {
-    const execution = executer(process.execPath, [cli, ...args], {
+    const execution = executer(process.execPath, [...(prechargement ? ['--import', prechargement] : []), cli, ...args], {
       env: { ...env, OXX_URL: url, ...variables }, timeout: 5000,
     });
     if (entree !== undefined) execution.child.stdin.end(entree);
@@ -351,4 +351,186 @@ test('la connexion refuse le mauvais MIME, le cookie ambigu et les redirections'
   assert.match(lignes[2].erreur, /session exploitable/u);
   assert.match(lignes[4].erreur, /HTTP 307/u);
   assert.deepEqual(appels, Array(3).fill('/auth/connexion'));
+});
+
+const origineAccess = 'https://oxx.test.invalid:9443';
+const jetonAccess = 'eyJhbGciOiJSUzI1NiJ9.eyJ0ZXN0IjoiY29waWUifQ.signature_synthetique';
+const optionAccess = ['--access-origine', origineAccess];
+const imitationHttps = 'data:text/javascript,' + encodeURIComponent(`
+  import assert from 'node:assert/strict';
+  import { EventEmitter } from 'node:events';
+  import http from 'node:http';
+  import https from 'node:https';
+  import { syncBuiltinESMExports } from 'node:module';
+  import { Readable } from 'node:stream';
+
+  const { OXX_TEST_ACCESS: scenario, OXX_ACCESS_TOKEN: access, OXX_TOKEN: jeton } = process.env;
+  const cloudflare = scenario.startsWith('cloud-');
+  const attendu = {
+    session: ['GET /configuration', 'POST /auth/connexion', 'GET /sessions', 'POST /auth/renouveler', 'POST /auth/deconnexion'],
+    redirection: ['GET /configuration', 'POST /tour/demarrer'],
+    direct: ['GET /configuration', 'GET /sessions'],
+    'cloud-session': ['GET /configuration', 'POST /auth/renouveler', 'GET /sessions', 'POST /tour/demarrer',
+      'POST /auth/renouveler', 'GET /sessions'],
+    'cloud-direct': ['GET /configuration', 'POST /tour/demarrer'],
+    'cloud-redirect': ['GET /configuration', 'POST /tour/demarrer'],
+    'cloud-froid': ['GET /configuration'],
+    inactif: ['GET /sessions'],
+    refuse: [],
+  }[scenario];
+  const appels = [];
+  let echec = false;
+  process.on('exit', () => {
+    if (echec || JSON.stringify(appels) !== JSON.stringify(attendu)) process.exitCode = 91;
+  });
+  http.request = () => { echec = true; throw new Error('HTTP interdit dans cette fixture.'); };
+  https.request = (url, options, recevoir) => {
+    appels.push(options.method + ' ' + url.pathname);
+    const enTetes = new Headers(options.headers);
+    const requete = new EventEmitter();
+    requete.setHeader = (nom, valeur) => enTetes.set(nom, valeur);
+    requete.end = (corps) => {
+      let statut = 200;
+      const headers = { 'content-type': 'application/json' };
+      let resultat;
+      try {
+        assert.equal(url.origin, ${JSON.stringify(origineAccess)});
+        assert.equal(options.rejectUnauthorized, true);
+        assert.equal(options.agent, false);
+        assert.equal(enTetes.get('cf-access-token'), scenario === 'inactif' ? null : access);
+        assert.ok(!url.href.includes(access));
+        if (cloudflare) {
+          assert.equal(enTetes.get('authorization'), null);
+          assert.equal(enTetes.get('cookie'), null);
+          assert.equal(enTetes.get('origin'), options.method === 'POST' ? url.origin : null);
+          assert.ok(!['/auth/connexion', '/auth/deconnexion'].includes(url.pathname));
+        }
+        if (url.pathname === '/configuration') {
+          assert.equal(enTetes.get('authorization'), null);
+          assert.equal(enTetes.get('cookie'), null);
+          if (scenario === 'cloud-froid') {
+            statut = 302;
+            headers.location = 'https://access.test.invalid/cdn-cgi/access/login';
+            headers['content-type'] = 'text/html';
+          }
+          resultat = { authentification: true, ...(cloudflare && { accesCloudflare: true }) };
+        } else if (cloudflare && url.pathname === '/auth/renouveler') {
+          assert.deepEqual(JSON.parse(corps), {});
+          resultat = { identifiant: 'compte-cloudflare' };
+        } else if (url.pathname === '/auth/connexion') {
+          assert.equal(enTetes.get('authorization'), null);
+          assert.equal(enTetes.get('origin'), url.origin);
+          assert.deepEqual(JSON.parse(corps), { identifiant: 'compte-test', secret: 'secret-test' });
+          resultat = { jeton };
+          headers['set-cookie'] = ['oxx_renouvellement=cookie-initial; HttpOnly'];
+        } else if (url.pathname === '/auth/renouveler') {
+          assert.equal(enTetes.get('cookie'), 'oxx_renouvellement=cookie-initial');
+          assert.equal(enTetes.get('authorization'), null);
+          resultat = { jeton };
+          headers['set-cookie'] = ['oxx_renouvellement=cookie-suivant; HttpOnly'];
+        } else if (url.pathname === '/auth/deconnexion') {
+          assert.equal(enTetes.get('cookie'), 'oxx_renouvellement=cookie-suivant');
+          assert.equal(enTetes.get('authorization'), null);
+          resultat = { verdict: 'deconnecte' };
+        } else {
+          assert.equal(enTetes.get('authorization'), cloudflare ? null : 'Bearer ' + jeton);
+          assert.equal(enTetes.get('cookie'), null);
+          if (scenario === 'redirection' || scenario === 'cloud-redirect') {
+            assert.equal(JSON.parse(corps).clientId, ${JSON.stringify(clientId)});
+            statut = 302;
+            headers.location = 'https://access.test.invalid/cdn-cgi/access/login?leurre=' + access;
+            headers['content-type'] = 'text/html';
+            resultat = { leurre: access };
+          } else if (url.pathname === '/tour/demarrer') {
+            assert.equal(JSON.parse(corps).clientId, ${JSON.stringify(clientId)});
+            resultat = { verdict: 'demarre', tour: 'tour-1' };
+          } else resultat = { sessions: [{ projet: 'copie', session: 'copie',
+            titre: scenario === 'inactif' ? 'Copie' : 'écho ' + access }] };
+        }
+      } catch {
+        echec = true;
+        throw new Error('Contrat local HTTPS inattendu.');
+      }
+      const reponse = Readable.from([Buffer.from(JSON.stringify(resultat))]);
+      reponse.statusCode = statut;
+      reponse.headers = headers;
+      queueMicrotask(() => recevoir(reponse));
+    };
+    return requete;
+  };
+  syncBuiltinESMExports();
+`);
+
+function lancerAccess(args, scenario, { url = origineAccess, access = jetonAccess, entree, ...variables } = {}) {
+  return lancer(url, args, { OXX_TEST_ACCESS: scenario, OXX_ACCESS_TOKEN: access, OXX_TOKEN: jeton,
+    OXX_IDENTIFIANT: 'compte-test', OXX_SECRET: 'secret-test', ...variables }, entree, imitationHttps);
+}
+
+test('Access HTTPS protège séparément la connexion, la lecture, le renouvellement et la déconnexion OXX', async () => {
+  const entree = ['connexion', 'sessions', 'renouveler', 'deconnexion'].map((action) => JSON.stringify([action])).join('\n');
+  const sortie = await lancerAccess(['session', ...optionAccess], 'session', { entree });
+  const lignes = verifierSession(sortie, 0, [jetonAccess, jeton, 'secret-test', 'cookie-initial', 'cookie-suivant']);
+  assert.equal(lignes[1].sessions[0].titre, 'écho [secret masqué]');
+  assert.deepEqual(lignes.map(({ verdict }) => verdict), ['connexion', undefined, 'renouveler', 'deconnexion']);
+});
+
+test('le jeton Access exige un choix explicite, HTTPS et une origine strictement correspondante', async () => {
+  const casesRefusees = [
+    { args: ['sessions', ...optionAccess], url: 'https://oxx.test.invalid' },
+    { args: ['sessions', '--access-origine', 'http://127.0.0.1:8123'], url: 'http://127.0.0.1:8123' },
+    { args: ['sessions', '--demo', ...optionAccess], url: 'http://127.0.0.1:8123' },
+    { args: ['sessions', '--access-origine', origineAccess + '/api'] },
+    { args: ['sessions', ...optionAccess], access: '' },
+    { args: ['sessions', ...optionAccess], access: jetonAccess + '\r\nX-Faux: oui' },
+    { args: ['sessions', ...optionAccess], NODE_DEBUG: 'https' },
+  ];
+  for (const { args, ...configuration } of casesRefusees) {
+    const sortie = await lancerAccess(args, 'refuse', configuration);
+    verifier(sortie, 2);
+    assert.ok(!(sortie.stderr + sortie.stdout).includes(jetonAccess));
+  }
+  const inactif = await lancerAccess(['sessions'], 'inactif');
+  verifier(inactif, 0);
+  const direct = await lancerAccess(['sessions', ...optionAccess], 'direct');
+  assert.equal(verifier(direct, 0).sessions[0].titre, 'écho [secret masqué]');
+});
+
+test('un POST sous Access redirigé vers le portail reste unique et ne révèle aucun jeton', async () => {
+  const sortie = await lancerAccess([...demarrage, ...optionAccess], 'redirection');
+  verifier(sortie, 3);
+  assert.match(sortie.stderr, /État de l’action incertain/u);
+  assert.ok(sortie.stderr.includes(clientId));
+  assert.ok(!sortie.stderr.includes(jetonAccess) && !sortie.stderr.includes('access.test.invalid'));
+});
+
+test('le vrai contrat Cloudflare ouvre et ferme la session CLI sans jeton ni cookie OXX', async () => {
+  const entree = [['sessions'], ['connexion'], ['sessions'], demarrage, ['deconnexion'], ['sessions'],
+    ['renouveler'], ['sessions']].map((commande) => JSON.stringify(commande)).join('\n');
+  const sortie = await lancerAccess(['session', ...optionAccess], 'cloud-session', { entree,
+    OXX_TOKEN: undefined, OXX_IDENTIFIANT: undefined, OXX_SECRET: undefined, OXX_RENOUVELLEMENT: undefined });
+  const lignes = verifierSession(sortie, 1, [jetonAccess]);
+  assert.equal(lignes[0].code, 1);
+  assert.deepEqual(lignes[1], { verdict: 'connexion' });
+  assert.equal(lignes[2].sessions[0].titre, 'écho [secret masqué]');
+  assert.equal(lignes[3].verdict, 'demarre');
+  assert.deepEqual(lignes[4], { verdict: 'deconnexion', portee: 'locale' });
+  assert.equal(lignes[5].code, 1);
+  assert.deepEqual(lignes[6], { verdict: 'renouveler' });
+  assert.equal(lignes[7].sessions[0].titre, 'écho [secret masqué]');
+});
+
+test('le mode Cloudflare direct envoie un seul POST, et une découverte redirigée ne lance aucune action', async () => {
+  const args = [...demarrage, ...optionAccess];
+  const direct = await lancerAccess(args, 'cloud-direct', { OXX_TOKEN: undefined });
+  assert.equal(verifier(direct, 0).verdict, 'demarre');
+  const redirige = await lancerAccess(args, 'cloud-redirect', { OXX_TOKEN: undefined });
+  verifier(redirige, 3);
+  assert.ok(redirige.stderr.includes(clientId));
+  const froid = await lancerAccess(args, 'cloud-froid', { OXX_TOKEN: undefined });
+  verifier(froid, 1);
+  assert.match(froid.stderr, /HTTP 302/u);
+  for (const sortie of [direct, froid, redirige]) {
+    assert.ok(!(sortie.stdout + sortie.stderr).includes(jetonAccess));
+    assert.ok(!sortie.stderr.includes('access.test.invalid'));
+  }
 });

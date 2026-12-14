@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -35,6 +36,22 @@ namespace Oxx.Windows
                 destination.Port == uri.Port &&
                 string.Equals(destination.IdnHost, uri.IdnHost, StringComparison.OrdinalIgnoreCase);
         }
+
+        public static Uri LireOrigineAccess(string saisie)
+        {
+            if (saisie == null || !Regex.IsMatch(saisie, @"\Ahttps://[^/?#\s@%\\]+/?\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                return null;
+            var uri = Lire(saisie);
+            if (uri == null || uri.IdnHost.EndsWith(".", StringComparison.Ordinal) || uri.AbsolutePath != "/")
+                return null;
+            return uri;
+        }
+
+        public static bool JetonAccessValide(string jeton)
+        {
+            return jeton != null && jeton.Length <= 8192 && Regex.IsMatch(jeton,
+                @"\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z");
+        }
     }
 
     internal sealed class Fenetre : Form
@@ -45,12 +62,21 @@ namespace Oxx.Windows
         private readonly Label etat = new Label();
         private readonly WebView2 web = new WebView2();
         private readonly string profil;
+        private const string EnteteAccess = "CF-Access-Token";
         private Uri destination;
+        private Uri origineAccess;
+        private string jetonAccess;
         private int processusRendu;
 
-        public Fenetre(string profil, string[] arguments)
+        public Fenetre(string profil, string[] arguments, string jetonInitial)
         {
             this.profil = profil;
+            var demandeAccess = arguments.Length != 0 && arguments[0] == "--access-origine";
+            if (demandeAccess && arguments.Length == 2 && Destination.JetonAccessValide(jetonInitial))
+            {
+                origineAccess = Destination.LireOrigineAccess(arguments[1]);
+                if (origineAccess != null) jetonAccess = jetonInitial;
+            }
             Text = "OXX";
             Font = new Font("Segoe UI", 10);
             AutoScaleMode = AutoScaleMode.Dpi;
@@ -104,6 +130,17 @@ namespace Oxx.Windows
             Shown += delegate
             {
                 adresse.Focus();
+                if (demandeAccess)
+                {
+                    if (origineAccess == null)
+                    {
+                        etat.Text = "Access exige une origine HTTPS explicite et un jeton utilisateur valide.";
+                        return;
+                    }
+                    adresse.Text = origineAccess.AbsoluteUri;
+                    Naviguer();
+                    return;
+                }
                 if (arguments.Length == 0) return;
                 if (arguments.Length != 1 || Destination.Lire(arguments[0]) == null)
                 {
@@ -129,6 +166,8 @@ namespace Oxx.Windows
             etat.Text = "Ouverture de l’interface…";
             try
             {
+                if (origineAccess != null && !Destination.MemeOrigine(origineAccess, choisie.AbsoluteUri))
+                    OublierAccess();
                 if (web.CoreWebView2 == null)
                 {
                     var options = new CoreWebView2EnvironmentOptions("--disable-background-networking");
@@ -165,7 +204,11 @@ namespace Oxx.Windows
             reglages.IsGeneralAutofillEnabled = false;
             coeur.NavigationStarting += delegate(object sender, CoreWebView2NavigationStartingEventArgs evenement)
             {
-                if (Destination.MemeOrigine(destination, evenement.Uri)) return;
+                if (Destination.MemeOrigine(destination, evenement.Uri))
+                {
+                    OublierSiDeconnexionAccess(evenement.Uri);
+                    return;
+                }
                 evenement.Cancel = true;
                 etat.Text = "Navigation bloquée vers une autre origine.";
             };
@@ -194,7 +237,22 @@ namespace Oxx.Windows
                 CoreWebView2WebResourceRequestSourceKinds.All);
             coeur.WebResourceRequested += delegate(object sender, CoreWebView2WebResourceRequestedEventArgs evenement)
             {
-                if (Destination.MemeOrigine(destination, evenement.Request.Uri)) return;
+                try
+                {
+                    var requete = evenement.Request;
+                    var entetes = requete.Headers;
+                    if (entetes.Contains(EnteteAccess)) entetes.RemoveHeader(EnteteAccess);
+                    if (Destination.MemeOrigine(destination, requete.Uri))
+                    {
+                        OublierSiDeconnexionAccess(requete.Uri);
+                        if (jetonAccess != null && Destination.MemeOrigine(origineAccess, requete.Uri))
+                            entetes.SetHeader(EnteteAccess, jetonAccess);
+                        return;
+                    }
+                }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+                catch (System.Runtime.InteropServices.COMException) { }
                 evenement.Response = environnement.CreateWebResourceResponse(new MemoryStream(), 403, "Blocked",
                     "Content-Type: text/plain\r\nCache-Control: no-store\r\n");
             };
@@ -206,6 +264,25 @@ namespace Oxx.Windows
                 else if (evenement.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
                     etat.Text = "Connexion impossible. Vérifiez l’adresse et l’état du serveur.";
             };
+        }
+
+        private void OublierSiDeconnexionAccess(string adresse)
+        {
+            if (origineAccess != null && Destination.MemeOrigine(origineAccess, adresse) &&
+                new Uri(adresse, UriKind.Absolute).AbsolutePath == "/cdn-cgi/access/logout")
+                OublierAccess();
+        }
+
+        private void OublierAccess()
+        {
+            jetonAccess = null;
+            origineAccess = null;
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs evenement)
+        {
+            OublierAccess();
+            base.OnFormClosed(evenement);
         }
 
         public void NettoyerProfil()
@@ -231,10 +308,15 @@ namespace Oxx.Windows
         [STAThread]
         private static void Main(string[] args)
         {
+            const string variableAccess = "OXX_ACCESS_TOKEN";
+            var jetonAccess = args.Length == 2 && args[0] == "--access-origine"
+                ? Environment.GetEnvironmentVariable(variableAccess) : null;
+            Environment.SetEnvironmentVariable(variableAccess, null, EnvironmentVariableTarget.Process);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             var profil = Path.Combine(Path.GetTempPath(), "OxxWebView2-" + Guid.NewGuid().ToString("N"));
-            var fenetre = new Fenetre(profil, args);
+            var fenetre = new Fenetre(profil, args, jetonAccess);
+            jetonAccess = null;
             try { Application.Run(fenetre); }
             finally
             {

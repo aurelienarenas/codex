@@ -1,11 +1,11 @@
-# OXX Codex
+# Codoxx
 
-OXX Codex regroupe une CLI, un client Windows et une interface Web pour navigateur PC et mobile. Les clients partagent les mêmes sessions et confirmations par un pont HTTP local vers l’app-server de Codex. L’amont est épinglé à `rust-v0.174.0`, commit `2d42293d1d32079068f1e4ed8aa70fdbf146ec01`.
+Codoxx regroupe une CLI, un client Windows et une interface Web pour navigateur PC et mobile. Les clients partagent les mêmes sessions et confirmations par un pont HTTP local vers l’app-server de Codex. L’amont est épinglé à `rust-v0.174.0`, commit `2d42293d1d32079068f1e4ed8aa70fdbf146ec01`.
 
 | Outil | Point d’entrée |
 | --- | --- |
-| CLI | [Client en ligne de commande](cli/) |
-| Web PC et mobile | [Interface responsive](server/web/) |
+| Codoxx CLI | [Client en ligne de commande](cli/) |
+| Codoxx Web sur PC et mobile | [Interface responsive](server/web/) |
 | Windows | [Application WebView2](windows/) |
 
 ## Essayer sur un poste de test
@@ -55,6 +55,6 @@ Cette option conserve la connexion authentifiée. Elle vérifie le catalogue du 
 
 Pour conserver le fil de Catalogue entre deux lancements du laboratoire, précréer un dossier d’état vide sous le dossier des artefacts et transmettre son chemin absolu dans `OXX_ETAT_LABO`. Les modes `--labo-authentifie` et `--qwen4-labo` exigent alors le même registre partagé et la même clé à chaque lancement. En fin de session, saisir `q` pour fermer le service et libérer le verrou après la sortie de l’app-server. Au redémarrage, le pont exige que chaque tour restauré corresponde à une intention terminée et au même message dans le registre. Il reconstruit le fil sans remettre les confirmations antérieures. Un verrou après une coupure ou une preuve incomplète bloque la reprise automatique.
 
-La [vérification de mise en service](MISE-EN-SERVICE.md) couvre les clients, Qwen4, l’admission, l’authentification et le confinement Windows. Pi Web reste la production en attendant. Le superviseur Codex officiel reste indépendant de ce projet.
+La [vérification de mise en service](MISE-EN-SERVICE.md) couvre les clients, Qwen4, l’admission, l’authentification et le confinement Windows. Le portail public sert Codoxx. La recette de bout en bout avec Qwen4 se poursuit. Pi Web et Bonsai restent disponibles en secours local.
 
 Les résultats de laboratoire sont suivis dans la [branche de recherche Core X](https://github.com/aurelienarenas/veille-ia-locale/tree/recherche/corex-agent-qualite/recherches/corex-agent-qualite).

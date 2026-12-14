@@ -10,7 +10,7 @@ node oxx/cli/oxx.mjs --aide
 
 Renseigner `OXX_URL` avec l’origine du pont ou fournir `--url`. La session authentifiée exige HTTPS avec un certificat valide. Pour un pont de laboratoire, `session --loopback` autorise HTTP vers l’adresse littérale `127.0.0.1`. La CLI bloque les redirections.
 
-Charger l’identifiant et le secret dans les variables d’environnement de la session. En PowerShell interactif, `Read-Host -MaskInput` permet de saisir le secret sans le placer dans l’historique.
+Pour un pont qui authentifie les comptes OXX par identifiant et secret, charger ces valeurs dans les variables d’environnement de la session. En PowerShell interactif, `Read-Host -MaskInput` permet de saisir le secret sans le placer dans l’historique. Pour un pont qui s’appuie sur Cloudflare pour authentifier le compte, suivre la section suivante.
 
 ```powershell
 $env:OXX_IDENTIFIANT = Read-Host 'Identifiant OXX'
@@ -38,7 +38,33 @@ $env:OXX_TOKEN = Read-Host -MaskInput 'Jeton du pont OXX'
 node oxx/cli/oxx.mjs sessions
 ```
 
-Le jeton d’accès passe dans l’en-tête `Authorization`. Le cookie reste réservé aux appels d’authentification. Les commandes directes acceptent HTTP vers l’adresse littérale `127.0.0.1`.
+Le jeton OXX passe dans l’en-tête `Authorization`. Le cookie reste réservé aux appels d’authentification. Les commandes directes acceptent HTTP vers l’adresse littérale `127.0.0.1`.
+
+## Portail Cloudflare Access
+
+Pour un pont protégé par Access, l’option `--access-origine` associe explicitement le jeton d’application `OXX_ACCESS_TOKEN` à l’origine du pont. Les deux origines HTTPS doivent coïncider, port compris. La CLI ajoute le jeton dans le seul en-tête `CF-Access-Token`. [Authentification CLI Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/authenticate-agents/)
+
+La CLI lit `/configuration` avec ce jeton. Si le pont annonce `accesCloudflare: true`, les commandes directes utilisent l’identité Access, sans jeton OXX. Dans `session`, `["connexion"]` et `["renouveler"]` vérifient explicitement le compte. `["deconnexion"]` ferme l’accès local à la CLI, qui exige une nouvelle vérification avant toute lecture ou action. La révocation de la session Access se fait auprès de Cloudflare. Sans l’indicateur `accesCloudflare: true`, le pont garde son authentification OXX en plus du contrôle Access.
+
+Utiliser le chemin absolu approuvé de `cloudflared.exe`. L’exemple capture la valeur sans l’afficher. Si Cloudflare ouvre le navigateur, terminer l’authentification avant de continuer. [Commandes Access de cloudflared](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/#token)
+
+```powershell
+$origineAccess = 'https://oxx.example.com'
+$cloudflaredOxx = 'C:\chemin\approuve\cloudflared.exe'
+try {
+    $jetonAccess = @(& $cloudflaredOxx access token "--app=$origineAccess")
+    if ($LASTEXITCODE -ne 0 -or $jetonAccess.Count -ne 1 -or !$jetonAccess[0].Trim()) {
+        throw 'Impossible de récupérer le jeton Cloudflare Access.'
+    }
+    $env:OXX_ACCESS_TOKEN = $jetonAccess[0].Trim()
+    node oxx/cli/oxx.mjs session --url $origineAccess --access-origine $origineAccess
+} finally {
+    Remove-Variable jetonAccess -ErrorAction SilentlyContinue
+    Remove-Item Env:OXX_ACCESS_TOKEN -ErrorAction SilentlyContinue
+}
+```
+
+Un jeton fourni par un canal de secrets local peut aussi être saisi avec `Read-Host -MaskInput`. La CLI ne lance ni `cloudflared` ni le navigateur et bloque toute redirection, y compris vers le portail Access. Si le jeton Access expire, ouvrir une nouvelle session CLI avec un jeton neuf. Si le pont exige un cookie OXX et que celui-ci a expiré, utiliser explicitement `["connexion"]`. Aucun POST n’est rejoué automatiquement. Consulter le journal avant de renvoyer une action incertaine.
 
 ## Démonstration locale
 

@@ -19,6 +19,7 @@ Usage
 
 Options communes
   --url ORIGINE       Origine du pont, ou variable OXX_URL
+  --access-origine ORIGINE  HTTPS exact pour envoyer OXX_ACCESS_TOKEN à Cloudflare Access
   --demo              Démonstration sur http://127.0.0.1:PORT uniquement
   --delai-ms N        Délai maximal par requête, 15000 ms par défaut
   --aide, -h          Afficher cette aide
@@ -41,14 +42,15 @@ const routes = {
   confirmer: { chemin: '/confirmation', succes: 'envoyee', options: ['projet', 'session', 'epoque', 'tour', 'id-json',
     'choix-json', 'choix-fichier'] },
 };
-const communes = ['url', 'demo', 'delai-ms', 'aide'];
+const communes = ['url', 'access-origine', 'demo', 'delai-ms', 'aide'];
 const options = Object.fromEntries([...new Set(Object.values(routes).flatMap(({ options }) => options))]
-  .concat(['url', 'delai-ms']).map((nom) => [nom, { type: 'string' }]));
+  .concat(['url', 'access-origine', 'delai-ms']).map((nom) => [nom, { type: 'string' }]));
 options.demo = { type: 'boolean' };
 options.aide = { type: 'boolean', short: 'h' };
 options.loopback = { type: 'boolean' };
 
 const formatJeton = /^[A-Za-z0-9._~-]+$/u;
+const formatAccess = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}$/u;
 const formatUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 const limiteCorps = 16_384;
 const limiteReponse = 16 * 1024 * 1024;
@@ -61,9 +63,10 @@ const routesAuth = {
 };
 
 class ErreurCLI extends Error {
-  constructor(message, code = 2) {
+  constructor(message, code = 2, statut) {
     super(message);
     this.code = code;
+    this.statut = statut;
   }
 }
 
@@ -81,7 +84,7 @@ function lireOptions(args, session = false) {
   if (positionals.length !== 1 || (!ouvrirSession && !Object.hasOwn(routes, commande))) {
     throw new ErreurCLI('Commande invalide. Voir --aide.');
   }
-  const permis = new Set(ouvrirSession ? ['url', 'delai-ms', 'loopback']
+  const permis = new Set(ouvrirSession ? ['url', 'access-origine', 'delai-ms', 'loopback']
     : session ? routes[commande].options : [...communes, ...routes[commande].options]);
   for (const token of tokens) {
     if (token.kind === 'option' && !permis.delete(token.name)) {
@@ -129,6 +132,20 @@ function origine(raw, demo) {
 function delaiRequete(values) {
   return values['delai-ms'] === undefined ? delaiParDefaut
     : entier(values['delai-ms'], 'delai-ms', 1, 300_000);
+}
+
+function preparerAccess(values, pont) {
+  if (values['access-origine'] === undefined) return undefined;
+  const origineAccess = origine(values['access-origine'], false);
+  if (values.demo || !origineAccess.startsWith('https:') || origineAccess !== pont) {
+    throw new ErreurCLI('L’origine Cloudflare Access doit être l’origine HTTPS exacte du pont.');
+  }
+  const jeton = process.env.OXX_ACCESS_TOKEN;
+  delete process.env.OXX_ACCESS_TOKEN;
+  if (!jeton || jeton.length > 8192 || !formatAccess.test(jeton)) {
+    throw new ErreurCLI('Fournir le jeton Cloudflare Access dans OXX_ACCESS_TOKEN.');
+  }
+  return { origine: origineAccess, jeton };
 }
 
 async function preparer(commande, values, pont, delai) {
@@ -205,18 +222,25 @@ function afficher(resultat, secrets, indent) {
   console.log(sortie);
 }
 
-async function appeler({ cible, jeton, renouvellement, corps, delai, clientId, succes, auth }) {
+async function appeler({ cible, jeton, access, cloudflare, renouvellement, corps, delai, clientId, succes, auth }) {
   const headers = { Accept: 'application/json' };
+  if (access) {
+    if (cible.protocol !== 'https:' || cible.origin !== access.origine) {
+      throw new ErreurCLI('Destination refusée pour le jeton Cloudflare Access.');
+    }
+    headers['CF-Access-Token'] = access.jeton;
+  }
   if (corps !== undefined) {
     headers['Content-Type'] = 'application/json';
     headers['Content-Length'] = Buffer.byteLength(corps);
   }
-  if (auth) headers.Origin = cible.origin;
+  if (auth || (cloudflare && corps !== undefined)) headers.Origin = cible.origin;
   if (renouvellement) headers.Cookie = nomCookie + '=' + renouvellement;
   const envoyer = cible.protocol === 'https:' ? httpsRequest : httpRequest;
-  function incertain() {
-    const ref = clientId && (!jeton || !clientId.includes(jeton)) ? ` Identifiant de départ ${clientId}.` : '';
-    return new ErreurCLI('État de l’action incertain. Consultez le journal avant toute nouvelle action.' + ref, 3);
+  function incertain(statut) {
+    const ref = clientId && [jeton, access?.jeton].every((secret) => !secret || !clientId.includes(secret))
+      ? ` Identifiant de départ ${clientId}.` : '';
+    return new ErreurCLI('État de l’action incertain. Consultez le journal avant toute nouvelle action.' + ref, 3, statut);
   }
 
   let retour;
@@ -228,7 +252,7 @@ async function appeler({ cible, jeton, renouvellement, corps, delai, clientId, s
       }, async (reponse) => {
         try {
           const statut = reponse.statusCode;
-          if (auth && (statut < 200 || statut >= 300)) {
+          if ((statut >= 300 && statut < 400) || (auth && (statut < 200 || statut >= 300))) {
             reponse.destroy();
             resolve({ statut });
             return;
@@ -258,6 +282,10 @@ async function appeler({ cible, jeton, renouvellement, corps, delai, clientId, s
     throw new ErreurCLI('Le pont ne répond pas avec un objet JSON exploitable.', 1);
   }
   const { statut, resultat, cookies } = retour;
+  if (statut >= 300 && statut < 400) {
+    if (corps !== undefined && !auth) throw incertain(statut);
+    throw new ErreurCLI(`Redirection refusée · HTTP ${statut}.`, 1, statut);
+  }
   if (auth) {
     if (statut === 401) throw new ErreurCLI('Connexion requise. Utilisez ["connexion"].', 1);
     if (statut < 200 || statut >= 300) throw new ErreurCLI(`Authentification refusée par le pont OXX · HTTP ${statut}.`, 1);
@@ -272,8 +300,17 @@ async function appeler({ cible, jeton, renouvellement, corps, delai, clientId, s
     throw incertain();
   }
   const verdict = typeof resultat.verdict === 'string' && /^[a-z_]{1,60}$/u.test(resultat.verdict) &&
-    (!jeton || !resultat.verdict.includes(jeton)) ? ` (${resultat.verdict})` : '';
-  throw new ErreurCLI(`Requête refusée par le pont OXX · HTTP ${statut}${verdict}.`, 1);
+    [jeton, access?.jeton].every((secret) => !secret || !resultat.verdict.includes(secret)) ? ` (${resultat.verdict})` : '';
+  throw new ErreurCLI(`Requête refusée par le pont OXX · HTTP ${statut}${verdict}.`, 1, statut);
+}
+
+async function lireModeCloudflare(pont, delai, access) {
+  if (!access) return false;
+  const { accesCloudflare } = await appeler({ cible: new URL('/configuration', pont), delai, access });
+  if (accesCloudflare !== undefined && typeof accesCloudflare !== 'boolean') {
+    throw new ErreurCLI('Mode Cloudflare invalide dans la configuration du pont.', 1);
+  }
+  return accesCloudflare === true;
 }
 
 function lireRenouvellement(cookies = []) {
@@ -285,12 +322,13 @@ function lireRenouvellement(cookies = []) {
   return formatJeton.test(renouvellement) ? renouvellement : null;
 }
 
-async function tenirSession(pont, delai) {
+async function tenirSession(pont, delai, access, cloudflare) {
   const { OXX_IDENTIFIANT: identifiant, OXX_SECRET: secret } = process.env;
   let renouvellementInitial = process.env.OXX_RENOUVELLEMENT;
-  const secrets = new Set([secret, renouvellementInitial]);
+  const secrets = new Set([secret, renouvellementInitial, access?.jeton]);
   let jeton;
   let renouvellement;
+  let admise = false;
   const lignes = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const ligne of lignes) {
     if (!ligne.trim()) continue;
@@ -301,6 +339,21 @@ async function tenirSession(pont, delai) {
       }
       const [action] = args;
       if (args.length === 1 && Object.hasOwn(routesAuth, action)) {
+        if (cloudflare) {
+          admise = false;
+          if (action === 'deconnexion') {
+            afficher({ verdict: action, portee: 'locale' }, secrets);
+          } else {
+            const cible = new URL(routesAuth.renouveler, pont);
+            const { resultat } = await appeler({ cible, delai, corps: '{}', access, auth: 'renouveler' });
+            if (typeof resultat.identifiant !== 'string' || !resultat.identifiant.trim()) {
+              throw new ErreurCLI('Le pont n’a pas confirmé le compte Cloudflare Access.', 1);
+            }
+            admise = true;
+            afficher({ verdict: action }, secrets);
+          }
+          continue;
+        }
         let donnees = {};
         let cookie = renouvellement;
         if (action === 'connexion') {
@@ -316,7 +369,7 @@ async function tenirSession(pont, delai) {
         renouvellement = undefined;
         renouvellementInitial = undefined;
         const cible = new URL(routesAuth[action], pont);
-        const { resultat, cookies } = await appeler({ cible, delai, corps, renouvellement: cookie, auth: action });
+        const { resultat, cookies } = await appeler({ cible, delai, corps, access, renouvellement: cookie, auth: action });
         if (action === 'deconnexion') {
           if (resultat.verdict !== 'deconnecte') {
             throw new ErreurCLI('Le pont n’a pas confirmé la déconnexion.', 1);
@@ -337,10 +390,11 @@ async function tenirSession(pont, delai) {
       }
       const { commande, values } = lireOptions(args, true);
       const requete = await preparer(commande, values, pont, delai);
-      if (!jeton) throw new ErreurCLI('Connexion requise. Utilisez ["connexion"] ou ["renouveler"].', 1);
-      const resultat = await appeler({ ...requete, jeton });
+      if (cloudflare ? !admise : !jeton) throw new ErreurCLI('Connexion requise. Utilisez ["connexion"] ou ["renouveler"].', 1);
+      const resultat = await appeler({ ...requete, jeton, access, cloudflare });
       afficher(commande === 'sessions' ? listes(resultat) : resultat, secrets);
     } catch (erreur) {
+      if (cloudflare && (erreur.statut === 401 || (erreur.statut >= 300 && erreur.statut < 400))) admise = false;
       const code = erreur instanceof ErreurCLI ? erreur.code : 1;
       afficher({ code, erreur: erreur instanceof ErreurCLI ? erreur.message : 'Erreur CLI OXX.' }, secrets);
       process.exitCode = code;
@@ -359,14 +413,16 @@ async function main() {
   if (['http', 'https', 'net', 'tls'].some((section) => debuglog(section).enabled)) {
     throw new ErreurCLI('Désactiver les traces NODE_DEBUG du transport avant de lancer OXX.');
   }
+  const access = preparerAccess(values, pont);
   if (commande === 'session') {
     if (pont.startsWith('http:') && !values.loopback) {
       throw new ErreurCLI('La session authentifiée exige HTTPS. Utiliser --loopback pour un pont local en HTTP.');
     }
-    await tenirSession(pont, delai);
+    await tenirSession(pont, delai, access, await lireModeCloudflare(pont, delai, access));
     return;
   }
   const requete = await preparer(commande, values, pont, delai);
+  const cloudflare = await lireModeCloudflare(pont, delai, access);
   let jeton;
   if (values.demo) {
     const cible = new URL('/configuration', requete.cible);
@@ -379,12 +435,12 @@ async function main() {
       afficher(listes(configuration), [jeton], 2);
       return;
     }
-  } else {
+  } else if (!cloudflare) {
     jeton = process.env.OXX_TOKEN;
     if (!jeton || !formatJeton.test(jeton)) throw new ErreurCLI('Renseigner OXX_TOKEN avant tout accès authentifié.');
   }
-  const resultat = await appeler({ ...requete, jeton });
-  afficher(commande === 'sessions' ? listes(resultat) : resultat, [jeton], 2);
+  const resultat = await appeler({ ...requete, jeton, access, cloudflare });
+  afficher(commande === 'sessions' ? listes(resultat) : resultat, [jeton, access?.jeton], 2);
 }
 
 try {

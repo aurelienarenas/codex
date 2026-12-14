@@ -13,6 +13,8 @@ if ([BitConverter]::ToUInt16($pe, $entete + 24 + 68) -ne 2) {
 $classe = [Reflection.Assembly]::LoadFrom($exe).GetType('Oxx.Windows.Destination', $true)
 $lire = $classe.GetMethod('Lire')
 $memeOrigine = $classe.GetMethod('MemeOrigine')
+$lireOrigineAccess = $classe.GetMethod('LireOrigineAccess')
+$jetonAccessValide = $classe.GetMethod('JetonAccessValide')
 $locale = $lire.Invoke($null, @('http://127.0.0.1:7010/'))
 if ($null -eq $locale -or $null -eq $lire.Invoke($null, @('https://oxx.invalid/interface/'))) {
     throw 'Adresses autorisées refusées.'
@@ -26,6 +28,24 @@ foreach ($interdite in @(
 if ($memeOrigine.Invoke($null, @($locale, 'http://127.0.0.1:7011/')) -or
     -not $memeOrigine.Invoke($null, @($locale, 'http://127.0.0.1:7010/journal'))) {
     throw "Filtre d’origine incohérent."
+}
+
+$testAccess = $lireOrigineAccess.Invoke($null, @('https://OXX.invalid:443/'))
+if (!$testAccess -or !$memeOrigine.Invoke($null, @($testAccess, 'https://oxx.invalid/journal')) -or
+    $memeOrigine.Invoke($null, @($testAccess, 'https://oxx.invalid:444/journal')) -or
+    $memeOrigine.Invoke($null, @($testAccess, 'https://oxx.invalid.autre.invalid/journal'))) {
+    throw "L’origine Access doit distinguer le port et le nom canonique."
+}
+foreach ($interdite in @(
+    'http://127.0.0.1:7010/', 'https://oxx.invalid/journal', 'https://oxx.invalid/./',
+    'https://nom@oxx.invalid/', 'https://oxx.invalid./', 'https://oxx.invalid/?x', 'https://oxx.invalid/#x'
+)) {
+    if ($lireOrigineAccess.Invoke($null, @($interdite))) { throw 'Une origine Access non conforme a été acceptée.' }
+}
+if (!$jetonAccessValide.Invoke($null, @('abc.def.ghi')) -or
+    $jetonAccessValide.Invoke($null, @("abc.def.ghi`r`nCF-Access-Token: autre")) -or
+    $jetonAccessValide.Invoke($null, @('abc.def.' + ('g' * 8192)))) {
+    throw 'Validation du format de jeton Access incohérente.'
 }
 
 Add-Type -TypeDefinition @'

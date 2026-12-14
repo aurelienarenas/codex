@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, randomBytes, X509Certificate } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:https';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { setTimeout as attendre } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+const [programme, artefacts, openssl, ...extra] = process.argv.slice(2);
+assert.equal(process.platform, 'win32');
+assert.ok(!extra.length && [programme, artefacts, openssl].every((chemin) => isAbsolute(chemin ?? '')),
+  'Indiquer les chemins absolus du client recompilé, des artefacts et d’OpenSSL.');
+const depot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
+const parent = await realpath(artefacts);
+const versParent = relative(depot, parent);
+assert.ok(isAbsolute(versParent) || versParent === '..' || versParent.startsWith('..' + sep));
+const debut = performance.now();
+const dossier = await mkdtemp(join(parent, 'oxx-access-https-'));
+const cle = join(dossier, 'boucle.key');
+const certificat = join(dossier, 'boucle.crt');
+execFileSync(openssl, ['req', '-new', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+  '-subj', '/CN=OXX HTTPS loopback fixture', '-addext', 'subjectAltName=IP:127.0.0.1',
+  '-keyout', cle, '-out', certificat], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+const tls = { key: await readFile(cle), cert: await readFile(certificat) };
+await unlink(cle);
+const spki = new X509Certificate(tls.cert).publicKey.export({ type: 'spki', format: 'der' });
+const empreinte = createHash('sha256').update(spki).digest('base64');
+const jeton = ['cpu', 'access', randomBytes(24).toString('base64url')].join('.');
+const attendues = new Set(['/', '/accueil', '/substitution', '/relais', '/fin']);
+const positives = new Map();
+const preuve = Promise.withResolvers();
+const sansAccess = Promise.withResolvers();
+let erreurHttp;
+let autreOrigine;
+let requetesHorsOrigine = 0;
+let requetesOxx = 0;
+let logoutSansJeton = 0;
+let retourSansJeton = 0;
+const autre = createServer(tls, (_entree, sortie) => { requetesHorsOrigine++; sortie.writeHead(204).end(); });
+const oxx = createServer(tls, (entree, sortie) => {
+  try {
+    requetesOxx++;
+    const chemin = entree.url;
+    if (chemin === '/sans-access') {
+      assert.equal(Object.hasOwn(entree.headers, 'cf-access-token'), false);
+      sortie.writeHead(204).end();
+      sansAccess.resolve();
+      return;
+    }
+    if (chemin === '/cdn-cgi/access/logout' || chemin === '/apres-logout') {
+      assert.equal(Object.hasOwn(entree.headers, 'cf-access-token'), false);
+      assert.equal(Object.hasOwn(entree.headers, 'cookie'), false);
+      if (chemin === '/cdn-cgi/access/logout') {
+        logoutSansJeton++;
+        sortie.writeHead(302, { location: '/apres-logout' }).end();
+      } else {
+        retourSansJeton++;
+        sortie.writeHead(204).end();
+        preuve.resolve();
+      }
+      return;
+    }
+    if (!attendues.has(chemin)) { sortie.writeHead(404).end(); return; }
+    assert.ok(entree.headers['cf-access-token'] === jeton, 'Jeton Access absent ou différent du témoin.');
+    assert.equal(Object.hasOwn(entree.headers, 'cookie'), false);
+    positives.set(chemin, (positives.get(chemin) ?? 0) + 1);
+    if (chemin === '/') { sortie.writeHead(302, { location: '/accueil' }).end(); return; }
+    if (chemin === '/accueil') {
+      sortie.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(`<!doctype html><meta charset="utf-8">
+        <title>OXX Access local</title><script>
+        (async () => {
+          await fetch('/substitution', { headers: { 'CF-Access-Token': 'valeur.contenu.non-fiable' } });
+          await fetch('/relais').catch(() => {});
+          await fetch('/fin');
+          location.href = ${JSON.stringify(autreOrigine + '/navigation')};
+          setTimeout(() => location.assign('/cdn-cgi/access/logout'), 100);
+        })();
+        </script>`);
+      return;
+    }
+    if (chemin === '/relais') { sortie.writeHead(302, { location: autreOrigine + '/redirection' }).end(); return; }
+    sortie.writeHead(204).end();
+  } catch (erreur) {
+    erreurHttp = erreur;
+    sortie.writeHead(403).end();
+    preuve.resolve();
+    sansAccess.resolve();
+  }
+});
+
+async function ecouter(serveur) {
+  const ouvert = once(serveur, 'listening');
+  serveur.listen(0, '127.0.0.1');
+  await ouvert;
+  return 'https://127.0.0.1:' + serveur.address().port;
+}
+
+async function eprouver(args, condition, epingler = true) {
+  const environnement = Object.fromEntries(Object.entries(process.env)
+    .filter(([nom]) => !/^WEBVIEW2_|^OXX_ACCESS_TOKEN$/iu.test(nom)));
+  // La confiance TLS de cette fixture est limitée à sa clé épinglée, dans ce WebView2 seulement.
+  const client = spawn(programme, args, { stdio: 'ignore', env: { ...environnement, OXX_ACCESS_TOKEN: jeton,
+    ...(epingler && { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--ignore-certificate-errors-spki-list=' + empreinte }) } });
+  const ferme = once(client, 'close');
+  const pwsh = join(process.env.WINDIR, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try {
+    const atteint = await Promise.race([condition.then(() => true), ferme.then(() => false), attendre(8000, false, { ref: false })]);
+    assert.ok(atteint, 'La preuve HTTPS n’a pas abouti.');
+    assert.ifError(erreurHttp);
+    await attendre(400);
+  } finally {
+    if (client.exitCode === null && client.signalCode === null && client.pid) {
+      const limite = setTimeout(() => client.kill(), 6000);
+      try {
+        execFileSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', '[void](Get-Process -Id ' + client.pid + ').CloseMainWindow()'],
+          { windowsHide: true, timeout: 4000, env: environnement });
+        assert.deepEqual(await ferme, [0, null]);
+      } finally { clearTimeout(limite); if (client.exitCode === null && client.signalCode === null) client.kill(); }
+    }
+  }
+}
+
+try {
+  autreOrigine = await ecouter(autre);
+  const origine = await ecouter(oxx);
+  await eprouver(['--access-origine', origine], preuve.promise);
+  assert.deepEqual([...positives.keys()], [...attendues]);
+  assert.ok([...positives.values()].every((nombre) => nombre === 1));
+  assert.deepEqual([logoutSansJeton, retourSansJeton], [1, 1]);
+  await eprouver([origine + '/sans-access'], sansAccess.promise);
+  const avantTLSInconnu = requetesOxx;
+  await eprouver(['--access-origine', origine], once(oxx, 'tlsClientError'), false);
+  assert.equal(requetesOxx, avantTLSInconnu, 'Aucune requête HTTP ne doit atteindre le serveur TLS non approuvé.');
+  assert.equal(requetesHorsOrigine, 0);
+  const bilan = { tlsLoopbackEpingle: true, tlsNonApprouveSansRequeteHttp: true, requetesAccess: positives.size, sansOptionSansJeton: 1,
+    substitutionsDuContenuBloquees: 1, requetesHorsOrigine, logoutSansJeton, retourSansJeton, cookies: 0,
+    secondes: (performance.now() - debut) / 1000 };
+  await writeFile(join(dossier, 'bilan-access-windows.json'), JSON.stringify(bilan) + '\n', { flag: 'wx' });
+  console.log(JSON.stringify(bilan));
+} finally {
+  for (const serveur of [oxx, autre]) { serveur.closeAllConnections(); serveur.close(); }
+}
