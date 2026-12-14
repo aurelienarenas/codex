@@ -12,6 +12,7 @@ const statutConfirmation = {
   contexte_invalide: 409,
   demande_indisponible: 409,
   choix_invalide: 400,
+  envoi_refuse: 409,
   envoi_incertain: 502,
 };
 
@@ -79,7 +80,7 @@ export async function demarrerPontLoopback({
   envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
   authentification, origineHttps, accesCloudflare, moteur,
   attesterFinalesLocales = false, preuveFinaleDurable = false, port = 0, sondeDisponibilite,
-  lireLiaisonFilsLabo,
+  lireLiaisonFilsLabo, preparerConfirmationLabo,
 } = {}) {
   if (typeof envoyer !== 'function') throw new TypeError('Dispatch de confirmation requis.');
   if (sondeDisponibilite !== undefined && typeof sondeDisponibilite !== 'function') {
@@ -89,6 +90,10 @@ export async function demarrerPontLoopback({
   if (lireLiaisonFilsLabo !== undefined &&
       (typeof lireLiaisonFilsLabo !== 'function' || port !== 0 || origineHttps !== undefined)) {
     throw new TypeError('La liaison des fils exige un pont de laboratoire local sur un port éphémère.');
+  }
+  if (preparerConfirmationLabo !== undefined &&
+      (typeof preparerConfirmationLabo !== 'function' || !lireLiaisonFilsLabo)) {
+    throw new TypeError('La préparation de confirmation exige une liaison des fils de laboratoire.');
   }
   const externe = origineHttps && new URL(origineHttps);
   if (externe && (!authentification || externe.protocol !== 'https:' || externe.origin !== origineHttps)) {
@@ -320,8 +325,9 @@ export async function demarrerPontLoopback({
     const active = sessions.get(cle);
     if (!active || !filVisible(projet, session)) return refuser(reponse, 404, 'session_inconnue');
     if (publique && active !== sessionAvantCorps) return refuser(reponse, 409, 'epoque_invalide');
-    const autorise = () => (!publique || (!fermeture && identite.expiration > Date.now())) &&
-      projetsCourants()?.get(projet) === autorisation && sessions.get(cle) === active && filVisible(projet, session);
+    const autoriseSession = () => (!publique || (!fermeture && identite.expiration > Date.now())) &&
+      projetsCourants()?.get(projet) === autorisation && sessions.get(cle) === active;
+    const autorise = () => autoriseSession() && filVisible(projet, session);
     const { epoque, tour, id, choix, texte, clientId } = corps;
     if (typeof epoque !== 'string') return refuser(reponse, 400, 'corps_invalide');
     if (demarrage || interruption) {
@@ -344,8 +350,19 @@ export async function demarrerPontLoopback({
       return refuser(reponse, 400, 'corps_invalide');
     }
     if (publique && !autorise()) return refuser(reponse, 401, 'authentification_requise');
+    let preparerRemise;
+    if (preparerConfirmationLabo) {
+      const contexte = { projet, session, epoque, tour };
+      const revision = lireLiaisonFilsLabo(projet)?.revision;
+      preparerRemise = (remettre) => preparerConfirmationLabo({ ...contexte, revision }, () => remettre(() => {
+        if (fermeture || reponse.destroyed || !Number.isSafeInteger(revision) || revision < 1 || !autoriseSession()) return false;
+        // Le contrôle et la remise n’ont pas d’attente JS entre eux. La liaison et l’IPC restent distincts.
+        const liaison = lireLiaisonFilsLabo(projet);
+        return liaison?.etat === 'actif' && liaison.projet === projet && liaison.fil === session && liaison.revision === revision;
+      }));
+    }
     const resultat = await active.journal.repondre({ session, epoque, tour, id, choix },
-      (trame) => envoyer({ projet, session, epoque, tour }, trame));
+      (trame) => envoyer({ projet, session, epoque, tour }, trame), preparerRemise);
     terminer(reponse, statutConfirmation[resultat.verdict], resultat);
   }
 

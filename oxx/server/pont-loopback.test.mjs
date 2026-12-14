@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { creerAuthentification } from './authentification.mjs';
 import { demarrerPontLoopback } from './pont-loopback.mjs';
+import { ouvrirLiaisonFilsLabo } from './liaison-fils-labo.mjs';
 
 const a = { projet: 'projet-A', session: 'session-A', epoque: 'app-1' };
 const b = { projet: 'projet-B', session: 'session-B', epoque: 'app-1' };
@@ -45,6 +50,162 @@ function verifier({ statut, corps }, statutAttendu, verdictAttendu) {
   assert.equal(statut, statutAttendu);
   assert.deepEqual(corps, { verdict: verdictAttendu });
 }
+
+async function ouvrirBancConfirmationLabo(t, { envoyer, preparerConfirmationLabo }) {
+  const dossier = await mkdtemp(join(tmpdir(), 'oxx-confirmation-liaison-'));
+  const fichier = join(dossier, 'fils.sqlite');
+  const liaisons = ouvrirLiaisonFilsLabo(fichier);
+  let pont;
+  t.after(async () => {
+    try { await pont?.fermer(); }
+    finally {
+      liaisons.fermer();
+      await rm(dossier, { recursive: true, force: true });
+    }
+  });
+  const cible = { ...a, session: randomUUID() };
+  const voisin = { ...b, session: randomUUID() };
+  for (const { projet, session } of [cible, voisin]) liaisons.initialiser({ projet, fil: session });
+  pont = await demarrerPontLoopback({ envoyer, lireLiaisonFilsLabo: liaisons.lire, preparerConfirmationLabo });
+  const journal = pont.ouvrirSession(cible);
+  demander(journal, cible);
+  demander(pont.ouvrirSession(voisin), voisin);
+  for (const jeton of [jetonA, jetonB]) {
+    pont.autoriser({ jeton, projet: cible.projet });
+    pont.autoriser({ jeton, projet: voisin.projet });
+  }
+  function suspendreDansUnAutreProcessus(successeur) {
+    const module = new URL('./liaison-fils-labo.mjs', import.meta.url).href;
+    const operation = `
+      import assert from 'node:assert/strict';
+      import { ouvrirLiaisonFilsLabo } from ${JSON.stringify(module)};
+      const { fichier, projet, ancienFil, successeur } = JSON.parse(process.argv[1]);
+      const liaisons = ouvrirLiaisonFilsLabo(fichier);
+      try {
+        assert.deepEqual(liaisons.suspendre({ projet, revision: 1, ancienFil }),
+          { projet, revision: 2, etat: 'suspendu', fil: null });
+        if (successeur) {
+          assert.deepEqual(liaisons.publier({ projet, revision: 2, nouveauFil: successeur,
+            reconstruction: { projet, revision: 2, fil: successeur, valide: true } }),
+          { projet, revision: 3, etat: 'actif', fil: successeur });
+        }
+      } finally { liaisons.fermer(); }
+    `;
+    execFileSync(process.execPath, ['--input-type=module', '-e', operation,
+      JSON.stringify({ fichier, projet: cible.projet, ancienFil: cible.session, successeur })],
+    { timeout: 5000, windowsHide: true });
+  }
+  return { pont, cible, voisin, journal, liaisons, suspendreDansUnAutreProcessus,
+    fenetreA: client(pont.url, jetonA), fenetreB: client(pont.url, jetonB) };
+}
+
+test('la remise gardée autorise une confirmation valide et refuse la capacité rejouée ou l’ancienne époque', async (t) => {
+  const envois = [];
+  let preparatifs = 0;
+  let capacite;
+  await assert.rejects(demarrerPontLoopback({ envoyer: assert.fail, preparerConfirmationLabo: assert.fail }),
+    /liaison des fils de laboratoire/u);
+  const { cible, fenetreA, fenetreB, journal } = await ouvrirBancConfirmationLabo(t, {
+    envoyer(contexte, trame) {
+      envois.push({ contexte, trame });
+      assert.equal(capacite(), false, 'La capacité ne peut pas renvoyer pendant la remise synchrone.');
+    },
+    preparerConfirmationLabo(contexte, remettre) {
+      preparatifs++;
+      assert.deepEqual(contexte, { ...cible, tour: confirmation.tour, revision: 1 });
+      capacite = remettre;
+      assert.equal(remettre(), true);
+      assert.equal(remettre(), false);
+    },
+  });
+  verifier(await fenetreB.repondre(cible, { ...confirmation, epoque: 'ancienne-epoque' }), 409, 'contexte_invalide');
+  assert.equal(preparatifs, 0);
+  verifier(await fenetreA.repondre(cible, confirmation), 200, 'envoyee');
+  assert.equal(capacite(), false);
+  verifier(await fenetreB.repondre(cible, confirmation), 409, 'demande_indisponible');
+  assert.equal(preparatifs, 1);
+  assert.deepEqual(envois, [{ contexte: { ...cible, tour: confirmation.tour },
+    trame: { id: confirmation.id, result: { answers: { remise: { answers: ['Annuler'] } } } } }]);
+  journal.recevoir({ method: 'serverRequest/resolved',
+    params: { threadId: cible.session, requestId: confirmation.id } }, cible.epoque);
+  assert.equal((await fenetreB.lire(cible)).corps.elements[0].etat, 'resolue');
+});
+
+for (const remplacer of [false, true]) {
+  test(`deux fenêtres, la liaison ${remplacer ? 'remplacée' : 'suspendue'} retient une confirmation avant toute remise`, async (t) => {
+    const attend = Promise.withResolvers();
+    const liberer = Promise.withResolvers();
+    let remisePossible;
+    const { pont, cible, voisin, journal, liaisons, suspendreDansUnAutreProcessus, fenetreA, fenetreB } =
+      await ouvrirBancConfirmationLabo(t, {
+        envoyer: () => assert.fail('Aucune remise native ne doit commencer.'),
+        async preparerConfirmationLabo(contexte, remettre) {
+          attend.resolve({ contexte, remettre });
+          await liberer.promise;
+          remisePossible = remettre();
+        },
+      });
+    const tentative = fenetreA.repondre(cible, confirmation);
+    try {
+      const { contexte, remettre } = await Promise.race([attend.promise,
+        tentative.then(() => assert.fail('La confirmation doit atteindre la barrière de préparation.'))]);
+      assert.deepEqual(contexte, { ...cible, tour: confirmation.tour, revision: 1 });
+      verifier(await fenetreB.repondre(cible, confirmation), 409, 'demande_indisponible');
+      const successeur = remplacer ? { ...cible, session: randomUUID(), epoque: 'app-2' } : undefined;
+      suspendreDansUnAutreProcessus(successeur?.session);
+      assert.equal(liaisons.lire(cible.projet).revision, remplacer ? 3 : 2);
+      verifier(await fenetreB.repondre(cible, confirmation), 404, 'session_inconnue');
+      verifier(await fenetreB.lire(cible), 404, 'session_inconnue');
+      assert.equal((await fenetreB.lire(voisin)).statut, 200);
+      if (successeur) {
+        demander(pont.ouvrirSession(successeur), successeur);
+        assert.equal((await fenetreB.lire(successeur)).statut, 200, 'Le même droit couvre toujours le projet.');
+        verifier(await fenetreB.repondre(successeur, confirmation), 409, 'contexte_invalide');
+      }
+      liberer.resolve();
+      verifier(await tentative, 409, 'envoi_refuse');
+      assert.equal(remisePossible, false);
+      assert.equal(remettre(), false);
+      assert.equal(journal.lire(cible).elements[0].etat, 'expiree');
+    } finally {
+      liberer.resolve();
+      await tentative.catch(() => {});
+    }
+  });
+}
+
+test('une suspension après le début de la remise garde l’issue incertaine sans renvoyer', async (t) => {
+  const commence = Promise.withResolvers();
+  const echeance = Promise.withResolvers();
+  let envois = 0;
+  let capacite;
+  const { cible, journal, suspendreDansUnAutreProcessus, fenetreA, fenetreB } = await ouvrirBancConfirmationLabo(t, {
+    async envoyer() {
+      envois++;
+      commence.resolve();
+      await echeance.promise;
+      throw new Error('Résultat du transport perdu.');
+    },
+    preparerConfirmationLabo(_contexte, remettre) {
+      capacite = remettre;
+      assert.equal(remettre(), true);
+    },
+  });
+  const tentative = fenetreA.repondre(cible, confirmation);
+  try {
+    await Promise.race([commence.promise, tentative.then(() => assert.fail('La remise doit être en cours.'))]);
+    suspendreDansUnAutreProcessus();
+    verifier(await fenetreB.repondre(cible, confirmation), 404, 'session_inconnue');
+    echeance.resolve();
+    verifier(await tentative, 502, 'envoi_incertain');
+    assert.equal(journal.lire(cible).elements[0].etat, 'envoi_incertain');
+    assert.equal(capacite(), false);
+    assert.equal(envois, 1);
+  } finally {
+    echeance.resolve();
+    await tentative.catch(() => {});
+  }
+});
 
 test('la liaison durable filtre une session chargée et interdit toutes ses routes pendant la suspension', async (t) => {
   const successeur = { ...a, session: 'session-reconstruite', epoque: 'app-2' };

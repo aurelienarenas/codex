@@ -159,12 +159,38 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       ...(permission && { permission: 'ecriture' }) });
   }
 
-  async function envoyerDecision(cle, ligne, trame, envoyer) {
+  async function envoyerDecision(cle, ligne, trame, envoyer, preparerRemise) {
     publier(cle, { ...ligne, etat: 'envoi' });
-    try { await envoyer(trame); }
-    catch {
+    let remise;
+    let capaciteUtilisee = false;
+    let terminePreparation = false;
+    const refuserAvantRemise = () => {
       const etat = lignes.get(cle);
-      if (etat.etat === 'envoi') publier(cle, { ...etat, etat: 'envoi_incertain' });
+      if (etat?.etat === 'envoi') publier(cle, { ...etat, etat: 'expiree' });
+      permissions.delete(cle);
+      return { verdict: 'envoi_refuse' };
+    };
+    try {
+      if (!preparerRemise) await envoyer(trame);
+      else {
+        try {
+          await preparerRemise((autoriser) => {
+            if (terminePreparation || capaciteUtilisee || ferme || lignes.get(cle)?.etat !== 'envoi') return false;
+            capaciteUtilisee = true;
+            if (autoriser() !== true) return false;
+            try { remise = Promise.resolve(envoyer(trame)); }
+            catch (erreur) { remise = Promise.reject(erreur); }
+            remise.catch(() => {});
+            return true;
+          });
+        } finally { terminePreparation = true; }
+        if (!remise) return refuserAvantRemise();
+        await remise;
+      }
+    } catch {
+      if (preparerRemise && !remise) return refuserAvantRemise();
+      const etat = lignes.get(cle);
+      if (etat?.etat === 'envoi') publier(cle, { ...etat, etat: 'envoi_incertain' });
       return { verdict: 'envoi_incertain' };
     }
     return { verdict: 'envoyee' };
@@ -307,9 +333,12 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
     historiqueReconstruit = true;
   }
 
-  async function repondre({ session: vue, epoque: source, tour, id, choix } = {}, envoyer) {
+  async function repondre({ session: vue, epoque: source, tour, id, choix } = {}, envoyer, preparerRemise) {
     if (ferme || vue !== session || source !== epoque) return { verdict: 'contexte_invalide' };
     if (typeof envoyer !== 'function') throw new TypeError('Transport de réponse requis.');
+    if (preparerRemise !== undefined && typeof preparerRemise !== 'function') {
+      throw new TypeError('Préparation de remise invalide.');
+    }
     const cle = demandes.get(id);
     const ligne = lignes.get(cle);
     if (!ligne || ligne.tour !== tour || ligne.etat !== 'attente') return { verdict: 'demande_indisponible' };
@@ -322,7 +351,7 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
       ? { permissions: choix.ecriture === 'Autoriser' ? permission : {}, scope: 'turn' }
       : { answers: Object.fromEntries(ligne.questions.map(({ id: question }) =>
         [question, { answers: [choix[question]] }])) };
-    return envoyerDecision(cle, ligne, { id, result }, envoyer);
+    return envoyerDecision(cle, ligne, { id, result }, envoyer, preparerRemise);
   }
 
   function clore({ moteurArrete: panne = false } = {}) {
