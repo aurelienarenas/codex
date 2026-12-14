@@ -1,5 +1,10 @@
 [CmdletBinding()]
-param([string] $Programme = (Join-Path $PSScriptRoot '.build/OXX.exe'))
+param(
+    [string] $Programme = (Join-Path $PSScriptRoot '.build/OXX.exe'),
+    [switch] $JournalCopie,
+    [string] $Codex,
+    [string] $Sortie
+)
 
 $ErrorActionPreference = 'Stop'
 $montre = [Diagnostics.Stopwatch]::StartNew()
@@ -8,6 +13,22 @@ $pe = [IO.File]::ReadAllBytes($exe)
 $entete = [BitConverter]::ToInt32($pe, 0x3c)
 if ([BitConverter]::ToUInt16($pe, $entete + 24 + 68) -ne 2) {
     throw "L’exécutable OXX doit utiliser le sous-système Windows GUI."
+}
+
+if ($JournalCopie) {
+    # Lecture seule d'un journal strict déjà généré sur le pont de copie (laboratoire synthétique, boucle locale).
+    # Variables d'environnement fournies par le superviseur : OXX_URL, OXX_IDENTIFIANT, OXX_SECRET,
+    # OXX_DUREE_ACCES_MS, OXX_TEXTE_COMPLETE, OXX_TEXTE_PARTIELLE. Aucune valeur n'est affichée.
+    foreach ($nom in 'OXX_URL', 'OXX_IDENTIFIANT', 'OXX_SECRET', 'OXX_DUREE_ACCES_MS', 'OXX_TEXTE_COMPLETE', 'OXX_TEXTE_PARTIELLE') {
+        if (-not [Environment]::GetEnvironmentVariable($nom)) { throw "Variable $nom absente." }
+    }
+    if ($env:OXX_URL -notmatch '^http://127\.0\.0\.1:\d+$') { throw 'OXX_URL doit être une adresse en boucle locale.' }
+    if (-not $Codex -or -not $Sortie -or -not [IO.Path]::IsPathRooted($Codex) -or -not [IO.Path]::IsPathRooted($Sortie)) {
+        throw 'Indiquer -Codex et -Sortie par des chemins absolus.'
+    }
+    $node = (Get-Command node.exe).Source
+    & $node (Join-Path $PSScriptRoot 'eprouver-client-windows.mjs') $Codex $Sortie '--labo-authentifie' '--journal-copie' $exe
+    exit $LASTEXITCODE
 }
 
 $classe = [Reflection.Assembly]::LoadFrom($exe).GetType('Oxx.Windows.Destination', $true)

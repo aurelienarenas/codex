@@ -12,19 +12,26 @@ import { promisify } from 'node:util';
 const [binaire, sortie, ...options] = process.argv.slice(2);
 const laboAuthentifie = options.includes('--labo-authentifie');
 const actionsNatives = options.includes('--actions-natives');
-const [programme, ...optionsInconnues] = options.filter((option) => !['--labo-authentifie', '--actions-natives'].includes(option));
+const journalCopie = options.includes('--journal-copie');
+const [programme, ...optionsInconnues] = options.filter((option) =>
+  !['--labo-authentifie', '--actions-natives', '--journal-copie'].includes(option));
 assert.equal(process.platform, 'win32');
 assert.ok(!(actionsNatives && laboAuthentifie) && !optionsInconnues.length &&
-  options.length <= 1 + Number(laboAuthentifie || actionsNatives));
+  options.length <= 1 + Number(laboAuthentifie || actionsNatives) + Number(journalCopie));
+assert.ok(!journalCopie || (laboAuthentifie && process.env.OXX_URL),
+  '--journal-copie exige --labo-authentifie et le laboratoire externe synthétique (OXX_URL).');
 assert.ok(isAbsolute(binaire ?? '') && isAbsolute(sortie ?? ''),
   'Indiquer Codex et le dossier d’artefacts existant par leurs chemins absolus.');
 const urlExterne = laboAuthentifie ? process.env.OXX_URL : undefined;
 const texteExterne = urlExterne ? process.env.OXX_TEXTE_ATTENDU : undefined;
+const texteComplet = journalCopie ? process.env.OXX_TEXTE_COMPLETE : undefined;
+const textePartiel = journalCopie ? process.env.OXX_TEXTE_PARTIELLE : undefined;
 const identifiant = urlExterne ? process.env.OXX_IDENTIFIANT : 'qualification-windows';
 const secret = urlExterne ? process.env.OXX_SECRET : randomBytes(32).toString('base64url');
 const dureeAccesMs = urlExterne ? Number(process.env.OXX_DUREE_ACCES_MS) : 2500;
 if (urlExterne) {
-  assert.ok(identifiant && secret && texteExterne, 'Renseigner les données du laboratoire existant.');
+  assert.ok(identifiant && secret && (journalCopie ? texteComplet && textePartiel && texteComplet !== textePartiel : texteExterne),
+    'Renseigner les données du laboratoire existant.');
   assert.ok(Number.isSafeInteger(dureeAccesMs) && dureeAccesMs > 0, 'Indiquer la durée d’accès du laboratoire.');
 }
 const env = Object.fromEntries(Object.entries(process.env).filter(([nom]) => !/^OXX_/iu.test(nom)));
@@ -156,7 +163,7 @@ try {
   const configuration = await cli('sessions');
   assert.equal(configuration.sessions.length, laboAuthentifie ? 1 : 2);
   const [catalogue] = configuration.sessions;
-  assert.equal(catalogue.projet, 'catalogue');
+  if (!journalCopie) assert.equal(catalogue.projet, 'catalogue');
   const cible = ['--projet', catalogue.projet, '--session', catalogue.session];
   const sessions = configuration.sessions.map(({ titre, projet }) => titre + ' ' + projet);
   const texte = 'Message synthétique de la CLI pour le client Windows.';
@@ -175,18 +182,67 @@ try {
     }
   }
   let tourInitial;
-  if (texteExterne) {
+  if (!journalCopie && texteExterne) {
     const journal = await cli('journal', ...cible);
     const initial = journal.elements.findLast(({ type, texte: contenu, statutTour }) =>
       type === 'userMessage' && contenu === texteExterne && statutTour === 'completed');
     assert.ok(initial, 'Le tour initial doit être terminé dans le catalogue.');
     tourInitial = initial.tour;
-  } else if (laboAuthentifie) {
+  } else if (laboAuthentifie && !journalCopie) {
     tourInitial = await envoyerTour(texte);
   }
   client = spawn(exe, [url], { windowsHide: false, stdio: 'ignore', env });
   sortieClient = once(client, 'close');
-  if (actionsNatives) {
+  if (journalCopie) {
+    // Lecture d'un journal strict déjà généré. Aucun renouvellement attendu : seul le temps d'accès restant est utilisé.
+    const libelleComplet = 'Réponse complète';
+    const libellePartiel = 'Réponse partielle';
+    const lireFil = async () => {
+      const vue = await cli('journal', ...cible);
+      assert.equal(vue.verdict, 'instantane');
+      const lireReponse = (texte, classement, attestee, statut) => {
+        const lignes = vue.elements.filter((item) => item.type === 'agentMessage' && item.texte === texte);
+        assert.equal(lignes.length, 1, 'Une seule réponse attendue pour ' + classement);
+        const [ligne] = lignes;
+        assert.ok(typeof ligne.cle === 'string' && typeof ligne.tour === 'string');
+        assert.equal(ligne.classementNatif, classement);
+        assert.equal(ligne.finaleAttestee, attestee);
+        assert.equal(ligne.statutTour, statut);
+        return ligne;
+      };
+      const c = lireReponse(texteComplet, 'complete', true, 'completed');
+      const p = lireReponse(textePartiel, 'partielle', false, 'failed');
+      assert.notEqual(c.cle, p.cle);
+      assert.notEqual(c.tour, p.tour);
+      return { vue, c, p };
+    };
+    const premier = await lireFil();
+    const utilisateur = (tour) => premier.vue.elements.find(({ type, tour: t }) => type === 'userMessage' && t === tour)?.texte;
+    const ordre = (e) => premier.vue.elements.indexOf(e);
+    const blocs = [[premier.c, libelleComplet, texteComplet], [premier.p, libellePartiel, textePartiel]]
+      .sort(([a], [b]) => ordre(a) - ordre(b));
+    const chronologie = blocs.flatMap(([e, libelle, contenu]) => {
+      const demande = utilisateur(e.tour);
+      assert.ok(demande, 'Demande utilisateur absente du tour.');
+      return [demande, libelle, contenu];
+    });
+    const libelles = [libelleComplet, libellePartiel, texteComplet, textePartiel];
+    const vueConnexion = await observerFenetre(client, ['Identifiant', 'Secret', 'Se connecter'],
+      { connecter: true, interdits: configuration.sessions.map(({ titre, projet }) => titre + ' ' + projet) });
+    const vue = await observerFenetre(client, libelles, { chronologie, interdits: ['Se connecter'] });
+    assert.equal(vue.handle, vueConnexion.handle);
+    assert.deepEqual((await cli('sessions')).sessions, configuration.sessions);
+    const second = await lireFil();
+    for (const cle of ['c', 'p']) {
+      assert.equal(second[cle].cle, premier[cle].cle);
+      assert.equal(second[cle].tour, premier[cle].tour);
+    }
+    resultat = { version, observation: 'Windows UI Automation', fenetre: vue.fenetre, journalCopie: true,
+      lectureSeule: true, generation: 0, renouvellementAttendu: false, dureeAccesMs,
+      toursDistincts: premier.c.tour !== premier.p.tour, libellesExactsVisibles: true, textesDistinctsVisibles: true,
+      ordreSousToursVerifie: true, memeFilRelu: true, identifiantsVerifiesPar: 'CLI',
+      limite: 'Identifiants recoupés par la CLI, textes et libellés par UIA.' };
+  } else if (actionsNatives) {
     const demande = 'Demande de confirmation synthétique depuis la CLI.';
     const finale = 'Remise fictive confirmée.';
     const aInterrompre = 'Tour synthétique : attends une interruption.';
