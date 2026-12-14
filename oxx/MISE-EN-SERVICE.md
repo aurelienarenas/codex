@@ -221,6 +221,8 @@ La copie CPU confirme que `--n-predict 48` fournit ici le défaut de génératio
 
 L’option `preuveBudgetLabo` du relais injecte le plafond configuré si la demande n’en déclare aucun. Elle garde les budgets valides plus bas et refuse les autres avant envoi. Elle observe le terminal sans modifier le flux livré, puis rapproche le budget, l’usage, l’identifiant de la réponse et, pour un unique message textuel, son empreinte. Les deux identifiants de transport viennent de la même requête app-server authentifiée. Les réponses concurrentes restent séparées. La copie native confirme trois couples de réponses à 13/48 et 48/48, en 15 à 50 ms par requête. Les 170 tests du fork passent en 6,16 s. L’option est réservée au laboratoire. La publication dans le journal et l’écriture d’une preuve durable restent à raccorder au tour.
 
+Sous la limite, l’état `completed` ne prouve toujours pas la fin complète. Trois répétitions sur un contexte plein donnent une réponse Responses de 28 jetons sur un budget de 64. Avec la même invite et les mêmes réglages, Chat Completions indique `length` et la route native retourne `stop_type: limit` et `truncated: true`, avec le même texte généré. La preuve du journal devra donc recevoir le motif d’arrêt de la réponse exacte, en plus du budget. [Contre-épreuve et passation](https://github.com/aurelienarenas/veille-ia-locale/blob/dabd1f8ccec4652438ea9c6227a344eae900746c/recherches/corex-agent-qualite/codex-oxx/PILOTAGE-CODOXX.md)
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
