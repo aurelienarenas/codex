@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash, generateKeyPairSync, sign, X509Certificate } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createServer } from 'node:https';
 import { isAbsolute, join, relative, sep } from 'node:path';
@@ -19,17 +19,21 @@ const optionsExtra = new Map();
 const extraAvecChemin = [];
 for (let i = 0; i < extra.length; i++) {
   // --agents : parcours jeton de service (CLI, puis navigateur automatisé si --web-cli). Sans valeur.
-  if (extra[i] === '--agents' && !optionsExtra.has('--agents')) { optionsExtra.set('--agents', true); continue; }
+  // --tache-labo : tâche d’agent de laboratoire (moteur simulé), exige --agents et --captures. Sans valeur.
+  if (['--agents', '--tache-labo'].includes(extra[i]) && !optionsExtra.has(extra[i])) { optionsExtra.set(extra[i], true); continue; }
   assert.ok(['--web-cli', '--windows-exe', '--captures'].includes(extra[i]) && !optionsExtra.has(extra[i]) && isAbsolute(extra[i + 1] ?? ''),
     'Option inconnue, répétée ou sans chemin absolu : ' + extra[i]);
   optionsExtra.set(extra[i], extra[i + 1]);
   extraAvecChemin.push(extra[i], extra[++i]);
 }
 const agents = optionsExtra.has('--agents');
+const tacheLabo = optionsExtra.has('--tache-labo');
+assert.ok(!tacheLabo || (agents && optionsExtra.has('--captures')), '--tache-labo exige --agents et --captures CHEMIN_ABSOLU.');
 assert.ok(extraAvecChemin.length % 2 === 0 && [artefacts, openssl].every((chemin) => isAbsolute(chemin ?? '')) &&
   (!optionsExtra.has('--web-cli') || /\.[cm]?js$/u.test(optionsExtra.get('--web-cli'))) &&
   (!optionsExtra.has('--windows-exe') || (process.platform === 'win32' && /\.exe$/iu.test(optionsExtra.get('--windows-exe')))),
-  'Indiquer les chemins absolus du dossier d’artefacts existant et d’OpenSSL, puis éventuellement --web-cli CHEMIN_ABSOLU et --windows-exe CHEMIN_ABSOLU.');
+  'Indiquer les chemins absolus du dossier d’artefacts existant et d’OpenSSL, puis éventuellement --web-cli CHEMIN_ABSOLU, --windows-exe CHEMIN_ABSOLU, ' +
+  '--captures CHEMIN_ABSOLU, --agents et --tache-labo.');
 const webCli = optionsExtra.get('--web-cli');
 const windowsExe = optionsExtra.has('--windows-exe') ? await realpath(optionsExtra.get('--windows-exe')) : undefined;
 const depot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
@@ -108,6 +112,117 @@ const texteB = 'Finale synthétique du second compte.';
 const jetonsWeb = new Set();
 let modeWeb = false;
 const ressourcesWeb = webCli || windowsExe ? await chargerRessourcesWeb() : undefined;
+// JWT humain attendu par la passerelle hors modes service et Web (inchangé par défaut).
+let jwtHumainAttendu = valide;
+let outilsWeb;
+
+// Tâche de laboratoire (--tache-labo) : série 1 seulement, moteur simulé dans ce banc. Compte Access dédié,
+// projet dédié, aucun fil des parcours de lecture par défaut. La série 2 (vrai Qwen4 Core X) n’est jamais simulée.
+const qualificationTache = 'Série 1 — laboratoire synthétique, moteur simulé (pas Qwen4 Core X) ; ' +
+  'aucun secret ni conversation réelle.';
+const emailTache = 'agent-tache-labo@example.invalid';
+const identifiantTache = 'compte-tache-labo';
+const filTache = { projet: 'projet-boutique-fictive', session: 'fil-tache-labo', epoque: 'epoque-tache-labo' };
+const tourTache = 'tour-tache-labo';
+const journalTacheRoute = 'GET /journal?' + new URLSearchParams({ projet: filTache.projet, session: filTache.session });
+const promptTache = 'Analyse le petit projet fictif boutique-fictive : vérifie les stocks du catalogue ' +
+  'et dis-moi quoi réapprovisionner en premier.';
+const commentaireTache = 'Je lance la vérification des stocks du catalogue fictif.';
+const commandeTache = 'node outils/verifier-stocks.mjs --catalogue donnees/catalogue.json';
+const sortieLignesTache = ['article          stock  seuil', 'tasse-ceramique     14      5', 'carnet-lin           0      3',
+  'bougie-cedre         2      5', 'affiche-a3          27      4', '4 articles lus, 1 en rupture, 1 sous le seuil'];
+const sortiePartielleTache = sortieLignesTache.slice(0, 3).join('\n') + '\n';
+const sortieCompleteTache = sortieLignesTache.join('\n') + '\n';
+const finaleTache = 'Conclusion tirée de la sortie : carnet-lin est en rupture (stock 0 pour un seuil de 3) et ' +
+  'bougie-cedre est sous le seuil (2 pour 5). Réapprovisionner d’abord carnet-lin, puis bougie-cedre ; ' +
+  'tasse-ceramique et affiche-a3 suffisent.';
+const jetonsTache = [];
+let jwtTache;
+let moteurTache;
+let toursLabo = 0;
+
+// La conclusion doit découler de la sortie de la commande : recalcul indépendant à partir des lignes affichées.
+{
+  const stocks = sortieLignesTache.slice(1, -1).map((ligne) => {
+    const [article, stock, seuil] = ligne.trim().split(/\s+/u);
+    return { article, stock: Number(stock), seuil: Number(seuil) };
+  });
+  const rupture = stocks.filter(({ stock }) => stock === 0);
+  const sousSeuil = stocks.filter(({ stock, seuil }) => stock > 0 && stock < seuil);
+  assert.equal(sortieLignesTache.at(-1),
+    `${stocks.length} articles lus, ${rupture.length} en rupture, ${sousSeuil.length} sous le seuil`);
+  for (const { article, stock, seuil } of [...rupture, ...sousSeuil]) {
+    assert.ok(finaleTache.includes(article) && finaleTache.includes(String(stock)) && finaleTache.includes(String(seuil)),
+      'La finale ne reprend pas la sortie : ' + article);
+  }
+  assert.ok(finaleTache.indexOf(rupture[0].article + ', puis ' + sousSeuil[0].article) > 0, 'Priorité incohérente avec la sortie.');
+}
+
+// Moteur simulé : n’émet que les événements acceptés par journal-conversation (turn/started, item/started,
+// item/completed, deltas, turn/completed). Il n’accepte qu’un démarrage, sur le fil de tâche, avec le prompt prévu ;
+// toute autre demande retombe sur tourInterdit, comme dans le parcours par défaut.
+function creerMoteurTache(journal) {
+  let etat = 'arme';
+  const emettre = (method, params) => journal.recevoir({ method, emittedAtMs: Date.now(),
+    params: { threadId: filTache.session, turnId: tourTache, ...params } }, filTache.epoque);
+  const finale = { id: 'finale-tache', type: 'agentMessage', phase: 'final_answer', text: finaleTache };
+  return {
+    get etat() { return etat; },
+    demarrer(contexte, { texte, clientId }) {
+      if (etat !== 'arme' || contexte.projet !== filTache.projet || contexte.session !== filTache.session ||
+          contexte.epoque !== filTache.epoque || texte !== promptTache || contexte.autorise() !== true) return undefined;
+      etat = 'en_cours';
+      toursLabo++;
+      emettre('turn/started', { turn: { id: tourTache } });
+      emettre('item/completed', { item: { id: 'invite-tache', type: 'userMessage', clientId,
+        content: [{ type: 'text', text: texte }] } });
+      emettre('item/completed', { item: { id: 'commentaire-tache', type: 'agentMessage', phase: 'commentary',
+        text: commentaireTache } });
+      emettre('item/started', { item: { id: 'commande-tache', type: 'commandExecution', command: commandeTache } });
+      emettre('item/commandExecution/outputDelta', { itemId: 'commande-tache', delta: sortiePartielleTache });
+      return { statut: 200, corps: { verdict: 'demarre', tour: tourTache } };
+    },
+    avancer() {
+      assert.equal(etat, 'en_cours', 'Tâche de laboratoire non démarrée.');
+      etat = 'termine';
+      emettre('item/commandExecution/outputDelta', { itemId: 'commande-tache',
+        delta: sortieCompleteTache.slice(sortiePartielleTache.length) });
+      emettre('item/completed', { item: { id: 'commande-tache', type: 'commandExecution', command: commandeTache,
+        exitCode: 0, aggregatedOutput: sortieCompleteTache } });
+      emettre('item/agentMessage/delta', { itemId: finale.id, delta: finaleTache });
+      emettre('item/completed', { item: finale });
+      emettre('turn/completed', { turn: { id: tourTache, status: 'completed', itemsView: 'summary', items: [finale] } });
+    },
+  };
+}
+
+// Nombre, ordre, états et contenu exacts du journal de tâche, en cours puis à la fin.
+function verifierJournalTache(lecture, phase, clientId) {
+  const fin = phase === 'fin';
+  assert.equal(lecture.epoque, filTache.epoque);
+  assert.deepEqual(lecture.elements.map(({ type, etat, texte }) => [type, etat, texte]), [
+    ['userMessage', 'termine', promptTache], ['agentMessage', 'termine', commentaireTache],
+    ['commandExecution', fin ? 'termine' : 'en_cours', fin ? sortieCompleteTache : sortiePartielleTache],
+    ...(fin ? [['agentMessage', 'termine', finaleTache]] : []),
+  ], 'Journal de tâche inattendu (' + phase + ').');
+  assert.ok(lecture.elements.every((element, i) => element.tour === tourTache &&
+    (i === 0 || element.position > lecture.elements[i - 1].position)), 'Positions non croissantes.');
+  const [invite, commentaire, commande, finale] = lecture.elements;
+  assert.equal(invite.clientId, clientId);
+  assert.deepEqual([commentaire.phase, commentaire.finaleAttestee === true], ['commentary', false]);
+  assert.deepEqual([commande.titre, commande.code], [commandeTache, fin ? 0 : null]);
+  if (fin) {
+    assert.equal(lecture.tourActif, null);
+    assert.deepEqual([finale.phase, finale.finaleAttestee], ['final_answer', true]);
+    assert.ok(lecture.elements.every(({ statutTour }) => statutTour === 'completed'));
+  } else {
+    assert.deepEqual(lecture.tourActif, { id: tourTache, statut: 'en_cours' });
+    assert.ok(lecture.elements.every(({ statutTour, finaleAttestee }) => statutTour === undefined && finaleAttestee !== true));
+  }
+}
+
+const ordonne = (bloc, marqueurs) => marqueurs.every((marqueur, i) => bloc.includes(marqueur) &&
+  (i === 0 || bloc.indexOf(marqueur) > bloc.indexOf(marqueurs[i - 1])));
 
 function aucunIdentifiantOxx(entetes) {
   for (const nom of ['authorization', 'cookie', 'set-cookie', 'proxy-authorization']) {
@@ -227,11 +342,129 @@ async function lancerCliService(args, entree = '', origineService = origineHttps
   } finally { clearTimeout(alarme); }
 }
 
-async function ecrireCapture(nom, contenu, nature) {
-  const tout = [...secretsService, valide, expire, autreAudience, ...jetonsWeb];
+async function ecrireCapture(nom, contenu, nature, qualif = qualification) {
+  const tout = [...secretsService, valide, expire, autreAudience, ...jetonsWeb, ...jetonsTache];
   if (typeof contenu === 'string') assert.ok(tout.every((s) => !contenu.includes(s)), 'Secret présent dans une capture.');
   await writeFile(join(dossierCaptures, nom), contenu, { flag: 'wx' });
-  captures.push({ fichier: nom, nature, qualification });
+  captures.push({ fichier: nom, nature, qualification: qualif });
+}
+
+// Fenêtre Windows réelle pour la tâche de laboratoire : tentée seulement si le bureau est déverrouillé.
+// Sinon blocage rapporté, aucune image produite. Capture PrintWindow de la seule fenêtre OXX.
+async function observerWindowsTache({ attendus, absents, nomCapture }) {
+  const envPs = Object.fromEntries(Object.entries(process.env).filter(([nom]) =>
+    /^(path|systemroot|windir|comspec|pathext|temp|tmp|localappdata|appdata|userprofile|homedrive|homepath|programdata|programfiles(\(x86\))?)$/iu.test(nom)));
+  const pwsh = join(process.env.WINDIR, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const litteral = (valeur) => "'" + valeur.replaceAll("'", "''") + "'";
+  const executerPs = (script, delai) => execFileSync(pwsh, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, timeout: delai, env: envPs, encoding: 'utf8' }).trim();
+  let bureau;
+  try { bureau = executerPs("if (Get-Process -Name LogonUI -ErrorAction SilentlyContinue) { 'verrouille' } else { 'ouvert' }", 8000); }
+  catch { bureau = 'inconnu'; }
+  if (bureau !== 'ouvert') return { blocage: bureau === 'verrouille' ? 'bureau verrouillé' : 'état du bureau indéterminé, aucune tentative' };
+  const debutEdge = versEdge.length;
+  const debutTls = erreursTls.length;
+  modeService = false;
+  modeWeb = false;
+  jetonEnCours = jwtTache;
+  jwtHumainAttendu = jwtTache;
+  const spki = new X509Certificate(tls.cert).publicKey.export({ type: 'spki', format: 'der' });
+  const empreinte = createHash('sha256').update(spki).digest('base64');
+  const client = spawn(windowsExe, ['--access-origine', origineHttps], { windowsHide: false, stdio: 'ignore', env: { ...envPs,
+    OXX_ACCESS_TOKEN: jwtTache, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--ignore-certificate-errors-spki-list=' + empreinte +
+      ' --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"' } });
+  const ferme = once(client, 'close');
+  let vue;
+  let resultatCapture;
+  try {
+    const scriptUia = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$client = Get-Process -Id ${client.pid}
+$attendus = @(${attendus.map(litteral).join(', ')})
+$absents = @(${absents.map(litteral).join(', ')})
+$interdits = @('Connexion à OXX', 'Se connecter', 'Identifiant', 'Secret')
+$limite = (Get-Date).AddSeconds(20)
+do {
+  $client.Refresh()
+  $handle = $client.MainWindowHandle
+  if ($handle -ne [IntPtr]::Zero) {
+    $racine = [Windows.Automation.AutomationElement]::FromHandle($handle)
+    $noms = @($racine.FindAll([Windows.Automation.TreeScope]::Descendants,
+      [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name })
+    $vus = @($attendus | Where-Object { $noms -ccontains $_ })
+    if ($vus.Count -eq $attendus.Count) {
+      $absentsVus = @($absents | Where-Object { $noms -ccontains $_ })
+      $presents = @($interdits | Where-Object { $noms -contains $_ })
+      @{attendusVisibles=$true; absentsVisibles=$absentsVus.Count; formulaireConnexion=($presents.Count -gt 0); handle=$handle.ToInt64()} | ConvertTo-Json -Compress
+      exit 0
+    }
+  }
+  Start-Sleep -Milliseconds 150
+} while ((Get-Date) -lt $limite)
+throw 'Textes exacts de la tâche absents de la fenêtre.'
+`;
+    const observation = new Promise((resolve, reject) => {
+      const ps = spawn(pwsh, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+        Buffer.from(scriptUia, 'utf16le').toString('base64')], { windowsHide: true, env: envPs, stdio: ['ignore', 'pipe', 'pipe'] });
+      let sortiePs = '';
+      let erreurPs = '';
+      const alarme = setTimeout(() => ps.kill(), 25000);
+      ps.stdout.setEncoding('utf8').on('data', (data) => { sortiePs += data; });
+      ps.stderr.setEncoding('utf8').on('data', (data) => { erreurPs += data; });
+      ps.on('error', reject);
+      ps.on('close', (code) => {
+        clearTimeout(alarme);
+        if (code === 0) resolve(sortiePs); else reject(new Error('Observation UI Automation de la tâche impossible. ' + erreurPs));
+      });
+    });
+    vue = JSON.parse(await Promise.race([observation,
+      ferme.then(() => { throw new Error('Le client Windows s’est arrêté avant la preuve de tâche.'); })]));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const scriptCapture = `
+$ErrorActionPreference = 'Stop'
+if (Get-Process -Name LogonUI -ErrorAction SilentlyContinue) { 'BLOCAGE:bureau verrouillé'; exit 0 }
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class Pw{[DllImport("user32.dll")]public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint f);[DllImport("user32.dll")]public static extern bool GetWindowRect(IntPtr h,out R r);public struct R{public int L,T,Ri,B;}}'
+$h = [IntPtr]${Number(vue.handle)}
+$r = New-Object Pw+R
+if (-not [Pw]::GetWindowRect($h, [ref]$r)) { 'BLOCAGE:GetWindowRect a échoué'; exit 0 }
+$l = $r.Ri - $r.L; $t = $r.B - $r.T
+if ($l -le 0 -or $t -le 0) { 'BLOCAGE:fenêtre sans surface visible'; exit 0 }
+$b = New-Object System.Drawing.Bitmap $l, $t
+$g = [System.Drawing.Graphics]::FromImage($b)
+$dc = $g.GetHdc(); $ok = [Pw]::PrintWindow($h, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
+if (-not $ok) { 'BLOCAGE:PrintWindow a échoué'; exit 0 }
+$couleurs = @{}; for ($x = 0; $x -lt $l; $x += [Math]::Max(1, [int]($l / 24))) { for ($y = 0; $y -lt $t; $y += [Math]::Max(1, [int]($t / 24))) { $couleurs[$b.GetPixel($x, $y).ToArgb()] = 1 } }
+if ($couleurs.Count -lt 3) { 'BLOCAGE:image uniforme, rendu WebView2 non capturé'; exit 0 }
+$b.Save(${litteral(join(dossierCaptures, nomCapture))}, [System.Drawing.Imaging.ImageFormat]::Png); 'OK'
+`;
+    try { resultatCapture = executerPs(scriptCapture, 15000); }
+    catch { resultatCapture = 'BLOCAGE:script de capture interrompu'; }
+  } finally {
+    if (client.exitCode === null && client.signalCode === null && client.pid) {
+      const limite = setTimeout(() => client.kill(), 6000);
+      try {
+        execFileSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command',
+          '[void](Get-Process -Id ' + client.pid + ').CloseMainWindow()'], { windowsHide: true, timeout: 4000, env: envPs });
+        await ferme;
+      } finally { clearTimeout(limite); if (client.exitCode === null && client.signalCode === null) client.kill(); }
+    }
+    jwtHumainAttendu = valide;
+  }
+  assert.equal(client.exitCode, 0, 'Fermeture propre du client Windows attendue.');
+  assert.ifError(erreurRelais);
+  assert.deepEqual([vue.attendusVisibles, vue.absentsVisibles, vue.formulaireConnexion], [true, 0, false]);
+  const routes = versEdge.slice(debutEdge);
+  assert.ok(routes.some(({ route, statut }) => route === journalTacheRoute && statut === 200), 'Lecture du fil de tâche absente.');
+  assert.ok(routes.every(({ route, statut }) => statut === 200 && !/\/auth\/connexion|\/tour(\/|\?|$)/u.test(route)),
+    'Requête inattendue du client Windows : ' + JSON.stringify(routes));
+  assert.ok(!routes.some(({ route }) => route.startsWith('GET /journal?') && route !== journalTacheRoute), 'Lecture d’un autre fil.');
+  assert.equal(erreursTls.length, debutTls);
+  return resultatCapture === 'OK' ? { fichier: nomCapture, requetes: routes.length }
+    : { blocage: resultatCapture.replace(/^BLOCAGE:/u, ''), requetes: routes.length };
 }
 
 try {
@@ -244,14 +477,18 @@ try {
   const authentification = await creerAuthentification({ comptes: [
     { identifiant, secret: 'secret-synthetique-inutilise', projets: [fil.projet] },
     ...(webCli ? [{ identifiant: identifiantB, secret: 'secret-synthetique-inutilise-b', projets: [filB.projet] }] : []),
+    ...(tacheLabo ? [{ identifiant: identifiantTache, secret: 'secret-synthetique-inutilise-t', projets: [filTache.projet] }] : []),
   ] });
   function tourInterdit() { tours++; assert.fail('Tour interdit dans cette épreuve de lecture.'); }
   pont = await demarrerPontLoopback({ origineHttps, authentification, envoyer: tourInterdit,
     ...(ressourcesWeb && { ressourcesDemo: ressourcesWeb }),
-    tours: { demarrer: tourInterdit, interrompre: tourInterdit }, accesCloudflare: {
+    // Sans --tache-labo, moteurTache reste indéfini : tout démarrage est interdit comme auparavant.
+    tours: { demarrer: (contexte, demande) => moteurTache?.demarrer(contexte, demande) ?? tourInterdit(),
+      interrompre: tourInterdit }, accesCloudflare: {
       verifier: creerVerificationAccess({ emetteur, audience, chargerCles }),
       comptes: [{ email, identifiant, projets: [fil.projet] },
-        ...(webCli ? [{ email: emailB, identifiant: identifiantB, projets: [filB.projet] }] : [])],
+        ...(webCli ? [{ email: emailB, identifiant: identifiantB, projets: [filB.projet] }] : []),
+        ...(tacheLabo ? [{ email: emailTache, identifiant: identifiantTache, projets: [filTache.projet] }] : [])],
     } });
   pont.ouvrirSession(fil).recevoir({ method: 'item/completed', params: { threadId: fil.session, turnId: 'tour-historique',
     item: { id: 'message-historique', type: 'agentMessage', text: texte } } }, fil.epoque);
@@ -267,7 +504,7 @@ try {
       aucunIdentifiantOxx(options.headers);
       assert.ok(modeService ? options.headers['cf-access-jwt-assertion'] === jwtService
         : modeWeb ? jetonsWeb.has(options.headers['cf-access-jwt-assertion'])
-          : options.headers['cf-access-jwt-assertion'] === valide);
+          : options.headers['cf-access-jwt-assertion'] === jwtHumainAttendu);
       assert.ok(!Object.hasOwn(options.headers, 'cf-access-client-id') && !Object.hasOwn(options.headers, 'cf-access-client-secret'),
         'Le jeton de service doit s’arrêter au bord.');
       assert.ok(!Object.hasOwn(options.headers, 'cookie'), 'Le cookie doit être supprimé avant le relais.');
@@ -620,6 +857,8 @@ $b.Save(${litteral(cheminPng)}, [System.Drawing.Imaging.ImageFormat]::Png); 'OK'
       }
     };
 
+    outilsWeb = { executerContexte, scriptCommun };
+
     const verifierAutorise = (resultat, filPropre, textePropre, texteAutre) => {
       for (const [libelle, vue] of [['large', resultat.large], ['320', resultat.etroit]]) {
         assert.deepEqual(vue.textes, [textePropre], 'Journal inattendu (' + libelle + ')');
@@ -713,6 +952,181 @@ $b.Save(${litteral(cheminPng)}, [System.Drawing.Imaging.ImageFormat]::Png); 'OK'
       comptesLus: 2, relectures320: 2, refusAutreCompte: 2, troisiemeCompteSansFil: true, authConnexionEtTour: 0,
       cookieApplicatifOuBearer: 0, secondes: (performance.now() - chronoWeb) / 1000 },
       secondes: (performance.now() - debut) / 1000 });
+  }
+  if (tacheLabo) {
+    // Exécuté après tous les parcours par défaut, qui gardent tours === 0. Compte et projet dédiés : aucun autre
+    // compte ne voit ce fil, et ce compte ne voit que lui.
+    const chronoTache = performance.now();
+    assert.equal(tours, 0);
+    const journalTache = pont.ouvrirSession(filTache);
+    moteurTache = creerMoteurTache(journalTache);
+    jwtTache = emettreJwt({ email: emailTache, sub: 'sujet-tache-labo' });
+    jetonsTache.push(jwtTache);
+    const clientIdTache = randomUUID();
+    const cibleTache = ['journal', '--projet', filTache.projet, '--session', filTache.session];
+    const lireTache = () => journalTache.lire({ session: filTache.session });
+    const enService = () => { modeWeb = false; modeService = true; jwtService = jwtTache; };
+
+    // 1. CLI agent (jeton de service) : fil vide, démarrage avec le prompt synthétique, lecture en cours.
+    enService();
+    const debutA = versEdge.length;
+    const phaseA = await lancerCliService(['session'], [['renouveler'], cibleTache,
+      ['demarrer', '--projet', filTache.projet, '--session', filTache.session, '--epoque', filTache.epoque,
+        '--texte', promptTache, '--client-id', clientIdTache], cibleTache, ['deconnexion']]
+      .map((commande) => JSON.stringify(commande)).join('\n'));
+    assert.equal(phaseA.code, 0, phaseA.stderr + phaseA.stdout);
+    assert.equal(phaseA.stderr, '');
+    assert.equal(phaseA.lignes.length, 5);
+    const [renA, videA, demarreA, enCoursA, decA] = phaseA.lignes;
+    assert.deepEqual([renA, decA], [{ verdict: 'renouveler' }, { verdict: 'deconnexion', portee: 'locale' }]);
+    assert.deepEqual([videA.epoque, videA.elements, videA.tourActif], [filTache.epoque, [], null]);
+    assert.deepEqual(demarreA, { verdict: 'demarre', tour: tourTache });
+    verifierJournalTache(enCoursA, 'en_cours', clientIdTache);
+    assert.deepEqual(enCoursA, lireTache(), 'La CLI doit montrer exactement le journal du pont.');
+    assert.deepEqual(versEdge.slice(debutA).map(({ route, statut }) => [route, statut]),
+      ['GET /configuration', 'POST /auth/renouveler', journalTacheRoute,
+        'POST /tour/demarrer?projet=' + encodeURIComponent(filTache.projet) + '&session=' + encodeURIComponent(filTache.session),
+        journalTacheRoute]
+        .map((route) => [route, 200]));
+    await ecrireCapture('cli-tache-en-cours.txt', '# ' + qualificationTache + '\n# Stdout exact de la CLI agent ' +
+      '(jeton de service) : démarrage puis lecture en cours.\n' + phaseA.stdout, 'sortie texte CLI agent (pas une image)',
+    qualificationTache);
+
+    // 2. Fenêtre Windows réelle pendant la tâche, si le bureau est déverrouillé.
+    const windowsTache = [];
+    const tenterWindows = async (phase, attendus, absents) => {
+      if (!windowsExe) {
+        captures.push({ fichier: null, nature: 'capture Windows tâche ' + phase, blocage: 'non demandée (--windows-exe absent)',
+          qualification: qualificationTache });
+        return;
+      }
+      const resultat = await observerWindowsTache({ attendus, absents, nomCapture: 'windows-tache-' + phase + '.png' });
+      windowsTache.push({ phase, ...resultat });
+      captures.push(resultat.fichier
+        ? { fichier: resultat.fichier, nature: 'image PrintWindow de la fenêtre OXX, tâche ' + phase,
+          contenu: 'fil synthétique ' + filTache.session, qualification: qualificationTache }
+        : { fichier: null, nature: 'capture Windows tâche ' + phase, blocage: resultat.blocage, qualification: qualificationTache });
+    };
+    await tenterWindows('en-cours', [promptTache], [finaleTache]);
+    assert.equal(moteurTache.etat, 'en_cours');
+
+    // 3. Navigateur agent : capture en cours, puis le moteur avance seulement une fois cette image écrite.
+    let webTache;
+    if (webCli) {
+      assert.ok(outilsWeb, 'Outils Web indisponibles.');
+      enService();
+      const debutWeb = versEdge.length;
+      const captureEnCours = join(dossierCaptures, 'web-tache-en-cours.png');
+      const captureFin = join(dossierCaptures, 'web-tache-fin.png');
+      const scriptTache = `async (page) => {${outilsWeb.scriptCommun}
+        await page.route('**/*', (route) => {
+          let url;
+          try { url = new URL(route.request().url()); } catch { return route.abort(); }
+          if (url.origin !== origine || url.protocol !== 'https:') return route.abort();
+          return route.continue({ headers: { ...route.request().headers(),
+            'cf-access-client-id': ${JSON.stringify(serviceId)}, 'cf-access-client-secret': ${JSON.stringify(serviceSecret)} } });
+        });
+        const vueTache = async () => ({ ...(await etat()), ...(await page.evaluate(() => ({
+          bloc: document.querySelector('#entries')?.innerText ?? '' }))) });
+        await page.goto(origine + '/', { waitUntil: 'domcontentloaded' });
+        await page.waitForFunction(([invite, partiel]) => {
+          const bloc = document.querySelector('#entries')?.innerText ?? '';
+          return document.querySelector('#connexion')?.dataset.state === 'online' && bloc.includes(invite) && bloc.includes(partiel);
+        }, [${JSON.stringify(promptTache)}, 'carnet-lin'], { timeout: 20000 });
+        const enCours = await vueTache();
+        await page.screenshot({ path: ${JSON.stringify(captureEnCours)} });
+        await page.waitForFunction((finale) => (document.querySelector('#entries')?.innerText ?? '').includes(finale),
+          ${JSON.stringify(finaleTache)}, { timeout: 30000 });
+        const fin = await vueTache();
+        await page.screenshot({ path: ${JSON.stringify(captureFin)} });
+        const visibleParJs = await page.evaluate(() => document.documentElement.outerHTML + document.cookie +
+          JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }) + location.href);
+        const cookies = (await page.context().cookies()).map((cookie) => cookie.name);
+        return { enCours, fin, cookies, demandes, lectures, fuiteJs: [${JSON.stringify(serviceId)}, ${JSON.stringify(serviceSecret)}]
+          .some((s) => visibleParJs.includes(s)) };
+      }`;
+      let arret = false;
+      const avance = (async () => {
+        const limite = Date.now() + 45000;
+        while (!arret && Date.now() < limite) {
+          if (await stat(captureEnCours).then(() => true, () => false)) { moteurTache.avancer(); return true; }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        return false;
+      })();
+      try { webTache = await outilsWeb.executerContexte('tache', null, scriptTache); }
+      finally { arret = true; }
+      assert.equal(await avance, true, 'Le moteur simulé n’a pas avancé après la capture en cours.');
+      assert.ifError(erreurRelais);
+      const marqueurs = [promptTache, commentaireTache, commandeTache, 'tasse-ceramique'];
+      for (const [phase, vue, nombre, attendus] of [['en cours', webTache.enCours, 2, marqueurs],
+        ['fin', webTache.fin, 3, [...marqueurs, finaleTache]]]) {
+        // .entry-text couvre les messages ; la commande possède son propre rendu, vérifié par l'ordre du bloc.
+        assert.equal(vue.textes.length, nombre, 'Nombre d’éléments Web (' + phase + ') : ' + JSON.stringify(vue.textes));
+        assert.ok(ordonne(vue.bloc, attendus), 'Ordre Web inattendu (' + phase + ') : ' + JSON.stringify(vue.bloc));
+        assert.equal(vue.projet, filTache.projet);
+        assert.equal(vue.sessions, 1);
+        assert.equal(vue.panneauConnexion, false);
+        assert.equal(vue.stockage, 0);
+        assert.ok(!vue.corps.includes(texte) && !vue.corps.includes(fil.projet), 'Fil d’un autre compte visible.');
+      }
+      assert.ok(!webTache.enCours.bloc.includes(finaleTache) && !webTache.enCours.bloc.includes('bougie-cedre'),
+        'La capture « en cours » montre déjà la suite de la tâche.');
+      assert.deepEqual(webTache.cookies, [], 'Access strict ne doit poser aucun cookie.');
+      assert.equal(webTache.fuiteJs, false, 'Jeton de service visible du JS, du DOM, du stockage ou de l’URL.');
+      assert.ok(webTache.lectures.length >= 2 && webTache.lectures.every(({ projet, session, statut }) =>
+        projet === filTache.projet && session === filTache.session && statut === 200));
+      assert.ok(!webTache.demandes.some((route) => /\/auth\/connexion|\/tour(\/|\?|$)/u.test(route)),
+        'Le navigateur agent ne doit ni se connecter localement ni piloter le tour.');
+      assert.ok(versEdge.slice(debutWeb).every(({ route, statut }) => statut === 200 && !/\/tour(\/|\?|$)/u.test(route)));
+      for (const [fichier, phase] of [['web-tache-en-cours.png', 'en cours de tâche'], ['web-tache-fin.png', 'fin de tâche']]) {
+        captures.push({ fichier, nature: 'image Playwright, navigateur agent, ' + phase,
+          contenu: 'fil synthétique ' + filTache.session, qualification: qualificationTache });
+      }
+    } else {
+      moteurTache.avancer();
+      captures.push({ fichier: null, nature: 'capture Web tâche', blocage: 'non demandée (--web-cli absent)',
+        qualification: qualificationTache });
+    }
+    assert.equal(moteurTache.etat, 'termine');
+
+    // 4. CLI agent : lecture finale.
+    enService();
+    const debutB = versEdge.length;
+    const phaseB = await lancerCliService(['session'], [['renouveler'], cibleTache, ['deconnexion']]
+      .map((commande) => JSON.stringify(commande)).join('\n'));
+    assert.equal(phaseB.code, 0, phaseB.stderr + phaseB.stdout);
+    assert.equal(phaseB.stderr, '');
+    assert.equal(phaseB.lignes.length, 3);
+    verifierJournalTache(phaseB.lignes[1], 'fin', clientIdTache);
+    assert.deepEqual(phaseB.lignes[1], lireTache());
+    assert.deepEqual(versEdge.slice(debutB).map(({ route, statut }) => [route, statut]),
+      ['GET /configuration', 'POST /auth/renouveler', journalTacheRoute].map((route) => [route, 200]));
+    await ecrireCapture('cli-tache-fin.txt', '# ' + qualificationTache + '\n# Stdout exact de la CLI agent ' +
+      '(jeton de service) : lecture après la fin du tour.\n' + phaseB.stdout, 'sortie texte CLI agent (pas une image)',
+    qualificationTache);
+    captures.push({ fichier: null, nature: 'image CLI', blocage: 'non produite : aucun rendu natif du terminal sans simuler ' +
+      'une capture d’écran ; stdout exact conservé', qualification: qualificationTache });
+
+    // 5. Fenêtre Windows réelle à la fin, si le bureau est déverrouillé.
+    await tenterWindows('fin', [promptTache, finaleTache], []);
+    modeService = false;
+    modeWeb = false;
+    assert.ifError(erreurRelais);
+    assert.equal(tours, 0, 'Un démarrage hors scénario de laboratoire a été demandé.');
+    assert.equal(toursLabo, 1);
+
+    captures.push({ fichier: null, nature: 'série 2 — vrai Qwen4 Core X', blocage: 'non produite par ce banc : ' +
+      'moteur réel requis, jamais simulé', qualification: 'non applicable' });
+    bilan.tacheLabo = { serie: 'laboratoire synthétique, moteur simulé', toursLabo,
+      journal: { elementsEnCours: enCoursA.elements.length, elementsFin: phaseB.lignes[1].elements.length,
+        ordre: phaseB.lignes[1].elements.map(({ type, phase }) => type + (phase ? ':' + phase : '')) },
+      cli: { lectures: 3, demarrages: 1 },
+      web: webTache ? { elementsEnCours: webTache.enCours.textes.length, elementsFin: webTache.fin.textes.length,
+        captures: 2, cookies: 0 } : 'non demandé',
+      windows: windowsExe ? windowsTache.map(({ phase, fichier, blocage }) => ({ phase, resultat: fichier ?? 'bloquée : ' + blocage }))
+        : 'non demandé',
+      serieQwen4CoreX: 'non produite', secondes: (performance.now() - chronoTache) / 1000 };
   }
   if (dossierCaptures) {
     if (!windowsExe) captures.push({ fichier: null, nature: 'capture Windows', blocage: 'non demandée (--windows-exe absent)', qualification });
