@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as attendre } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { creerPasserelle } from './passerelle.mjs';
+import { examinerEtatReprise } from './verifier-etat-reprise.mjs';
 
 const [binaire, option, ...extra] = process.argv.slice(2);
 assert.ok(isAbsolute(binaire ?? '') && !extra.length && (option === undefined || option === '--migration'),
@@ -268,6 +269,11 @@ try {
   await arreterBackend();
   const arretMs = mesurer(arret);
   const reprise = performance.now();
+  const etatArrete = examinerEtatReprise(dossier);
+  assert.equal(etatArrete.verdict, 'coherent');
+  assert.equal(etatArrete.profilVerrouille, false);
+  assert.equal(etatArrete.tracesLocales, 1);
+  assert.equal(etatArrete.registre.preuvesFinales, 1);
   await verifierEtat(503, 'inconnu', false);
   await demarrerBackend();
   await verifierEtat(200, 'pret', true);
@@ -300,7 +306,7 @@ try {
   bilan = { version, ...(historiqueDemo && { revisionHistorique, disponibiliteBackendHistorique: 404, retourHistorique }),
     disponibilite: [historiqueDemo ? 503 : 200, 503, 200], disponibiliteBackend: 'pret', compteReauthentifie: true,
     memeSession: true, journalAtteste: true, empreinteFinaleConservee: true, entreesJournal: historique.length,
-    requetesSimulateur: 1,
+    requetesSimulateur: 1, etatArrete,
     refus: { anonyme: 401, horsProjet: 403, ancienJeton: 401, ancienCookie: 401, ancienneEpoque: 409, doublon: 409 },
     demarrageMs, arretMs, repriseMs, compteEtJournalMs, dureeMs: mesurer(debut) };
 } finally {

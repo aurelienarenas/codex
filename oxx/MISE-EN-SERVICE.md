@@ -67,6 +67,14 @@ node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --migration
 
 Avant la permutation réelle, fermer les nouveaux départs et confirmer la fin des intentions actives. Conserver ensemble la sauvegarde du registre, le profil et son manifeste, puis vérifier que le journal natif choisi reste associé au profil et au même fil. Après arrêt de l’ancien backend, attendre la sortie de l’app-server et la libération du profil et du port. Après démarrage, attendre `lecture=true` et `tours=pret`, vérifier les entrées et preuves déjà présentes depuis le compte authentifié, puis transférer la passerelle. Éprouver le retour avant de réadmettre de nouvelles demandes.
 
+Le contrôle local ci-dessous ouvre les deux bases SQLite en lecture seule. Il vérifie que les traces désignées par le manifeste résident dans le profil canonique et rapporte les intentions, travaux, exclusivités et associations encore ouverts. Il indique aussi la présence du verrou de profil. Les chemins des traces, les identifiants, les textes et les clés ne figurent pas dans sa sortie. Le verdict `coherent` décrit cet instantané. Le contrôle de sortie des processus, la fermeture effective des départs et la lecture du même journal sous le compte authentifié se vérifient séparément.
+
+```powershell
+node oxx/deploiement/verifier-etat-reprise.mjs (Join-Path $env:USERPROFILE '.agent-local/oxx')
+```
+
+Le test synthétique contrôle les octets du profil avant et après lecture et rejette une trace hors profil et une intention ouverte. Dans le cycle de migration, après fermeture du premier backend, le contrôle retrouve la trace et son attestation, aucune intention ouverte et le profil libéré, avant la reprise authentifiée.
+
 ## Disponibilité du service
 
 La passerelle consulte la route locale versionnée `/disponibilite`. L’app-server doit répondre en RPC et confirmer que les fils attendus sont chargés. Le moteur doit répondre au catalogue authentifié et annoncer Qwen4. Le registre d’admission est consulté sans prendre de réservation ni réconcilier un tour. La sonde n’envoie aucune génération au moteur.
