@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -195,6 +195,51 @@ async function creerBancRecette(t) {
   const verifierPreuveDrainageLabo = (attendu, preuve) => attendu.travail === preuve?.travail;
   return { ...banc, mandat, verifierPreuveDrainageLabo,
     ouvrirRecette: (mandatRecetteLabo = mandat) => banc.ouvrir({ mandatRecetteLabo, verifierPreuveDrainageLabo }) };
+}
+
+// Preuve native stricte v2 : fixtures synthétiques, aucune donnée réelle.
+const reponseNative = 'Réponse native strictement fictive NAT-01.';
+const empreinteHex = (texteMessage) => createHash('sha256').update(texteMessage, 'utf8').digest('hex');
+const idOpaque = (prefixe) => prefixe + randomUUID().replaceAll('-', '');
+
+function tourNatif(intention, { texteReponse = reponseNative, status = 'completed', error = null, phase = null } = {}) {
+  const id = randomUUID();
+  return { id, itemsView: 'full', status, error, items: [
+    { type: 'userMessage', id: idOpaque('u_'), clientId: intention.clientId, content: [{ type: 'text', text: intention.texte }] },
+    { type: 'agentMessage', id: idOpaque('msg_'), phase, text: texteReponse },
+  ] };
+}
+
+function preuveNative(intention, tour, surcharge = {}) {
+  const message = tour.items.at(-1);
+  return { concluante: true, finAttestable: true, threadId: intention.session, tourId: tour.id,
+    reponseId: idOpaque('resp_'), itemIdNatif: message.id, empreinteMessage: 'sha256:' + empreinteHex(message.text),
+    motifNatif: { type: 'word', truncated: false }, issue: 'complete', ...surcharge };
+}
+
+const plafond = { motifNatif: { type: 'limit', truncated: false }, issue: 'partielle', finAttestable: false };
+
+async function creerBancNatif(t, { admissionPartagee = false } = {}) {
+  const banc = await creerBancFinale(t, { admissionPartagee });
+  const session = banc.intention.session;
+  const generation = banc.intention.generation;
+  const thread = { id: session, turns: [] };
+  const nouvelleIntention = (texteIntention = texte) => ({ session, generation, clientId: randomUUID(), texte: texteIntention });
+  const recus = () => banc.lireDb((db) => db.prepare('SELECT count(*) AS total FROM recus_natifs_labo').get().total);
+  return {
+    ...banc, session, generation, thread, nouvelleIntention, recus,
+    ouvrirNatif: (options) => banc.ouvrir({ preuveNativeStricteLabo: true, ...options }),
+    // Réserve, atteste le départ et ajoute le tour natif lu ; la fin reste à attester par l’appelant.
+    demarrer(registre, intention, tour) {
+      assert.equal(registre.reserver(intention).verdict, 'reservee');
+      assert.equal(registre.attesterDepart({ ...intention, tour: tour.id }), true);
+      thread.turns.push(tour);
+    },
+    finir: (registre, intention, tour) =>
+      assert.equal(registre.attesterFin({ ...intention, tour: tour.id, statut: tour.status }), true),
+    verifier: (registre, tour, message = tour.items.at(-1)) =>
+      registre.verifierPreuveNativeLabo({ session, tour: tour.id, itemId: message.id, texte: message.text }),
+  };
 }
 
 if (process.argv[2] === '--enfant') {
@@ -688,6 +733,296 @@ if (process.argv[2] === '--enfant') {
       assert.equal(registre.cloreOrphelineLabo(cible), true);
       assert.equal(registre.cloreOrphelineLabo(cible), false);
       assert.equal(registre.verifierHistorique(thread), true);
+    } finally { registre.fermer(); }
+  });
+
+  test('la preuve native stricte reste inactive par défaut et ne modifie pas le schéma', async (t) => {
+    const banc = await creerBancNatif(t);
+    assert.throws(() => banc.ouvrir({ preuveNativeStricteLabo: 'oui' }), /booléen/u);
+    const registre = banc.ouvrir();
+    try {
+      assert.equal(registre.attesterPreuveNativeLabo, undefined);
+      assert.equal(registre.verifierPreuveNativeLabo, undefined);
+      assert.equal(banc.lireDb((db) =>
+        db.prepare("SELECT count(*) AS total FROM sqlite_schema WHERE name = 'recus_natifs_labo'").get().total), 0);
+    } finally { registre.fermer(); }
+  });
+
+  test('deux tours du même fil, complet puis plafonné, gardent leur reçu après redémarrage', async (t) => {
+    const banc = await creerBancNatif(t);
+    const premiere = banc.intention;
+    const seconde = banc.nouvelleIntention('Seconde question fictive NAT-02.');
+    const complet = tourNatif(premiere);
+    const plafonne = tourNatif(seconde, { texteReponse: 'Réponse coupée au plaf', status: 'failed',
+      error: { message: 'Plafond fictif.' } });
+    const preuveComplete = preuveNative(premiere, complet);
+    const preuvePlafonnee = preuveNative(seconde, plafonne, plafond);
+    let registre = banc.ouvrirNatif();
+    try {
+      banc.demarrer(registre, premiere, complet);
+      const enCours = { ...banc.thread, turns: [{ ...complet, status: 'inProgress' }] };
+      assert.deepEqual(registre.attesterPreuveNativeLabo({ ...premiere, thread: enCours, preuve: preuveComplete }),
+        { verdict: 'lecture_insuffisante' });
+      // Tour natif terminé, fin du registre pas encore attestée : le reçu est joint, rien n’est encore attesté.
+      assert.deepEqual(registre.attesterPreuveNativeLabo({ ...premiere, thread: banc.thread, preuve: preuveComplete }),
+        { verdict: 'preuve_enregistree', tour: complet.id, itemId: complet.items[1].id, issue: 'complete' });
+      assert.equal(banc.verifier(registre, complet), null);
+      banc.finir(registre, premiere, complet);
+      assert.deepEqual(banc.verifier(registre, complet), { issue: 'complete' });
+
+      // Preuve tardive après clôture, toujours sous la borne : jointe après les mêmes contrôles.
+      banc.demarrer(registre, seconde, plafonne);
+      banc.finir(registre, seconde, plafonne);
+      assert.deepEqual(registre.attesterPreuveNativeLabo({ ...seconde, thread: banc.thread, preuve: preuvePlafonnee }),
+        { verdict: 'preuve_enregistree', tour: plafonne.id, itemId: plafonne.items[1].id, issue: 'partielle' });
+      assert.deepEqual(banc.verifier(registre, plafonne), { issue: 'partielle' });
+    } finally { registre.fermer(); }
+
+    const contenu = await readFile(banc.fichier);
+    for (const secret of [reponseNative, 'Réponse coupée au plaf', empreinteHex(reponseNative), 'x-client-request-id']) {
+      assert.ok(!contenu.includes(Buffer.from(secret)), secret);
+    }
+
+    registre = banc.ouvrirNatif();
+    try {
+      assert.deepEqual(banc.verifier(registre, complet), { issue: 'complete' });
+      assert.deepEqual(banc.verifier(registre, plafonne), { issue: 'partielle' });
+      assert.equal(registre.verifierPreuveNativeLabo({ session: banc.session, tour: complet.id,
+        itemId: complet.items[1].id, texte: reponseNative + ' ' }), null);
+      assert.deepEqual(registre.attesterPreuveNativeLabo({ ...premiere, thread: banc.thread, preuve: preuveComplete }),
+        { verdict: 'preuve_deja_enregistree' });
+      assert.equal(registre.verifierHistorique(banc.thread), true);
+    } finally { registre.fermer(); }
+
+    const autreCle = ouvrirRegistreIntentions(banc.fichier, randomBytes(32), { preuveNativeStricteLabo: true });
+    try { assert.equal(banc.verifier(autreCle, complet), null); }
+    finally { autreCle.fermer(); }
+
+    const ordinaire = banc.ouvrir();
+    try {
+      assert.equal(ordinaire.verifierPreuveNativeLabo, undefined);
+      assert.equal(ordinaire.verifierHistorique(banc.thread), true);
+    } finally { ordinaire.fermer(); }
+  });
+
+  test('deux tours au texte identique ne se prêtent ni preuve, ni item, ni réponse', async (t) => {
+    const banc = await creerBancNatif(t);
+    const premiere = banc.intention;
+    const seconde = banc.nouvelleIntention();
+    const tour1 = tourNatif(premiere);
+    const tour2 = tourNatif(seconde);
+    const preuve1 = preuveNative(premiere, tour1);
+    const registre = banc.ouvrirNatif();
+    try {
+      banc.demarrer(registre, premiere, tour1);
+      banc.finir(registre, premiere, tour1);
+      assert.equal(registre.attesterPreuveNativeLabo({ ...premiere, thread: banc.thread, preuve: preuve1 }).verdict,
+        'preuve_enregistree');
+      banc.demarrer(registre, seconde, tour2);
+      banc.finir(registre, seconde, tour2);
+      const essayer = (preuve) => registre.attesterPreuveNativeLabo({ ...seconde, thread: banc.thread, preuve }).verdict;
+      assert.equal(essayer(preuve1), 'tour_non_atteste');
+      assert.equal(essayer(preuveNative(seconde, tour2, { itemIdNatif: tour1.items[1].id })), 'message_discordant');
+      assert.equal(essayer(preuveNative(seconde, tour2, { reponseId: preuve1.reponseId })), 'preuve_conflictuelle');
+      assert.equal(banc.recus(), 1);
+      assert.equal(banc.verifier(registre, tour2), null);
+      assert.equal(essayer(preuveNative(seconde, tour2)), 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour2), { issue: 'complete' });
+      assert.equal(banc.verifier(registre, tour2, tour1.items[1]), null);
+      assert.equal(banc.verifier(registre, tour1, tour2.items[1]), null);
+      // Une répétition exacte reste idempotente même après le tour suivant.
+      assert.equal(registre.attesterPreuveNativeLabo({ ...premiere, thread: banc.thread, preuve: preuve1 }).verdict,
+        'preuve_deja_enregistree');
+    } finally { registre.fermer(); }
+  });
+
+  test('empreinte, item, génération, forme, issue ou ordre divergents ne laissent aucun reçu', async (t) => {
+    const banc = await creerBancNatif(t);
+    const { intention } = banc;
+    const tour = tourNatif(intention);
+    const preuve = preuveNative(intention, tour);
+    const registre = banc.ouvrirNatif();
+    const essayer = (surcharge = {}, contexte = {}) => registre.attesterPreuveNativeLabo({
+      ...intention, thread: banc.thread, preuve: { ...preuve, ...surcharge }, ...contexte }).verdict;
+    try {
+      assert.equal(registre.reserver(intention).verdict, 'reservee');
+      banc.thread.turns.push(tour);
+      assert.equal(essayer(), 'tour_non_atteste');
+      assert.equal(registre.attesterDepart({ ...intention, tour: tour.id }), true);
+      const cas = [
+        [{}, { generation: randomUUID() }, 'generation_invalide'],
+        [{}, { clientId: randomUUID() }, 'intention_inconnue'],
+        [{ empreinteMessage: 'sha256:' + empreinteHex(conflit) }, {}, 'message_discordant'],
+        [{ itemIdNatif: idOpaque('msg_') }, {}, 'message_discordant'],
+        [{ threadId: randomUUID() }, {}, 'tour_non_atteste'],
+        [{ tourId: randomUUID() }, {}, 'tour_non_atteste'],
+        [{ concluante: false }, {}, 'preuve_non_concluante'],
+        [{ finAttestable: false }, {}, 'preuve_non_concluante'],
+        [{ empreinteMessage: empreinteHex(reponseNative) }, {}, 'preuve_invalide'],
+        [{ empreinteMessage: 'sha256:' + empreinteHex(reponseNative).toUpperCase() }, {}, 'preuve_invalide'],
+        [{ motifNatif: { type: 'word', truncated: false, brut: 1 } }, {}, 'preuve_invalide'],
+        [{ motifNatif: { type: 'none', truncated: false } }, {}, 'preuve_invalide'],
+        [{ issue: 'completed' }, {}, 'preuve_invalide'],
+        [{ texte: reponseNative }, {}, 'preuve_invalide'],
+        [{ entetes: { 'x-client-request-id': 'fictif' } }, {}, 'preuve_invalide'],
+        [{ motifNatif: { type: 'limit', truncated: false } }, {}, 'issue_incoherente'],
+        [{ motifNatif: { type: 'eos', truncated: true } }, {}, 'issue_incoherente'],
+        [{ issue: 'partielle' }, {}, 'preuve_non_concluante'],
+        [{ issue: 'partielle', finAttestable: false }, {}, 'issue_incoherente'],
+        [{ ...plafond, finAttestable: true }, {}, 'preuve_non_concluante'],
+      ];
+      for (const [surcharge, contexte, attendu] of cas) {
+        assert.equal(essayer(surcharge, contexte), attendu, JSON.stringify(surcharge) + JSON.stringify(contexte));
+      }
+      const lectures = [
+        ['second message', (lu) => lu.items.splice(1, 0, { type: 'agentMessage', id: idOpaque('msg_'), phase: 'commentary', text: 'Note.' })],
+        ['message non dernier', (lu) => lu.items.push({ type: 'commandExecution', id: idOpaque('cmd_') })],
+        ['phase de commentaire', (lu) => { lu.items[1].phase = 'commentary'; }],
+        ['tour inachevé', (lu) => { lu.status = 'inProgress'; }],
+        ['vue résumée', (lu) => { lu.itemsView = 'summary'; }],
+        ['texte utilisateur altéré', (lu) => { lu.items[0].content[0].text = conflit; }],
+      ];
+      for (const [nom, modifier] of lectures) {
+        const lu = structuredClone(tour);
+        modifier(lu);
+        assert.equal(essayer({}, { thread: { id: banc.session, turns: [lu] } }), 'lecture_insuffisante', nom);
+      }
+      const interrompu = { ...structuredClone(tour), status: 'interrupted' };
+      assert.equal(essayer({}, { thread: { id: banc.session, turns: [interrompu] } }), 'issue_incoherente');
+      const echoue = { ...structuredClone(tour), status: 'failed' };
+      assert.equal(essayer({}, { thread: { id: banc.session, turns: [echoue] } }), 'issue_incoherente');
+      assert.equal(banc.recus(), 0);
+
+      banc.finir(registre, intention, tour);
+      assert.equal(essayer({}, { thread: { id: banc.session, turns: [echoue] } }), 'lecture_insuffisante');
+      assert.equal(essayer(), 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
+      assert.equal(banc.verifier(registre, tour, { ...tour.items[1], text: conflit }), null);
+      assert.equal(banc.verifier(registre, tour, { ...tour.items[1], id: idOpaque('msg_') }), null);
+
+      banc.lireDb((db) => db.prepare('UPDATE intentions SET generation = ?').run(randomUUID()));
+      assert.equal(banc.verifier(registre, tour), null);
+      banc.lireDb((db) => db.prepare('UPDATE intentions SET generation = ?').run(intention.generation));
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
+      banc.lireDb((db) => db.exec("UPDATE recus_natifs_labo SET issue = 'partielle'"));
+      assert.equal(banc.verifier(registre, tour), null);
+      banc.lireDb((db) => db.exec("UPDATE recus_natifs_labo SET issue = 'complete', sceau = zeroblob(32)"));
+      assert.equal(banc.verifier(registre, tour), null);
+    } finally { registre.fermer(); }
+  });
+
+  test('une phase final_answer sans reçu natif n’atteste rien, et la preuve historique reste lisible', async (t) => {
+    const banc = await creerBancNatif(t);
+    const { intention } = banc;
+    const tour = tourNatif(intention, { phase: 'final_answer' });
+    const registre = banc.ouvrirNatif();
+    try {
+      banc.demarrer(registre, intention, tour);
+      banc.finir(registre, intention, tour);
+      assert.equal(banc.verifier(registre, tour), null);
+      assert.equal(registre.attesterPreuveNativeLabo({ ...intention, thread: banc.thread,
+        preuve: preuveNative(intention, tour) }).verdict, 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
+    } finally { registre.fermer(); }
+
+    // Preuve finale v1 écrite par un registre sans option, relue par un registre strict.
+    const historique = await creerBancFinale(t);
+    const ancien = historique.ouvrir();
+    try {
+      assert.equal(ancien.reserver(historique.intention).verdict, 'reservee');
+      assert.equal(ancien.reconcilier({ generation: historique.intention.generation, thread: historique.thread,
+        finale: historique.finale }).finalePersistee, true);
+    } finally { ancien.fermer(); }
+    const strict = historique.ouvrir({ preuveNativeStricteLabo: true });
+    try {
+      assert.equal(strict.verifierFinale(historique.verification), true);
+      assert.equal(strict.verifierHistorique(historique.thread), true);
+      assert.equal(strict.verifierPreuveNativeLabo({ session: historique.thread.id, tour: historique.tour.id,
+        itemId: historique.item.id.replace('-', '_'), texte: historique.item.text }), null);
+    } finally { strict.fermer(); }
+  });
+
+  test('la répétition est idempotente et toute variante de même tour ou même réponse est conflictuelle', async (t) => {
+    const banc = await creerBancNatif(t);
+    const { intention } = banc;
+    const tour = tourNatif(intention);
+    const preuve = preuveNative(intention, tour);
+    const registre = banc.ouvrirNatif();
+    const essayer = (variante) => registre.attesterPreuveNativeLabo({ ...intention, thread: banc.thread, preuve: variante }).verdict;
+    try {
+      banc.demarrer(registre, intention, tour);
+      banc.finir(registre, intention, tour);
+      assert.equal(essayer(preuve), 'preuve_enregistree');
+      assert.equal(essayer(structuredClone(preuve)), 'preuve_deja_enregistree');
+      assert.equal(essayer({ ...preuve, reponseId: idOpaque('resp_') }), 'preuve_conflictuelle');
+      assert.equal(essayer({ ...preuve, motifNatif: { type: 'eos', truncated: false } }), 'preuve_conflictuelle');
+      assert.equal(essayer({ ...preuve, ...plafond }), 'preuve_conflictuelle');
+      assert.equal(banc.recus(), 1);
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
+    } finally { registre.fermer(); }
+  });
+
+  test('une preuve tardive d’un ancien tour clos se joint après un autre tour sans le modifier', async (t) => {
+    const banc = await creerBancNatif(t);
+    const premiere = banc.intention;
+    const seconde = banc.nouvelleIntention('Seconde question fictive NAT-03.');
+    const tour1 = tourNatif(premiere);
+    const tour2 = tourNatif(seconde, { texteReponse: 'Réponse coupée au plafond NAT-03.' });
+    const registre = banc.ouvrirNatif();
+    const joindre = (intention, preuve, contexte = {}) => registre.attesterPreuveNativeLabo({
+      ...intention, thread: banc.thread, preuve, ...contexte }).verdict;
+    try {
+      banc.demarrer(registre, premiere, tour1);
+      banc.finir(registre, premiere, tour1);
+      banc.demarrer(registre, seconde, tour2);
+      banc.finir(registre, seconde, tour2);
+      assert.equal(joindre(premiere, preuveNative(premiere, tour1), { generation: randomUUID() }), 'generation_invalide');
+      assert.equal(banc.recus(), 0);
+      // L’ancien tour reçoit sa preuve alors qu’un tour postérieur est clos : le nouveau reste sans classement.
+      assert.equal(joindre(premiere, preuveNative(premiere, tour1)), 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour1), { issue: 'complete' });
+      assert.equal(banc.verifier(registre, tour2), null);
+      assert.equal(banc.verifier(registre, tour1, tour2.items[1]), null);
+      assert.equal(banc.recus(), 1);
+      assert.equal(joindre(seconde, preuveNative(seconde, tour2, plafond)), 'preuve_enregistree');
+      assert.deepEqual(banc.verifier(registre, tour1), { issue: 'complete' });
+      assert.deepEqual(banc.verifier(registre, tour2), { issue: 'partielle' });
+      assert.equal(banc.recus(), 2);
+    } finally { registre.fermer(); }
+  });
+
+  test('la jonction du reçu ne touche ni l’admission ni le drainage et s’annule entière en panne', async (t) => {
+    const banc = await creerBancNatif(t, { admissionPartagee: true });
+    const { intention } = banc;
+    const tour = tourNatif(intention);
+    const verifierPreuveDrainageLabo = (attendu, preuve) => preuve?.travail === attendu.travail;
+    const registre = banc.ouvrirNatif({ verifierPreuveDrainageLabo });
+    const travaux = () => banc.lireDb((db) => db.prepare('SELECT id FROM travaux_ouverts').all());
+    const joindre = () => registre.attesterPreuveNativeLabo({ ...intention, thread: banc.thread,
+      preuve: preuveNative(intention, tour) });
+    try {
+      assert.equal(registre.reserver(intention, { exigerDrainageLabo: true }).verdict, 'reservee');
+      assert.equal(registre.attesterDepart({ ...intention, tour: tour.id }), true);
+      banc.thread.turns.push(tour);
+      banc.finir(registre, intention, tour);
+      const ouverts = travaux();
+      const admission = banc.lireDb((db) => db.prepare('SELECT * FROM admission').get());
+      banc.lireDb((db) => db.exec(`
+        CREATE TRIGGER refuser_recu BEFORE INSERT ON recus_natifs_labo BEGIN
+          SELECT RAISE(ABORT, 'panne de reçu simulée');
+        END;
+      `));
+      assert.throws(joindre, /panne de reçu simulée/u);
+      assert.equal(banc.recus(), 0);
+      banc.lireDb((db) => db.exec('DROP TRIGGER refuser_recu'));
+      assert.equal(joindre().verdict, 'preuve_enregistree');
+      assert.equal(ouverts.length, 1);
+      assert.deepEqual(travaux(), ouverts);
+      assert.deepEqual(banc.lireDb((db) => db.prepare('SELECT * FROM admission').get()), admission);
+      assert.equal(registre.lireDisponibilite().motif, 'travail_ouvert');
+      assert.equal(registre.attesterDrainageLabo({ ...intention, tour: tour.id, preuve: { travail: ouverts[0].id } }), true);
+      assert.deepEqual(travaux(), []);
+      assert.deepEqual(banc.verifier(registre, tour), { issue: 'complete' });
     } finally { registre.fermer(); }
   });
 }

@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { attacherAdmissionPartagee } from './admission-partagee.mjs';
@@ -7,6 +7,66 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const statutsTerminaux = new Set(['completed', 'interrupted', 'failed']);
 const champsRecette = ['session', 'generation', 'clientId', 'texte'];
 const champsMandat = ['epoque', 'jeton', ...champsRecette];
+
+// Preuve native stricte v2, produite par le relais pour un tour et son message natif unique.
+const champsPreuveNative = ['concluante', 'finAttestable', 'threadId', 'tourId', 'reponseId', 'itemIdNatif',
+  'empreinteMessage', 'motifNatif', 'issue'];
+const champsMotifNatif = ['type', 'truncated'];
+const idNatif = /^[A-Za-z0-9_-]{1,128}$/u;
+const empreinteSha256 = /^sha256:[0-9a-f]{64}$/u;
+const motifsNatifs = new Set(['eos', 'word', 'limit']);
+const motifsComplets = new Set(['eos', 'word']);
+const issuesNatives = new Set(['complete', 'partielle']);
+const longueurMaxMessageNatif = 1 << 20;
+const itemsMaxTourNatif = 4096;
+
+function valeursExactes(objet, champs) {
+  if (objet === null || typeof objet !== 'object' || Reflect.ownKeys(objet).length !== champs.length) return;
+  const valeurs = {};
+  for (const champ of champs) {
+    const descripteur = Object.getOwnPropertyDescriptor(objet, champ);
+    if (!descripteur || !Object.hasOwn(descripteur, 'value')) return;
+    valeurs[champ] = descripteur.value;
+  }
+  return valeurs;
+}
+
+function lirePreuveNative(preuve) {
+  const lue = valeursExactes(preuve, champsPreuveNative);
+  const motif = lue && valeursExactes(lue.motifNatif, champsMotifNatif);
+  if (!motif || typeof lue.concluante !== 'boolean' || typeof lue.finAttestable !== 'boolean' ||
+      typeof lue.threadId !== 'string' || !uuid.test(lue.threadId) ||
+      typeof lue.tourId !== 'string' || !uuid.test(lue.tourId) ||
+      typeof lue.reponseId !== 'string' || !idNatif.test(lue.reponseId) ||
+      typeof lue.itemIdNatif !== 'string' || !idNatif.test(lue.itemIdNatif) ||
+      typeof lue.empreinteMessage !== 'string' || !empreinteSha256.test(lue.empreinteMessage) ||
+      !motifsNatifs.has(motif.type) || typeof motif.truncated !== 'boolean' || !issuesNatives.has(lue.issue)) return;
+  return { ...lue, motifNatif: motif };
+}
+
+export function empreinteMessageNatif(texte) {
+  return 'sha256:' + createHash('sha256').update(texte, 'utf8').digest('hex');
+}
+
+// Le message natif est l’unique agentMessage du tour relu, et son dernier item.
+function messageNatifUnique(tour) {
+  if (tour.items.length > itemsMaxTourNatif) return;
+  const messages = tour.items.filter((item) => item?.type === 'agentMessage');
+  const [message] = messages;
+  if (messages.length !== 1 || tour.items.at(-1) !== message || typeof message.id !== 'string' ||
+      !idNatif.test(message.id) || tour.items.filter((item) => item?.id === message.id).length !== 1 ||
+      (message.phase != null && message.phase !== 'final_answer') ||
+      typeof message.text !== 'string' || !message.text.trim() || message.text.length > longueurMaxMessageNatif) return;
+  return message;
+}
+
+// complète : arrêt naturel sans troncature et tour achevé sans erreur ; partielle : plafond ou troncature,
+// tour achevé ou échoué. Un tour interrompu n’est jamais attesté par la voie stricte.
+function issueCoherente({ issue, motifNatif: { type, truncated } }, tour) {
+  const complete = motifsComplets.has(type) && !truncated;
+  if (issue === 'complete') return complete && tour.status === 'completed' && tour.error == null;
+  return !complete && (tour.status === 'completed' || tour.status === 'failed');
+}
 
 function verifierIdentites(...identites) {
   if (identites.some((id) => typeof id !== 'string' || !uuid.test(id))) {
@@ -41,9 +101,13 @@ function finaleConcordante(finale, tour) {
 
 export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
   admissionPartagee = false, verifierPreuveDrainageLabo, verifierPreuveOrphelineLabo, mandatRecetteLabo,
+  preuveNativeStricteLabo = false,
 } = {}) {
   if (typeof chemin !== 'string' || !isAbsolute(chemin) || !Buffer.isBuffer(cleEmpreinte) || cleEmpreinte.length !== 32) {
     throw new TypeError('Fichier SQLite local absolu et clé stable de 32 octets requis.');
+  }
+  if (typeof preuveNativeStricteLabo !== 'boolean') {
+    throw new TypeError('L’option de preuve native stricte doit être un booléen.');
   }
   if (verifierPreuveDrainageLabo !== undefined &&
       (!admissionPartagee || typeof verifierPreuveDrainageLabo !== 'function')) {
@@ -100,6 +164,24 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
       CREATE TABLE IF NOT EXISTS clotures_orphelines_labo (
         client TEXT PRIMARY KEY NOT NULL REFERENCES intentions (client),
         successeur TEXT NOT NULL
+      ) STRICT;
+      `);
+      // Reçus v2 séparés : aucune colonne de texte ni d’en-tête, seulement des identifiants et un sceau HMAC.
+      if (preuveNativeStricteLabo) db.exec(`
+      CREATE TABLE IF NOT EXISTS recus_natifs_labo (
+        client TEXT PRIMARY KEY NOT NULL REFERENCES intentions (client),
+        session TEXT NOT NULL,
+        tour TEXT NOT NULL,
+        reponse TEXT NOT NULL UNIQUE,
+        item TEXT NOT NULL,
+        statut TEXT NOT NULL CHECK (statut IN ('completed', 'failed')),
+        issue TEXT NOT NULL CHECK (issue IN ('complete', 'partielle')),
+        motif TEXT NOT NULL CHECK (motif IN ('eos', 'word', 'limit')),
+        tronque INTEGER NOT NULL CHECK (tronque IN (0, 1)),
+        sceau BLOB NOT NULL CHECK (length(sceau) = 32),
+        CHECK (issue = 'partielle' OR statut = 'completed'),
+        UNIQUE (session, tour),
+        UNIQUE (session, item)
       ) STRICT;
       `);
       if (admissionPartagee) admission = attacherAdmissionPartagee(db, { recetteLabo: Boolean(mandat) });
@@ -356,6 +438,96 @@ export function ouvrirRegistreIntentions(chemin, cleEmpreinte, {
     });
   }
 
+  const natif = preuveNativeStricteLabo && {
+    recuParClient: db.prepare('SELECT sceau FROM recus_natifs_labo WHERE client = ?'),
+    recuConcurrent: db.prepare(`
+      SELECT 1 FROM recus_natifs_labo WHERE (session = ? AND tour = ?) OR reponse = ? OR (session = ? AND item = ?) LIMIT 1
+    `),
+    inscrire: db.prepare(`
+      INSERT INTO recus_natifs_labo (client, session, tour, reponse, item, statut, issue, motif, tronque, sceau)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `),
+    lire: db.prepare(`
+      SELECT recus.client, recus.reponse, recus.item, recus.statut, recus.issue, recus.motif, recus.tronque, recus.sceau,
+        intentions.session, intentions.tour, intentions.generation, intentions.phase, intentions.statut_terminal
+      FROM recus_natifs_labo AS recus JOIN intentions USING (client)
+      WHERE recus.session = ? AND recus.tour = ?
+      LIMIT 2
+    `),
+  };
+
+  function scellerRecuNatif({ session, client, generation, tour, reponse, item, empreinte, statut, issue, motif, tronque }) {
+    return createHmac('sha256', cle).update(JSON.stringify([
+      'oxx/preuve-native', 2, session, client, generation, tour, reponse, item, empreinte, statut, issue, motif, tronque,
+    ])).digest();
+  }
+
+  // Joint une preuve native v2 à une intention exacte, ouverte (départ attesté) ou close.
+  // Ne modifie ni la phase de l’intention, ni l’admission, ni le drainage : transaction courte, sans attente.
+  // Une preuve précise tardive d’un ancien tour clos peut être jointe après un autre tour : identifiants, état natif,
+  // génération et empreinte doivent concorder, et aucun autre tour n’est modifié.
+  // finAttestable vaut true uniquement pour l’issue complète, false pour l’issue partielle.
+  function attesterPreuveNativeLabo({ clientId, generation, thread, preuve } = {}) {
+    const lue = lirePreuveNative(preuve);
+    if (!lue || typeof clientId !== 'string' || !uuid.test(clientId) ||
+        typeof generation !== 'string' || !uuid.test(generation)) return { verdict: 'preuve_invalide' };
+    if (!lue.concluante || lue.finAttestable !== (lue.issue === 'complete')) return { verdict: 'preuve_non_concluante' };
+    return transaction(() => {
+      const refus = (verdict) => ({ verdict });
+      const ligne = lire.get(clientId);
+      if (!ligne) return refus('intention_inconnue');
+      if (ligne.generation !== generation) return refus('generation_invalide');
+      if (ligne.phase === 'reservee' || ligne.tour !== lue.tourId || ligne.session !== lue.threadId ||
+          lireClotureOrpheline.get(clientId)) return refus('tour_non_atteste');
+      const tour = lireTourNatif(ligne, thread);
+      if (!tour || tour.id !== lue.tourId ||
+          (ligne.phase === 'terminee' && ligne.statut_terminal !== tour.status)) return refus('lecture_insuffisante');
+      const message = messageNatifUnique(tour);
+      if (!message) return refus('lecture_insuffisante');
+      const empreinte = empreinteMessageNatif(message.text);
+      if (message.id !== lue.itemIdNatif || empreinte !== lue.empreinteMessage) return refus('message_discordant');
+      if (!issueCoherente(lue, tour)) return refus('issue_incoherente');
+      const recu = {
+        session: ligne.session, client: clientId, generation, tour: tour.id, reponse: lue.reponseId, item: message.id,
+        empreinte, statut: tour.status, issue: lue.issue, motif: lue.motifNatif.type, tronque: lue.motifNatif.truncated ? 1 : 0,
+      };
+      const sceau = scellerRecuNatif(recu);
+      const existant = natif.recuParClient.get(clientId);
+      if (existant) {
+        return refus(timingSafeEqual(existant.sceau, sceau) ? 'preuve_deja_enregistree' : 'preuve_conflictuelle');
+      }
+      if (natif.recuConcurrent.get(recu.session, recu.tour, recu.reponse, recu.session, recu.item)) {
+        return refus('preuve_conflictuelle');
+      }
+      natif.inscrire.run(clientId, recu.session, recu.tour, recu.reponse, recu.item, recu.statut, recu.issue,
+        recu.motif, recu.tronque, sceau);
+      return { verdict: 'preuve_enregistree', tour: recu.tour, itemId: recu.item, issue: recu.issue };
+    });
+  }
+
+  // Classement émis du registre : seulement pour un tour clos par le registre avec le même statut,
+  // le même item natif et le texte relu dont l’empreinte concorde avec le reçu scellé.
+  function verifierPreuveNativeLabo({ session, tour, itemId, texte } = {}) {
+    if (typeof session !== 'string' || !uuid.test(session) || typeof tour !== 'string' || !uuid.test(tour) ||
+        typeof itemId !== 'string' || !idNatif.test(itemId) || typeof texte !== 'string' || !texte.trim() ||
+        texte.length > longueurMaxMessageNatif) return null;
+    try {
+      const lignes = natif.lire.all(session, tour);
+      if (lignes.length !== 1) return null;
+      const [recu] = lignes;
+      if (recu.session !== session || recu.tour !== tour ||
+          recu.phase !== 'terminee' || recu.statut_terminal !== recu.statut || recu.item !== itemId ||
+          !uuid.test(recu.generation) || lireClotureOrpheline.get(recu.client) ||
+          !(recu.sceau instanceof Uint8Array) || recu.sceau.length !== 32) return null;
+      const attendu = scellerRecuNatif({ ...recu, session, tour, empreinte: empreinteMessageNatif(texte) });
+      if (!timingSafeEqual(recu.sceau, attendu) || !issuesNatives.has(recu.issue)) return null;
+      return Object.freeze({ issue: recu.issue });
+    } catch {
+      return null;
+    }
+  }
+
   return { reserver, ...(mandat && { reserverRecetteLabo }), attesterDepart, attesterFin, lireSessionEnAttente, lireDisponibilite, verifierHistorique,
-    reconcilier, attesterDrainageLabo, cloreOrphelineLabo, verifierFinale, fermer: () => db.close() };
+    reconcilier, attesterDrainageLabo, cloreOrphelineLabo, verifierFinale,
+    ...(natif && { attesterPreuveNativeLabo, verifierPreuveNativeLabo }), fermer: () => db.close() };
 }

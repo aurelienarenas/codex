@@ -260,6 +260,64 @@ test('une phase finale explicite reste attestée dans le journal par défaut', (
   assert.equal(message.finaleAttestee, true);
 });
 
+const textePartiel = 'Réponse coupée au plafond fictif.';
+const texteComplet = 'Réponse complète fictive.';
+const issuesRegistre = new Map([[textePartiel, 'partielle'], [texteComplet, 'complete']]);
+const verifierRegistre = ({ texte }) => issuesRegistre.has(texte) ? { issue: issuesRegistre.get(texte) } : null;
+const strict = (verifierPreuveNative = verifierRegistre) =>
+  creerJournalConversation(session, epoque, 512, { preuveNativeStricte: true, verifierPreuveNative });
+
+test('en mode strict, une phase final_answer seule n’atteste aucune finale', () => {
+  const journal = strict(() => null);
+  const item = { id: 'm', type: 'agentMessage', phase: 'final_answer', text: texteComplet };
+  emettre(journal, 'item/completed', { item });
+  emettre(journal, 'turn/completed', { turn: { id: tour, status: 'completed', items: [item] } });
+  const [message] = journal.lire({ session }).elements;
+  assert.equal(message.texte, texteComplet);
+  assert.equal(message.finaleAttestee, false);
+  assert.equal(message.classementNatif, undefined);
+  assert.equal(journal.classerReponseNative({ session, epoque, tour, itemId: 'm', issue: 'complete' }).verdict,
+    'preuve_absente');
+  assert.equal(journal.lire({ session }).elements[0].finaleAttestee, false);
+});
+
+test('en mode strict, le registre classe explicitement le texte partiel et le texte complet', () => {
+  const journal = strict();
+  const tourPartiel = 'tour-partiel';
+  const item = (id, text) => ({ id, type: 'agentMessage', phase: null, text });
+  emettre(journal, 'item/completed', { item: item('m1', texteComplet) });
+  emettre(journal, 'turn/completed', { turn: { id: tour, status: 'completed' } });
+  emettre(journal, 'item/completed', { turnId: tourPartiel, item: item('m2', textePartiel) });
+  emettre(journal, 'turn/completed', { turnId: tourPartiel, turn: { id: tourPartiel, status: 'failed' } });
+  assert.equal(journal.classerReponseNative({ session, epoque, tour, itemId: 'm1', issue: 'partielle' }).verdict,
+    'preuve_absente');
+  assert.deepEqual(journal.classerReponseNative({ session, epoque, tour, itemId: 'm1', issue: 'complete' }),
+    { verdict: 'classee', issue: 'complete' });
+  assert.deepEqual(journal.classerReponseNative({ session, epoque, tour: tourPartiel, itemId: 'm2', issue: 'partielle' }),
+    { verdict: 'classee', issue: 'partielle' });
+  const [complet, partiel] = journal.lire({ session }).elements;
+  assert.deepEqual([complet.classementNatif, complet.finaleAttestee, complet.preuveFinale],
+    ['complete', true, 'reponse_native_v2']);
+  assert.deepEqual([partiel.texte, partiel.classementNatif, partiel.finaleAttestee, partiel.statutTour],
+    [textePartiel, 'partielle', false, 'failed']);
+});
+
+test('en mode strict, la restauration garde le texte et ne classe que sur preuve du registre', () => {
+  const journal = strict();
+  const tours = [['t-complet', 'completed', texteComplet, null], ['t-partiel', 'failed', textePartiel, null],
+    ['t-sans-preuve', 'completed', 'Texte historique sans reçu.', 'final_answer']].map(([id, status, text, phase]) => ({
+    id, status, itemsView: 'full', items: [
+      { type: 'userMessage', id: 'u-' + id, content: [{ type: 'text', text: 'Question fictive.' }] },
+      { type: 'agentMessage', id: 'm-' + id, phase, text },
+    ] }));
+  journal.restaurer({ id: session, tours });
+  const messages = journal.lire({ session }).elements.filter(({ type }) => type === 'agentMessage');
+  assert.deepEqual(messages.map(({ texte, classementNatif, finaleAttestee }) => [texte, classementNatif, finaleAttestee]), [
+    [texteComplet, 'complete', true], [textePartiel, 'partielle', false],
+    ['Texte historique sans reçu.', undefined, false],
+  ]);
+});
+
 test('le tour actif et l’identifiant du message client survivent à la lecture par curseur', () => {
   const journal = creerJournalConversation(session, epoque);
   emettre(journal, 'turn/started', { turn: { id: tour } });

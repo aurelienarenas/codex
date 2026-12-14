@@ -41,10 +41,17 @@ function permissionPourFichier(params, fichier) {
 // Une instance représente une session du pont et une seule incarnation de l’app-server.
 export function creerJournalConversation(session, epoque, profondeur = 512, {
   attesterFinalesLocales = false, preuveFinaleDurable = false, fichierEcrivable, refuserModification,
+  preuveNativeStricte = false, verifierPreuveNative,
 } = {}) {
   if (typeof session !== 'string' || !session || typeof epoque !== 'string' || !epoque ||
       !Number.isSafeInteger(profondeur) || profondeur < 1) {
     throw new TypeError('Session, époque et profondeur positive requises.');
+  }
+  // Voie de laboratoire : seule une vérification émise du registre classe une réponse native.
+  if (typeof preuveNativeStricte !== 'boolean' ||
+      (preuveNativeStricte && (typeof verifierPreuveNative !== 'function' || attesterFinalesLocales || preuveFinaleDurable)) ||
+      (!preuveNativeStricte && verifierPreuveNative !== undefined)) {
+    throw new TypeError('La preuve native stricte exige son seul vérificateur de registre, sans attestation locale.');
   }
   if (fichierEcrivable !== undefined && (typeof fichierEcrivable !== 'string' || !isAbsolute(fichierEcrivable))) {
     throw new TypeError('Le fichier autorisable doit avoir un chemin absolu.');
@@ -138,6 +145,37 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
         return true;
       },
     };
+  }
+
+  // Transition commune au direct et à la restauration : le texte reste affiché tel quel,
+  // seul le classement natif (complète ou partielle) s’y ajoute après vérification par le registre.
+  function classerNatif(tour, itemId, attendue) {
+    const cle = identite(tour, itemId);
+    const ligne = lignes.get(cle);
+    const messages = [...lignes.values()].filter((autre) => autre.tour === tour && autre.type === 'agentMessage');
+    if (!ligne || ligne.type !== 'agentMessage' || messages.length !== 1 || messages[0] !== ligne ||
+        typeof ligne.texte !== 'string' || !ligne.texte.trim()) return { verdict: 'message_indisponible' };
+    let issue;
+    try { issue = verifierPreuveNative({ session, tour, itemId, texte: ligne.texte })?.issue; }
+    catch { issue = undefined; }
+    const statutAdmis = issue === 'complete' ? ligne.statutTour === 'completed'
+      : issue === 'partielle' && ['completed', 'failed'].includes(ligne.statutTour);
+    if (!statutAdmis || (attendue !== undefined && attendue !== issue)) return { verdict: 'preuve_absente' };
+    if (ligne.classementNatif === issue) return { verdict: 'deja_classee', issue };
+    if (ligne.classementNatif) return { verdict: 'classement_conflictuel' };
+    publier(cle, { ...ligne, classementNatif: issue, finaleAttestee: issue === 'complete',
+      preuveFinale: 'reponse_native_v2' });
+    return { verdict: 'classee', issue };
+  }
+
+  // Le pont appelle cette méthode après attestation de fin et jonction du reçu natif par le registre.
+  function classerReponseNative({ session: vue, epoque: source, tour, itemId, issue } = {}) {
+    if (ferme || vue !== session || source !== epoque) return { verdict: 'contexte_invalide' };
+    if (typeof tour !== 'string' || typeof itemId !== 'string' || !['complete', 'partielle'].includes(issue)) {
+      return { verdict: 'classement_invalide' };
+    }
+    if (!toursClos.has(tour)) return { verdict: 'tour_ouvert' };
+    return classerNatif(tour, itemId, issue);
   }
 
   function noterConfirmation(tour, heure, id, questions, permission) {
@@ -280,7 +318,9 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
           ligne.type === 'confirmation' ? 'expiree' :
             params.turn.status === 'completed' ? 'partiel' : params.turn.status;
         const preuveDirecte = cle === finaleLocale && !preuveFinaleDurable;
-        const finaleAttestee = ligne.type === 'agentMessage' && (ligne.phase === 'final_answer' || preuveDirecte) &&
+        // En voie stricte, la phase app-server ne suffit jamais : le classement natif viendra du registre.
+        const phaseFinale = ligne.phase === 'final_answer' && !preuveNativeStricte;
+        const finaleAttestee = ligne.type === 'agentMessage' && (phaseFinale || preuveDirecte) &&
           etat === 'termine' && params.turn.status === 'completed' && ligne.texte.length > 0;
         publier(cle, { ...ligne, etat, statutTour: params.turn.status, finaleAttestee,
           ...(preuveDirecte && { preuveFinale: 'resume_app_server' }) });
@@ -323,7 +363,17 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
         // Réserve une position dans la vue, entre les positions entières du journal natif.
         ancragesConfirmations.set(tour.id, Object.freeze({ tour: tour.id, position: curseur + 0.5, revision: curseur }));
       }
-      if (preuveFinaleDurable && typeof verifierFinale === 'function' && tour.status === 'completed' && tour.error == null) {
+      let classeeNative = false;
+      if (preuveNativeStricte && (tour.status === 'completed' || tour.status === 'failed')) {
+        const messages = tour.items.filter((item) => item?.type === 'agentMessage');
+        const [message] = messages;
+        classeeNative = messages.length === 1 && tour.items.at(-1) === message && typeof message.id === 'string' &&
+          tour.items.filter((item) => item?.id === message.id).length === 1 &&
+          classerNatif(tour.id, message.id).verdict === 'classee';
+      }
+      // Les preuves historiques (v1) restent lisibles, y compris dans un journal strict.
+      if (!classeeNative && (preuveFinaleDurable || preuveNativeStricte) && typeof verifierFinale === 'function' &&
+          tour.status === 'completed' && tour.error == null) {
         const dernier = tour.items.at(-1);
         if (dernier?.type === 'agentMessage' && dernier.phase == null && typeof dernier.text === 'string' &&
             dernier.text.trim() && typeof dernier.id === 'string' &&
@@ -384,5 +434,6 @@ export function creerJournalConversation(session, epoque, profondeur = 512, {
     }
   }
 
-  return { recevoir, lire, repondre, clore, restaurer, ancrageConfirmationRestauree };
+  return { recevoir, lire, repondre, clore, restaurer, ancrageConfirmationRestauree,
+    ...(preuveNativeStricte && { classerReponseNative }) };
 }

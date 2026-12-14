@@ -231,6 +231,8 @@ Le moteur CPU recompilé, le relais strict et le vrai app-server 0.174 réussiss
 
 Le reçu strict peut désormais porter l’identifiant du tour racine validé et celui du message natif unique. Les en-têtes HTTP restent côté relais. Trois passages vérifient six concordances entre le reçu, le message du moteur et le tour du vrai app-server. Les deux textes et leurs états restent identiques après redémarrage de l’app-server, sans nouveau POST. Les passages durent de 1,21 à 1,24 s et les 33 tests du relais passent en 0,91 s. Le pont doit encore inscrire son propre verdict dans le journal.
 
+En copie, le registre scelle un reçu natif strict pour le message et le tour exacts, sans stocker le texte. Le journal classe une réponse complète ou partielle sur ce reçu, y compris si le reçu arrive après la clôture du tour. Trois passages complets retrouvent les deux classes et leurs textes après redémarrage de l’app-server, réouverture de SQLite et reconstruction d’un journal neuf. Aucun POST n’est rejoué. Les 72 tests ciblés passent en 3,75 s et les 191 tests du fork en 5,86 s. L’activation de cette voie dans le lanceur du pont et le rendu sur les trois clients restent à éprouver.
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
