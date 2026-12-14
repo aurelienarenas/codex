@@ -12,10 +12,13 @@ import { creerPasserelle } from './passerelle.mjs';
 import { creerVerificationAccess } from '../server/acces-cloudflare.mjs';
 import { creerAuthentification } from '../server/authentification.mjs';
 import { demarrerPontLoopback } from '../server/pont-loopback.mjs';
+import { chargerRessourcesWeb } from '../server/ressources-web.mjs';
 
 const [artefacts, openssl, ...extra] = process.argv.slice(2);
-assert.ok(!extra.length && [artefacts, openssl].every((chemin) => isAbsolute(chemin ?? '')),
-  'Indiquer les chemins absolus du dossier d’artefacts existant et d’OpenSSL.');
+assert.ok((!extra.length || (extra.length === 2 && extra[0] === '--web-cli' && /\.[cm]?js$/u.test(extra[1]) &&
+  isAbsolute(extra[1]))) && [artefacts, openssl].every((chemin) => isAbsolute(chemin ?? '')),
+  'Indiquer les chemins absolus du dossier d’artefacts existant et d’OpenSSL, puis éventuellement --web-cli CHEMIN_ABSOLU.');
+const webCli = extra[1];
 const depot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
 const parent = await realpath(artefacts);
 const versParent = relative(depot, parent);
@@ -64,6 +67,16 @@ const versEdge = [];
 const versPont = [];
 const erreursTls = [];
 
+// Banc Web (facultatif) : deux comptes synthétiques et un troisième JWT valide mais absent de la liste.
+const emailB = 'autre-compte@example.invalid';
+const emailC = 'troisieme-compte@example.invalid';
+const identifiantB = 'compte-synthetique-b';
+const filB = { projet: 'projet-labo-b', session: 'fil-labo-b', epoque: 'epoque-labo-b' };
+const texteB = 'Finale synthétique du second compte.';
+const jetonsWeb = new Set();
+let modeWeb = false;
+const ressourcesWeb = webCli ? await chargerRessourcesWeb() : undefined;
+
 function aucunIdentifiantOxx(entetes) {
   for (const nom of ['authorization', 'cookie', 'set-cookie', 'proxy-authorization']) {
     assert.ok(!Object.hasOwn(entetes, nom), 'En-tête inattendu : ' + nom);
@@ -72,11 +85,26 @@ function aucunIdentifiantOxx(entetes) {
 
 const edge = createServer(tls, async (entree, sortie) => {
   try {
-    aucunIdentifiantOxx(entree.headers);
     assert.ok(entree.headers.host === new URL(origineHttps).host);
-    const { 'cf-access-token': jwt, ...headers } = entree.headers;
-    assert.ok(jwt === jetonEnCours, 'Le bord TLS doit recevoir uniquement le JWT Access prévu.');
-    assert.ok(!Object.hasOwn(headers, 'cf-access-jwt-assertion'));
+    let jwt;
+    let headers;
+    if (modeWeb) {
+      // Cookie signé CF_Authorization simulé : accepté ici, supprimé avant relais, jamais renvoyé.
+      const { cookie, ...reste } = entree.headers;
+      for (const nom of ['authorization', 'proxy-authorization', 'cf-access-token', 'cf-access-jwt-assertion']) {
+        assert.ok(!Object.hasOwn(reste, nom), 'En-tête inattendu : ' + nom);
+      }
+      const paires = String(cookie ?? '').split(/;\s*/u).filter(Boolean);
+      assert.ok(paires.length === 1 && paires[0].startsWith('CF_Authorization='), 'Seul CF_Authorization est attendu.');
+      jwt = paires[0].slice('CF_Authorization='.length);
+      assert.ok(jetonsWeb.has(jwt), 'Le cookie du bord doit porter un JWT synthétique prévu.');
+      headers = reste;
+    } else {
+      aucunIdentifiantOxx(entree.headers);
+      ({ 'cf-access-token': jwt, ...headers } = entree.headers);
+      assert.ok(jwt === jetonEnCours, 'Le bord TLS doit recevoir uniquement le JWT Access prévu.');
+      assert.ok(!Object.hasOwn(headers, 'cf-access-jwt-assertion'));
+    }
     const releve = { route: entree.method + ' ' + entree.url };
     versEdge.push(releve);
     // Fixture de bord TLS : la passerelle et le pont restent seuls à vérifier le JWT.
@@ -139,22 +167,31 @@ try {
   };
   const authentification = await creerAuthentification({ comptes: [
     { identifiant, secret: 'secret-synthetique-inutilise', projets: [fil.projet] },
+    ...(webCli ? [{ identifiant: identifiantB, secret: 'secret-synthetique-inutilise-b', projets: [filB.projet] }] : []),
   ] });
   function tourInterdit() { tours++; assert.fail('Tour interdit dans cette épreuve de lecture.'); }
   pont = await demarrerPontLoopback({ origineHttps, authentification, envoyer: tourInterdit,
+    ...(ressourcesWeb && { ressourcesDemo: ressourcesWeb }),
     tours: { demarrer: tourInterdit, interrompre: tourInterdit }, accesCloudflare: {
       verifier: creerVerificationAccess({ emetteur, audience, chargerCles }),
-      comptes: [{ email, identifiant, projets: [fil.projet] }],
+      comptes: [{ email, identifiant, projets: [fil.projet] },
+        ...(webCli ? [{ email: emailB, identifiant: identifiantB, projets: [filB.projet] }] : [])],
     } });
   pont.ouvrirSession(fil).recevoir({ method: 'item/completed', params: { threadId: fil.session, turnId: 'tour-historique',
     item: { id: 'message-historique', type: 'agentMessage', text: texte } } }, fil.epoque);
+  if (webCli) {
+    pont.ouvrirSession(filB).recevoir({ method: 'item/completed', params: { threadId: filB.session, turnId: 'tour-historique-b',
+      item: { id: 'message-historique-b', type: 'agentMessage', text: texteB } } }, filB.epoque);
+  }
   const urlPont = new URL(pont.url);
   assert.equal(urlPont.hostname, '127.0.0.1');
   passerelle = creerPasserelle({ origineHttps, emetteur, audience, chargerCles, delaiMs: 3000,
     appelerAmont(options, recevoir) {
       assert.deepEqual([options.hostname, options.port, options.agent], ['127.0.0.1', 8507, false]);
       aucunIdentifiantOxx(options.headers);
-      assert.ok(options.headers['cf-access-jwt-assertion'] === valide);
+      assert.ok(modeWeb ? jetonsWeb.has(options.headers['cf-access-jwt-assertion'])
+        : options.headers['cf-access-jwt-assertion'] === valide);
+      assert.ok(!Object.hasOwn(options.headers, 'cookie'), 'Le cookie doit être supprimé avant le relais.');
       assert.ok(!Object.hasOwn(options.headers, 'cf-access-token'));
       versPont.push({ route: options.method + ' ' + options.path });
       return request({ ...options, port: Number(urlPont.port) }, (reponse) => {
@@ -203,6 +240,187 @@ try {
   const bilan = { commandesCliSession: commandes.length, requetesTls: versEdge.length, requetesPont: versPont.length,
     lecturesMemeFil: 2, refusJwt: 2, tlsNonApprouveSansRequeteHttp: true, bearerOuCookie: 0, tours,
     lecturesLocalesJwk: appelsCles, secondes: (performance.now() - debut) / 1000 };
+
+  if (webCli) {
+    const chronoWeb = performance.now();
+    modeWeb = true;
+    const jwtA = emettreJwt();
+    const jwtB = emettreJwt({ email: emailB, sub: 'sujet-labo-b' });
+    const jwtC = emettreJwt({ email: emailC, sub: 'sujet-labo-c' });
+    for (const jeton of [jwtA, jwtB, jwtC]) jetonsWeb.add(jeton);
+    const origine = origineHttps;
+    const debutWeb = versEdge.length;
+    const debutPont = versPont.length;
+    const envCli = {};
+    for (const [nom, valeur] of Object.entries(process.env)) {
+      if (/^(path|systemroot|windir|comspec|pathext|temp|tmp|localappdata|appdata|userprofile|home|homedrive|homepath|programdata|programfiles(\(x86\))?|playwright_browsers_path)$/iu.test(nom)) envCli[nom] = valeur;
+    }
+
+    const lancerPlaywright = async (nomSession, args) => {
+      const enfant = spawn(process.execPath, [webCli, '-s=' + nomSession, ...args],
+        { cwd: dossier, env: envCli, windowsHide: true });
+      const fin = once(enfant, 'close');
+      const alarme = setTimeout(() => enfant.kill(), 60000);
+      let sortieStd = '';
+      let sortieErr = '';
+      enfant.stdout.setEncoding('utf8').on('data', (data) => { sortieStd += data; });
+      enfant.stderr.setEncoding('utf8').on('data', (data) => { sortieErr += data; });
+      enfant.stdin.end();
+      try {
+        const [code, signal] = await fin;
+        for (const jeton of jetonsWeb) {
+          assert.ok(!sortieStd.includes(jeton) && !sortieErr.includes(jeton), 'Un secret figure dans une sortie Playwright.');
+        }
+        return { code, signal, stdout: sortieStd, stderr: sortieErr };
+      } finally { clearTimeout(alarme); }
+    };
+
+    // Script exécuté dans le CLI Playwright : filtre loopback avant toute navigation, aucune réponse remplacée.
+    const scriptCommun = `
+      const origine = ${JSON.stringify(origine)};
+      await page.context().route('**/*', (route) => {
+        let url;
+        try { url = new URL(route.request().url()); } catch { return route.abort(); }
+        return url.origin === origine || ['about:', 'data:', 'blob:'].includes(url.protocol) ? route.continue() : route.abort();
+      });
+      const demandes = [];
+      const lectures = [];
+      page.on('request', (requete) => {
+        const url = new URL(requete.url());
+        demandes.push(requete.method() + ' ' + url.pathname);
+      });
+      page.on('response', (reponse) => {
+        const url = new URL(reponse.url());
+        if (url.origin === origine && url.pathname === '/journal') lectures.push({
+          projet: url.searchParams.get('projet'), session: url.searchParams.get('session'), statut: reponse.status(),
+        });
+      });
+      const etat = () => page.evaluate(() => {
+        const visible = (selecteur) => { const e = document.querySelector(selecteur); return Boolean(e && !e.hidden && e.getClientRects().length); };
+        return {
+          textes: [...document.querySelectorAll('#entries .entry-text')].map((e) => e.textContent),
+          projet: document.querySelector('#session-project').textContent,
+          sessions: document.querySelectorAll('[data-testid=session]').length,
+          panneauConnexion: visible('#auth'), espace: visible('#workspace'),
+          connexion: document.querySelector('#connexion').dataset.state,
+          message: document.querySelector('#connexion').textContent,
+          corps: document.body.innerText,
+          largeur: document.documentElement.scrollWidth, fenetre: window.innerWidth,
+          stockage: localStorage.length + sessionStorage.length,
+        };
+      });`;
+    const scriptAutorise = (c) => `async (page) => {${scriptCommun}
+      const attendre = async () => {
+        await page.waitForFunction(() => document.querySelector('#connexion')?.dataset.state === 'online' &&
+          document.querySelectorAll('#entries .entry-text').length > 0, null, { timeout: 20000 });
+        return etat();
+      };
+      await page.goto(origine + '/', { waitUntil: 'domcontentloaded' });
+      const large = await attendre();
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      const etroit = await attendre();
+      const autre = await page.evaluate(async ([url, extrait]) => {
+        const reponse = await fetch(url, { cache: 'no-store', redirect: 'error' });
+        const corps = await reponse.text();
+        return { statut: reponse.status, fuite: corps.includes(extrait) };
+      }, [origine + '/journal?' + new URLSearchParams(${JSON.stringify(c.autre)}), ${JSON.stringify(c.texteAutre)}]);
+      const cookies = (await page.context().cookies()).map((cookie) => cookie.name);
+      return { large, etroit, autre, cookies, demandes, lectures };
+    }`;
+    const scriptRefuse = `async (page) => {${scriptCommun}
+      await page.goto(origine + '/', { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => ['online', 'offline'].includes(document.querySelector('#connexion')?.dataset.state),
+        null, { timeout: 20000 });
+      await page.waitForTimeout(1500);
+      const final = await etat();
+      const cookies = (await page.context().cookies()).map((cookie) => cookie.name);
+      return { final, cookies, demandes };
+    }`;
+
+    const executerContexte = async (nom, jeton, script) => {
+      const nomSession = 'oxx-' + nom + '-' + process.pid;
+      const cheminEtat = join(dossier, 'etat-' + nom + '.json');
+      const cheminConfig = join(dossier, 'playwright-' + nom + '.json');
+      const cheminScript = join(dossier, 'preuve-' + nom + '.js');
+      await writeFile(cheminEtat, JSON.stringify({ cookies: [{ name: 'CF_Authorization', value: jeton,
+        domain: '127.0.0.1', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' }], origins: [] }),
+      { flag: 'wx' });
+      // ignoreHTTPSErrors ne vaut que pour ce contexte neuf ; le filtre loopback est posé avant toute navigation.
+      try {
+        await writeFile(cheminConfig, JSON.stringify({ browser: { isolated: true, contextOptions: {
+          ignoreHTTPSErrors: true, serviceWorkers: 'block', storageState: cheminEtat, viewport: { width: 1280, height: 800 },
+        } } }), { flag: 'wx' });
+        await writeFile(cheminScript, script, { flag: 'wx' });
+        const ouverture = await lancerPlaywright(nomSession, ['open', '--config=' + cheminConfig]);
+        assert.equal(ouverture.code, 0, 'Ouverture Playwright impossible : ' + ouverture.stderr + ouverture.stdout);
+        await unlink(cheminEtat);
+        const execution = await lancerPlaywright(nomSession, ['run-code', '--filename', cheminScript]);
+        assert.equal(execution.code, 0, 'Exécution Playwright impossible : ' + execution.stderr + execution.stdout);
+        assert.ok(!/###\s*Error/iu.test(execution.stdout), 'Erreur Playwright : ' + execution.stdout);
+        const bloc = /###\s*Result\s*([\s\S]*?)(?:\n###|$)/u.exec(execution.stdout)?.[1].trim();
+        assert.ok(bloc, 'Résultat Playwright absent : ' + execution.stdout);
+        let resultat = JSON.parse(bloc);
+        if (typeof resultat === 'string') resultat = JSON.parse(resultat);
+        return resultat;
+      } finally {
+        await lancerPlaywright(nomSession, ['close']).catch(() => {});
+        await unlink(cheminEtat).catch(() => {});
+        await unlink(cheminConfig).catch(() => {});
+        await unlink(cheminScript).catch(() => {});
+      }
+    };
+
+    const verifierAutorise = (resultat, filPropre, textePropre, texteAutre) => {
+      for (const [libelle, vue] of [['large', resultat.large], ['320', resultat.etroit]]) {
+        assert.deepEqual(vue.textes, [textePropre], 'Journal inattendu (' + libelle + ')');
+        assert.equal(vue.projet, filPropre.projet);
+        assert.equal(vue.sessions, 1);
+        assert.equal(vue.panneauConnexion, false, 'Panneau de connexion locale visible.');
+        assert.ok(!vue.corps.includes(texteAutre));
+        assert.equal(vue.stockage, 0);
+      }
+      assert.equal(resultat.etroit.fenetre, 320);
+      assert.ok(resultat.etroit.largeur <= 320, 'Débordement horizontal à 320 pixels.');
+      assert.equal(resultat.autre.statut, 403);
+      assert.equal(resultat.autre.fuite, false);
+      const lectures = resultat.lectures.filter(({ statut }) => statut === 200);
+      assert.ok(lectures.length >= 2);
+      assert.ok(lectures.every(({ projet, session }) => projet === filPropre.projet && session === filPropre.session));
+      assert.deepEqual(resultat.cookies, ['CF_Authorization']);
+    };
+
+    const compteA = await executerContexte('a', jwtA, scriptAutorise({ autre: { projet: filB.projet, session: filB.session }, texteAutre: texteB }));
+    verifierAutorise(compteA, fil, texte, texteB);
+    const compteB = await executerContexte('b', jwtB, scriptAutorise({ autre: { projet: fil.projet, session: fil.session }, texteAutre: texte }));
+    verifierAutorise(compteB, filB, texteB, texte);
+    const compteC = await executerContexte('c', jwtC, scriptRefuse);
+    const { final } = compteC;
+    assert.deepEqual(final.textes, []);
+    assert.equal(final.sessions, 0);
+    assert.equal(final.espace, false);
+    assert.equal(final.panneauConnexion, false);
+    assert.equal(final.connexion, 'offline');
+    assert.equal(final.message, 'Aucun projet autorisé');
+    assert.ok(!final.corps.includes(texte) && !final.corps.includes(texteB) &&
+      !final.corps.includes(fil.projet) && !final.corps.includes(filB.projet));
+    assert.deepEqual(compteC.cookies, ['CF_Authorization']);
+
+    assert.ifError(erreurRelais);
+    const routesWeb = versEdge.slice(debutWeb);
+    const interdites = (routes) => routes.filter((route) => /\/auth\/connexion|\/tour(\/|\?|$)/u.test(route)).length;
+    const interditesNavigateur = [compteA, compteB, compteC].reduce((total, resultat) => total + interdites(resultat.demandes ?? []), 0);
+    assert.equal(interdites(routesWeb.map(({ route }) => route)), 0);
+    assert.equal(interditesNavigateur, 0);
+    assert.equal(tours, 0);
+    assert.ok(versPont.length > debutPont);
+    assert.ok(routesWeb.every(({ route, statut }) => statut !== undefined && (statut === 200 || statut === 403)),
+      'Statut inattendu : ' + JSON.stringify(routesWeb));
+    Object.assign(bilan, { web: { contextes: 3, requetesTlsWeb: routesWeb.length, requetesPontWeb: versPont.length - debutPont,
+      comptesLus: 2, relectures320: 2, refusAutreCompte: 2, troisiemeCompteSansFil: true, authConnexionEtTour: 0,
+      cookieApplicatifOuBearer: 0, secondes: (performance.now() - chronoWeb) / 1000 },
+      secondes: (performance.now() - debut) / 1000 });
+  }
   await writeFile(join(dossier, 'bilan-acces-cli.json'), JSON.stringify(bilan) + '\n', { flag: 'wx' });
   console.log(JSON.stringify(bilan));
 } finally {
