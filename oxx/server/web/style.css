@@ -252,6 +252,18 @@ fieldset:not(:disabled) .option:hover, .option:has(input:checked) { border-color
 .composer-heading label { font-size: 15px; font-weight: 700; }
 .composer-state, .composer-feedback { margin: 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .composer-state { color: var(--amber); font-weight: 650; }
+.confirmation-jump {
+  min-height: 44px;
+  padding: 7px 12px;
+  border: 1px solid #cbbc94;
+  border-radius: 5px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 13px;
+  font-weight: 650;
+}
+.confirmation-jump:hover { background: #f1e0b5; }
+.composer-heading .confirmation-jump { margin-left: auto; }
 .composer textarea {
   display: block;
   width: 100%;

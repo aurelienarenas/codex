@@ -30,8 +30,14 @@ const empreinte = createHash('sha256').update(spki).digest('base64');
 const jeton = ['cpu', 'access', randomBytes(24).toString('base64url')].join('.');
 const attendues = new Set(['/', '/accueil', '/substitution', '/relais', '/fin']);
 const positives = new Map();
-const preuve = Promise.withResolvers();
+let preuve = Promise.withResolvers();
 const sansAccess = Promise.withResolvers();
+const logoutCanonique = '/cdn-cgi/access/logout';
+const logoutAlternatif = '/CDN-CGI/Access/Logout/';
+let cheminLogout = logoutCanonique;
+let retourPrevu = '/apres-logout';
+let logoutAlternatifSansJeton = 0;
+let retourAlternatifSansJeton = 0;
 let erreurHttp;
 let autreOrigine;
 let requetesHorsOrigine = 0;
@@ -49,14 +55,16 @@ const oxx = createServer(tls, (entree, sortie) => {
       sansAccess.resolve();
       return;
     }
-    if (chemin === '/cdn-cgi/access/logout' || chemin === '/apres-logout') {
-      assert.equal(Object.hasOwn(entree.headers, 'cf-access-token'), false);
+    if (chemin === logoutCanonique || chemin === logoutAlternatif || chemin === '/apres-logout' || chemin === '/apres-logout-alt') {
+      assert.equal(Object.hasOwn(entree.headers, 'cf-access-token'), false, 'Jeton Access transmis à la déconnexion ou à son retour.');
       assert.equal(Object.hasOwn(entree.headers, 'cookie'), false);
-      if (chemin === '/cdn-cgi/access/logout') {
-        logoutSansJeton++;
-        sortie.writeHead(302, { location: '/apres-logout' }).end();
+      if (chemin === logoutCanonique || chemin === logoutAlternatif) {
+        assert.equal(chemin, cheminLogout);
+        if (chemin === logoutCanonique) logoutSansJeton++; else logoutAlternatifSansJeton++;
+        sortie.writeHead(302, { location: retourPrevu }).end();
       } else {
-        retourSansJeton++;
+        assert.equal(chemin, retourPrevu);
+        if (chemin === '/apres-logout') retourSansJeton++; else retourAlternatifSansJeton++;
         sortie.writeHead(204).end();
         preuve.resolve();
       }
@@ -75,7 +83,7 @@ const oxx = createServer(tls, (entree, sortie) => {
           await fetch('/relais').catch(() => {});
           await fetch('/fin');
           location.href = ${JSON.stringify(autreOrigine + '/navigation')};
-          setTimeout(() => location.assign('/cdn-cgi/access/logout'), 100);
+          setTimeout(() => location.assign(${JSON.stringify(cheminLogout)}), 100);
         })();
         </script>`);
       return;
@@ -129,13 +137,24 @@ try {
   assert.deepEqual([...positives.keys()], [...attendues]);
   assert.ok([...positives.values()].every((nombre) => nombre === 1));
   assert.deepEqual([logoutSansJeton, retourSansJeton], [1, 1]);
+  // Cas indépendant : chemin équivalent (casse différente + slash terminal unique), même origine exacte.
+  positives.clear();
+  preuve = Promise.withResolvers();
+  cheminLogout = logoutAlternatif;
+  retourPrevu = '/apres-logout-alt';
+  await eprouver(['--access-origine', origine], preuve.promise);
+  assert.deepEqual([...positives.keys()], [...attendues]);
+  assert.ok([...positives.values()].every((nombre) => nombre === 1));
+  assert.deepEqual([logoutAlternatifSansJeton, retourAlternatifSansJeton], [1, 1]);
+  assert.deepEqual([logoutSansJeton, retourSansJeton], [1, 1]);
   await eprouver([origine + '/sans-access'], sansAccess.promise);
   const avantTLSInconnu = requetesOxx;
   await eprouver(['--access-origine', origine], once(oxx, 'tlsClientError'), false);
   assert.equal(requetesOxx, avantTLSInconnu, 'Aucune requête HTTP ne doit atteindre le serveur TLS non approuvé.');
   assert.equal(requetesHorsOrigine, 0);
-  const bilan = { tlsLoopbackEpingle: true, tlsNonApprouveSansRequeteHttp: true, requetesAccess: positives.size, sansOptionSansJeton: 1,
-    substitutionsDuContenuBloquees: 1, requetesHorsOrigine, logoutSansJeton, retourSansJeton, cookies: 0,
+  const bilan = { tlsLoopbackEpingle: true, tlsNonApprouveSansRequeteHttp: true, requetesAccess: 2 * positives.size, sansOptionSansJeton: 1,
+    substitutionsDuContenuBloquees: 2, requetesHorsOrigine, logoutSansJeton, retourSansJeton,
+    logoutAlternatifSansJeton, retourAlternatifSansJeton, cookies: 0,
     secondes: (performance.now() - debut) / 1000 };
   await writeFile(join(dossier, 'bilan-access-windows.json'), JSON.stringify(bilan) + '\n', { flag: 'wx' });
   console.log(JSON.stringify(bilan));

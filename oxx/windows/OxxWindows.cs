@@ -269,8 +269,16 @@ namespace Oxx.Windows
         private void OublierSiDeconnexionAccess(string adresse)
         {
             if (origineAccess != null && Destination.MemeOrigine(origineAccess, adresse) &&
-                new Uri(adresse, UriKind.Absolute).AbsolutePath == "/cdn-cgi/access/logout")
+                EstCheminDeconnexionAccess(new Uri(adresse, UriKind.Absolute).AbsolutePath))
                 OublierAccess();
+        }
+
+        private static bool EstCheminDeconnexionAccess(string chemin)
+        {
+            // Équivalence stricte : casse ignorée, un seul slash terminal toléré, aucun préfixe.
+            if (chemin.Length > 1 && chemin.EndsWith("/", StringComparison.Ordinal))
+                chemin = chemin.Substring(0, chemin.Length - 1);
+            return string.Equals(chemin, "/cdn-cgi/access/logout", StringComparison.OrdinalIgnoreCase);
         }
 
         private void OublierAccess()

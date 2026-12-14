@@ -200,6 +200,15 @@ La CLI a renouvelé une session de contrôle sur le backend actif en boucle loca
 
 Ouvrir au moins deux accès simultanément sur le même fil. Une confirmation acceptée doit être résolue sur les autres accès. Un retour tardif ou une coupure ne doit pas créer un deuxième envoi. Un compte sans droit ne doit pouvoir ni lire le fil ni transmettre une action.
 
+### Preuves restantes avant le déploiement des trois clients
+
+Les essais de copie couvrent les 14 cas CLI, la déconnexion en HTTPS de test dans WebView2 et le raccourci de confirmation dans Chromium à 320 × 410 et 1 200 × 800. La recette terrain doit encore vérifier les droits et la connexion Cloudflare, la continuité du même fil sur tous les accès et la finale Qwen4 après usage des outils.
+
+1. **Préparation CPU.** Rejouer les cas de copie avec des verdicts reproductibles et vérifier l’absence de rejeu.
+2. **Contrôle opérateur.** Fermer les accès directs concurrents à Qwen4, dont les accès hors boucle locale sur 8081, et prouver le drainage des demandes déjà admises. Le b13083 chargé renvoie 501 sur `/metrics`, et un slot inactif ne renseigne pas sur la file différée.
+3. **Recette terrain.** Retrouver le même fil via la CLI, Windows, le navigateur PC et le téléphone réel avec le compte autorisé. Vérifier la résolution commune d’une confirmation, le refus d’un accès hors périmètre et la finale Qwen4 attestée après un appel d’outil.
+4. **Transfert ou retour.** Transférer après validation opérateur et terrain. Si une vérification échoue pendant le transfert, suivre le retour documenté.
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
@@ -252,6 +261,8 @@ Le banc de routage MCP vérifie sur Codex 0.174.0 un vrai appel stdio et son ré
 
 Sur mobile, le volet Fils réutilise la navigation et rend le focus à son bouton après fermeture. La saisie et l’action Arrêter restent hors du défilement du journal. Les nouvelles entrées suivent la fin du fil quand la lecture est déjà près du bas. Une lecture plus haut conserve son ancre. Les sorties longues défilent dans leur bloc.
 
+Le raccourci « Voir la confirmation » amène le premier contrôle dans la zone visible du journal. Chromium vérifie deux parcours complets, à 320 × 410 et 1 200 × 800. Le clic garde le brouillon et ne déclenche aucun POST. Chaque parcours envoie une seule décision explicite et affiche sa finale. Dans un troisième parcours, le raccourci disparaît dès le POST d’arrêt, sous réponse volontairement retenue.
+
 La copie Chromium vérifie 3/3 largeurs, 320, 360 et 412 px, avec une hauteur réduite à 410 px. Pendant l’attente d’une confirmation, la zone de saisie se termine à 404 px et les quatre boutons mesurés font au moins 44 px. La page conserve sa largeur. À 320 px avant correction, la zone de saisie se terminait à 979 px et le bouton de confirmation mesurait 33 px. Les trois contrôles prennent 9,99 s. Échap ferme le volet, rend le focus et garde le brouillon. Une remise confirmée conserve l’ordre utilisateur, confirmation, finale. L’arrêt du tour suivant s’affiche sans nouvelle finale et la lecture reste en haut du journal pendant les deux nouvelles entrées et l’arrêt. À 1 200 px, le panneau des fils reste accessible. La suite du fork passe 156/156 en 4,69 s. Cette preuve Chromium utilise une session de démonstration. La rotation et le clavier Android réels, la reconnexion HTTPS et la continuité avec les autres clients suivent dans la recette terrain.
 
 Le parcours Windows lance deux tours de copie par la CLI et inspecte cinq états de l’arbre d’accessibilité de la même fenêtre Codoxx avec Windows UI Automation. La fenêtre affiche la demande avant la finale, puis la confirmation résolue avant la finale. Le second tour affiche son texte partiel puis l’état interrompu. Le journal du même fil conserve une seule entrée pour l’interruption. Le banc compte trois requêtes Responses, une remise de confirmation, un flux interrompu et zéro requête au proxy. La relecture aboutit en 8,99 s. Le client et l’app-server sont réels, le fournisseur est simulé en boucle locale.
@@ -265,6 +276,10 @@ node oxx/windows/eprouver-client-windows.mjs $codex0174 $dossierArtefacts --acti
 L’accès HTTPS à froid redirige vers Cloudflare Access. La CLI et Windows peuvent désormais recevoir un jeton d’application pour l’origine HTTPS explicitement choisie. La CLI sélectionne le parcours adapté aux droits annoncés par le serveur. Elle vérifie le compte reconnu par Access ou utilise le compte Codoxx selon le mode du service. Le client Windows garde le jeton sur la même origine et l’oublie lors de la déconnexion Access. [Authentification interactive Cloudflare](https://developers.cloudflare.com/cloudflare-one/access-controls/authenticate-agents/) · [CLI](cli/#portail-cloudflare-access) · [Windows](windows/)
 
 En copie, les 12 tests CLI couvrent la lecture, le renouvellement, le refus après déconnexion, le filtrage par origine et l’absence de rejeu sur redirection. La fenêtre Windows compilée a transmis le jeton à cinq requêtes HTTPS prévues, puis a servi la déconnexion et le retour sans jeton. L’origine témoin a reçu zéro requête. Le certificat inconnu n’a donné lieu à aucune requête HTTP. La relecture Windows a pris 4,20 s et la suite du fork passe 156/156 en 4,42 s. La preuve CLI utilise un transport simulé et la preuve Windows deux serveurs HTTPS de copie. La connexion réelle au portail, le téléphone et l’écriture avec Qwen4 restent dans la recette terrain.
+
+Après un renouvellement CLI indéterminé, le diagnostic explique comment se reconnecter puis consulter le journal. Le cookie à usage unique reste retiré et les refus explicites gardent leur diagnostic distinct. Une redirection en mode Access donne les étapes de reconnexion si Access les demande. Les 14 tests CLI passent en 6,39 s. Les deux nouveaux cas échouent sur la CLI précédente. Ils couvrent délai, 503, réponse inexploitable, refus et reprise explicite sans rejeu.
+
+La fenêtre Windows oublie le jeton sur le chemin de déconnexion de l’origine Access déclarée, y compris avec une casse différente et un slash terminal unique. Le WebView2 précédent transmet le jeton au chemin alternatif dans le banc de copie. Le correctif passe les deux chemins de déconnexion et leurs retours, sans jeton sur ces quatre requêtes, et zéro requête sur l’origine témoin. Les dix autres requêtes prévues gardent le jeton strictement dans l’origine déclarée. La preuve HTTPS passe en 6,94 s et la garde Windows historique en 2,62 s. Le banc exerce un serveur HTTPS local et le vrai client, sous certificat de test épinglé. La suite intégrée passe 162/162 en 6,33 s.
 
 ```powershell
 node oxx/deploiement/eprouver-acces-cli.mjs $env:TEMP (Get-Command openssl.exe).Source

@@ -30,6 +30,8 @@ La commande session lit une commande par ligne JSON. Utiliser ["connexion"],
 ["renouveler"] ou ["deconnexion"], puis les arguments des commandes ci-dessus.
 La connexion lit OXX_IDENTIFIANT et OXX_SECRET. --loopback autorise HTTP
 sur 127.0.0.1 pour la session authentifiée locale.
+Un renouvellement indéterminé (délai, 5xx, réponse invalide) retire le cookie sans
+nouvelle tentative : reconnecter avec ["connexion"], puis consulter le journal.
 `;
 
 const routes = {
@@ -63,11 +65,27 @@ const routesAuth = {
 };
 
 class ErreurCLI extends Error {
-  constructor(message, code = 2, statut) {
+  constructor(message, code = 2, statut, indetermine = false) {
     super(message);
     this.code = code;
     this.statut = statut;
+    this.indetermine = indetermine;
   }
+}
+
+// Complète l'erreur précise d'un POST /auth/renouveler sans en changer le message initial ni le code.
+function diagnosticRenouvellement(erreur, cloudflare) {
+  if (!(erreur instanceof ErreurCLI)) return erreur;
+  let complement = '';
+  if (erreur.indetermine) {
+    complement = ' Renouvellement indéterminé : ' + (cloudflare ? '' : 'cookie retiré, ') +
+      'aucune nouvelle tentative automatique. Reconnectez explicitement le compte avec ["connexion"], ' +
+      'puis consultez le journal avant toute nouvelle action.';
+  } else if (cloudflare && erreur.statut >= 300 && erreur.statut < 400) {
+    complement = ' Si Cloudflare Access demande une reconnexion, obtenez un nouveau jeton ' +
+      'OXX_ACCESS_TOKEN, relancez la session, puis utilisez ["connexion"].';
+  }
+  return complement ? new ErreurCLI(erreur.message + complement, erreur.code, erreur.statut) : erreur;
 }
 
 function lireOptions(args, session = false) {
@@ -279,7 +297,7 @@ async function appeler({ cible, jeton, access, cloudflare, renouvellement, corps
     });
   } catch {
     if (corps !== undefined && !auth) throw incertain();
-    throw new ErreurCLI('Le pont ne répond pas avec un objet JSON exploitable.', 1);
+    throw new ErreurCLI('Le pont ne répond pas avec un objet JSON exploitable.', 1, undefined, auth === 'renouveler');
   }
   const { statut, resultat, cookies } = retour;
   if (statut >= 300 && statut < 400) {
@@ -288,7 +306,11 @@ async function appeler({ cible, jeton, access, cloudflare, renouvellement, corps
   }
   if (auth) {
     if (statut === 401) throw new ErreurCLI('Connexion requise. Utilisez ["connexion"].', 1);
-    if (statut < 200 || statut >= 300) throw new ErreurCLI(`Authentification refusée par le pont OXX · HTTP ${statut}.`, 1);
+    if (statut < 200 || statut >= 300) {
+      // 429, 403 et les autres refus explicites restent distincts : seuls 408 et 5xx sont indéterminés.
+      throw new ErreurCLI(`Authentification refusée par le pont OXX · HTTP ${statut}.`, 1, undefined,
+        auth === 'renouveler' && (statut === 408 || statut >= 500));
+    }
     return { resultat, cookies };
   }
   if (statut >= 200 && statut < 300) {
@@ -345,9 +367,13 @@ async function tenirSession(pont, delai, access, cloudflare) {
             afficher({ verdict: action, portee: 'locale' }, secrets);
           } else {
             const cible = new URL(routesAuth.renouveler, pont);
-            const { resultat } = await appeler({ cible, delai, corps: '{}', access, auth: 'renouveler' });
-            if (typeof resultat.identifiant !== 'string' || !resultat.identifiant.trim()) {
-              throw new ErreurCLI('Le pont n’a pas confirmé le compte Cloudflare Access.', 1);
+            try {
+              const { resultat } = await appeler({ cible, delai, corps: '{}', access, auth: 'renouveler' });
+              if (typeof resultat.identifiant !== 'string' || !resultat.identifiant.trim()) {
+                throw new ErreurCLI('Le pont n’a pas confirmé le compte Cloudflare Access.', 1, undefined, true);
+              }
+            } catch (erreur) {
+              throw diagnosticRenouvellement(erreur, true);
             }
             admise = true;
             afficher({ verdict: action }, secrets);
@@ -369,7 +395,13 @@ async function tenirSession(pont, delai, access, cloudflare) {
         renouvellement = undefined;
         renouvellementInitial = undefined;
         const cible = new URL(routesAuth[action], pont);
-        const { resultat, cookies } = await appeler({ cible, delai, corps, access, renouvellement: cookie, auth: action });
+        let reponse;
+        try {
+          reponse = await appeler({ cible, delai, corps, access, renouvellement: cookie, auth: action });
+        } catch (erreur) {
+          throw diagnosticRenouvellement(erreur, false);
+        }
+        const { resultat, cookies } = reponse;
         if (action === 'deconnexion') {
           if (resultat.verdict !== 'deconnecte') {
             throw new ErreurCLI('Le pont n’a pas confirmé la déconnexion.', 1);
@@ -378,7 +410,8 @@ async function tenirSession(pont, delai, access, cloudflare) {
           const recu = lireRenouvellement(cookies);
           const suivant = recu === undefined && action === 'renouveler' ? cookie : recu;
           if (typeof resultat.jeton !== 'string' || !formatJeton.test(resultat.jeton) || !suivant) {
-            throw new ErreurCLI('Le pont n’a pas fourni une session exploitable. Utilisez ["connexion"].', 1);
+            throw diagnosticRenouvellement(new ErreurCLI('Le pont n’a pas fourni une session exploitable. ' +
+              'Utilisez ["connexion"].', 1, undefined, action === 'renouveler'), false);
           }
           jeton = resultat.jeton;
           renouvellement = suivant;

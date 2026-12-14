@@ -323,6 +323,103 @@ test('un échec HTTP métier ou de renouvellement ne rejoue aucune requête', as
   assert.deepEqual(appels, ['/auth/renouveler', '/tour/demarrer', '/auth/renouveler']);
 });
 
+test('un renouvellement sans accusé retire le cookie, ne le réutilise jamais et laisse reprendre explicitement', async (t) => {
+  const identifiant = 'compte-reprise';
+  const secret = 'secret-reprise';
+  const issues = ['sans-accuse', 'indisponible', 'html', 'incomplet', 'debit', 'refus', 'accepte'];
+  const appels = [];
+  let connexions = 0;
+  let renouvellements = 0;
+  const url = await ecouter(t, async (req, res) => {
+    for await (const _morceau of req) {
+      // Consommer le formulaire avant de répondre.
+    }
+    const { pathname } = new URL(req.url, url);
+    appels.push({ pathname, cookie: req.headers.cookie, authorization: req.headers.authorization });
+    const json = { 'Content-Type': 'application/json' };
+    if (pathname === '/auth/connexion') {
+      connexions++;
+      res.writeHead(200, { ...json, 'Set-Cookie': `oxx_renouvellement=cookie-reprise-${connexions}; HttpOnly` })
+        .end(JSON.stringify({ jeton: `jeton-reprise-${connexions}`, identifiant }));
+      return;
+    }
+    if (pathname === '/journal') {
+      res.writeHead(200, json).end('{"verdict":"instantane"}');
+      return;
+    }
+    const issue = issues[renouvellements++];
+    if (issue === 'sans-accuse') {
+      // Le pont consomme le cookie et répond après le délai du client : l'accusé n'arrive jamais.
+      await setTimeout(600);
+      res.writeHead(200, { ...json, 'Set-Cookie': 'oxx_renouvellement=cookie-tardif; HttpOnly' })
+        .end('{"jeton":"jeton-tardif"}');
+    } else if (issue === 'indisponible') {
+      res.writeHead(503, json).end('{"verdict":"indisponible"}');
+    } else if (issue === 'html') {
+      res.writeHead(200, { 'Content-Type': 'text/html' }).end('{"jeton":"jeton-tardif"}');
+    } else if (issue === 'incomplet') {
+      res.writeHead(200, json).end(JSON.stringify({ identifiant }));
+    } else if (issue === 'debit') {
+      res.writeHead(429, json).end('{"verdict":"trop_de_requetes"}');
+    } else if (issue === 'refus') {
+      res.writeHead(403, json).end('{"verdict":"refuse"}');
+    } else {
+      res.writeHead(200, { ...json, 'Set-Cookie': 'oxx_renouvellement=cookie-reprise-suivant; HttpOnly' })
+        .end('{"jeton":"jeton-reprise-renouvele"}');
+    }
+  });
+  const sortie = await lancerSession(url, [
+    ['connexion'], ['renouveler'], ['journal', ...scope], ['renouveler'],
+    ['connexion'], ['journal', ...scope], ['renouveler'], ['renouveler'],
+    ['connexion'], ['renouveler'],
+    ['connexion'], ['renouveler'],
+    ['connexion'], ['renouveler'],
+    ['connexion'], ['renouveler'],
+    ['connexion'], ['renouveler'], ['journal', ...scope],
+  ], { OXX_IDENTIFIANT: identifiant, OXX_SECRET: secret }, ['--loopback', '--delai-ms', '300']);
+  const lignes = verifierSession(sortie, 1,
+    [identifiant, secret, 'jeton-reprise', 'cookie-reprise', 'jeton-tardif', 'cookie-tardif']);
+
+  const reprise = new RegExp(' Renouvellement indéterminé : cookie retiré, aucune nouvelle tentative automatique\\. ' +
+    'Reconnectez explicitement le compte avec \\["connexion"\\], puis consultez le journal avant toute nouvelle action\\.$', 'u');
+  const indetermines = {
+    1: /^Le pont ne répond pas avec un objet JSON exploitable\. Renouvellement/u,
+    6: /^Authentification refusée par le pont OXX · HTTP 503\. Renouvellement/u,
+    9: /^Le pont ne répond pas avec un objet JSON exploitable\. Renouvellement/u,
+    11: /^Le pont n’a pas fourni une session exploitable\. Utilisez \["connexion"\]\. Renouvellement/u,
+  };
+  for (const [indice, precis] of Object.entries(indetermines)) {
+    assert.equal(lignes[indice].code, 1);
+    assert.match(lignes[indice].erreur, precis);
+    assert.match(lignes[indice].erreur, reprise);
+    assert.doesNotMatch(lignes[indice].erreur, /Access/u);
+  }
+  // Après l'ambiguïté, ni le jeton ni le cookie ne sont réutilisés : refus local, sans requête.
+  assert.deepEqual(lignes[2], { code: 1, erreur: 'Connexion requise. Utilisez ["connexion"] ou ["renouveler"].' });
+  for (const indice of [3, 7]) {
+    assert.deepEqual(lignes[indice], { code: 1, erreur: 'Connexion requise. Utilisez ["connexion"].' });
+  }
+  // Débit et refus explicite restent des verdicts distincts, sans diagnostic d'indétermination.
+  assert.deepEqual(lignes[13], { code: 1, erreur: 'Authentification refusée par le pont OXX · HTTP 429.' });
+  assert.deepEqual(lignes[15], { code: 1, erreur: 'Authentification refusée par le pont OXX · HTTP 403.' });
+  for (const indice of [0, 4, 8, 10, 12, 14, 16]) assert.deepEqual(lignes[indice], { verdict: 'connexion' });
+  assert.equal(lignes[5].verdict, 'instantane');
+  assert.deepEqual(lignes[17], { verdict: 'renouveler' });
+  assert.equal(lignes[18].verdict, 'instantane');
+
+  const connexion = { pathname: '/auth/connexion', cookie: undefined, authorization: undefined };
+  const renouveler = (n) => ({ pathname: '/auth/renouveler', cookie: `oxx_renouvellement=cookie-reprise-${n}`,
+    authorization: undefined });
+  const journal = (valeur) => ({ pathname: '/journal', cookie: undefined, authorization: 'Bearer ' + valeur });
+  assert.deepEqual(appels, [
+    connexion, renouveler(1), connexion, journal('jeton-reprise-2'), renouveler(2),
+    connexion, renouveler(3), connexion, renouveler(4), connexion, renouveler(5),
+    connexion, renouveler(6), connexion, renouveler(7), journal('jeton-reprise-renouvele'),
+  ]);
+  const cookies = appels.filter(({ pathname }) => pathname === '/auth/renouveler').map(({ cookie }) => cookie);
+  assert.equal(new Set(cookies).size, cookies.length);
+});
+
 test('la connexion refuse le mauvais MIME, le cookie ambigu et les redirections', async (t) => {
   const secret = 'secret-de-connexion';
   const renouvellement = 'cookie-de-connexion';
@@ -375,10 +472,12 @@ const imitationHttps = 'data:text/javascript,' + encodeURIComponent(`
     'cloud-direct': ['GET /configuration', 'POST /tour/demarrer'],
     'cloud-redirect': ['GET /configuration', 'POST /tour/demarrer'],
     'cloud-froid': ['GET /configuration'],
+    'cloud-indetermine': ['GET /configuration', ...Array(5).fill('POST /auth/renouveler'), 'GET /sessions'],
     inactif: ['GET /sessions'],
     refuse: [],
   }[scenario];
   const appels = [];
+  let renouvellements = 0;
   let echec = false;
   process.on('exit', () => {
     if (echec || JSON.stringify(appels) !== JSON.stringify(attendu)) process.exitCode = 91;
@@ -417,6 +516,17 @@ const imitationHttps = 'data:text/javascript,' + encodeURIComponent(`
         } else if (cloudflare && url.pathname === '/auth/renouveler') {
           assert.deepEqual(JSON.parse(corps), {});
           resultat = { identifiant: 'compte-cloudflare' };
+          if (scenario === 'cloud-indetermine') {
+            const etape = renouvellements++;
+            if (etape === 0) statut = 503;
+            else if (etape === 1) headers['content-type'] = 'text/html';
+            else if (etape === 2) resultat = {};
+            else if (etape === 3) {
+              statut = 302;
+              headers.location = 'https://access.test.invalid/cdn-cgi/access/login';
+              headers['content-type'] = 'text/html';
+            }
+          }
         } else if (url.pathname === '/auth/connexion') {
           assert.equal(enTetes.get('authorization'), null);
           assert.equal(enTetes.get('origin'), url.origin);
@@ -517,6 +627,37 @@ test('le vrai contrat Cloudflare ouvre et ferme la session CLI sans jeton ni coo
   assert.equal(lignes[5].code, 1);
   assert.deepEqual(lignes[6], { verdict: 'renouveler' });
   assert.equal(lignes[7].sessions[0].titre, 'écho [secret masqué]');
+});
+
+test('Cloudflare sépare un renouvellement indéterminé d’une reconnexion Access réellement requise', async () => {
+  const entree = [['connexion'], ['sessions'], ['renouveler'], ['renouveler'], ['renouveler'], ['connexion'],
+    ['sessions']].map((commande) => JSON.stringify(commande)).join('\n');
+  const sortie = await lancerAccess(['session', ...optionAccess], 'cloud-indetermine', { entree,
+    OXX_TOKEN: undefined, OXX_IDENTIFIANT: undefined, OXX_SECRET: undefined, OXX_RENOUVELLEMENT: undefined });
+  const lignes = verifierSession(sortie, 1, [jetonAccess]);
+  const reprise = new RegExp(' Renouvellement indéterminé : aucune nouvelle tentative automatique\\. ' +
+    'Reconnectez explicitement le compte avec \\["connexion"\\], puis consultez le journal avant toute nouvelle action\\.$', 'u');
+  // Un simple 5xx n'est pas une expiration Access.
+  assert.equal(lignes[0].code, 1);
+  assert.match(lignes[0].erreur, /^Authentification refusée par le pont OXX · HTTP 503\. Renouvellement/u);
+  assert.match(lignes[0].erreur, reprise);
+  assert.doesNotMatch(lignes[0].erreur, /Access|expir/u);
+  assert.deepEqual(lignes[1], { code: 1, erreur: 'Connexion requise. Utilisez ["connexion"] ou ["renouveler"].' });
+  assert.match(lignes[2].erreur, /^Le pont ne répond pas avec un objet JSON exploitable\. Renouvellement/u);
+  assert.match(lignes[3].erreur, /^Le pont n’a pas confirmé le compte Cloudflare Access\. Renouvellement/u);
+  for (const ligne of lignes.slice(2, 4)) {
+    assert.equal(ligne.code, 1);
+    assert.match(ligne.erreur, reprise);
+    assert.doesNotMatch(ligne.erreur, /OXX_ACCESS_TOKEN/u);
+  }
+  // Seule la redirection vers le portail Access demande une reconnexion Access.
+  assert.equal(lignes[4].code, 1);
+  assert.match(lignes[4].erreur, /^Redirection refusée · HTTP 302\. Si Cloudflare Access demande une reconnexion/u);
+  assert.match(lignes[4].erreur, /OXX_ACCESS_TOKEN/u);
+  assert.doesNotMatch(lignes[4].erreur, /indéterminé/u);
+  assert.deepEqual(lignes[5], { verdict: 'connexion' });
+  assert.equal(lignes[6].sessions[0].titre, 'écho [secret masqué]');
+  assert.ok(!sortie.stdout.includes('access.test.invalid'));
 });
 
 test('le mode Cloudflare direct envoie un seul POST, et une découverte redirigée ne lance aucune action', async () => {

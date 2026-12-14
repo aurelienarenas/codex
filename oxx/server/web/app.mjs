@@ -20,6 +20,7 @@ const envoyerTour = document.querySelector('#tour-envoyer');
 const arreterTour = document.querySelector('#tour-arreter');
 const statutTour = document.querySelector('#tour-statut');
 const retourTour = document.querySelector('#tour-retour');
+const voirConfirmation = document.querySelector('#tour-confirmation');
 const workspace = document.querySelector('#workspace');
 const lienJournal = document.querySelector('.skip');
 const panneauConnexion = document.querySelector('#auth');
@@ -693,6 +694,24 @@ function masquerJournal(entete, message) {
   envoyerTour.disabled = true;
   arreterTour.disabled = true;
   arreterTour.hidden = true;
+  voirConfirmation.hidden = true;
+}
+
+// Confirmations ouvertes du tour actif, dans l'ordre du journal, dont la carte est
+// affichée et encore actionnable (mêmes conditions que le formulaire de la carte).
+function confirmationsEnAttente({ session, connecte, autorise }) {
+  const tour = session.tourActif?.id;
+  if (!autorise || !connecte || session.moteurArrete || session.inaccessible ||
+      session.epoque === undefined || tour === undefined || tour === null) return [];
+  return [...session.elements.values()]
+    .filter((ligne) => ligne.type === 'confirmation' && ligne.etat === 'attente' &&
+      String(ligne.tour) === String(tour))
+    .sort((a, b) => a.position - b.position)
+    .filter((ligne) => {
+      const transmission = session.transmissions.get(ligne.cle);
+      return !(transmission?.encours || transmission?.verdict === 'envoyee' || transmission?.incertaine) &&
+        cartes.get(ligne.cle)?.element.isConnected;
+    });
 }
 
 function brouillonIncertain(session) {
@@ -700,13 +719,15 @@ function brouillonIncertain(session) {
   return [...session.envoisIncertains.values()].some((action) => action.texte === texte);
 }
 
-function afficherTour({ session, connecte, autorise }) {
+function afficherTour(contexte) {
+  const { session, connecte, autorise } = contexte;
   if (!autorise) return;
   formulaireTour.hidden = false;
   if (champTour.value !== session.brouillon) champTour.value = session.brouillon;
   const { actionTour, tourActif } = session;
   const arretEnCours = Boolean(tourActif && (
     session.arretDemande === tourActif.id ||
+    (actionTour?.type === 'interrompre' && actionTour.encours) ||
     ['interruption_demandee', 'interrupting', 'stopping'].includes(tourActif.statut)
   ));
   const disponible = connecte && !session.inaccessible && !session.moteurArrete && session.epoque !== undefined &&
@@ -716,7 +737,12 @@ function afficherTour({ session, connecte, autorise }) {
     !session.brouillon.trim() || incertain || session.brouillon.length > 2000;
   arreterTour.hidden = !tourActif;
   arreterTour.disabled = !disponible || arretEnCours;
-  const statut = arretEnCours ? 'Arrêt demandé' : tourActif ? 'Tour en cours' : '';
+  const enAttente = arretEnCours ? [] : confirmationsEnAttente(contexte);
+  const libelleVoir = enAttente.length > 1 ? `Voir la confirmation (1 sur ${enAttente.length})` : 'Voir la confirmation';
+  voirConfirmation.hidden = enAttente.length === 0;
+  if (voirConfirmation.textContent !== libelleVoir) voirConfirmation.textContent = libelleVoir;
+  const statut = arretEnCours ? 'Arrêt demandé'
+    : tourActif ? (enAttente.length ? 'Tour en cours · réponse attendue' : 'Tour en cours') : '';
   if (statutTour.textContent !== statut) statutTour.textContent = statut;
   let message = actionTour?.message ?? '';
   if (incertain) message = 'L’envoi de ce message reste à vérifier dans le journal.';
@@ -743,7 +769,7 @@ async function modifierTour(contexte, type, corps) {
   const { versionAcces, epoque } = session;
   const demarrage = type === 'demarrer';
   const action = {
-    encours: true, texte: corps.texte,
+    type, encours: true, texte: corps.texte,
     message: demarrage ? 'Envoi du message…' : 'Demande d’arrêt…',
   };
   session.actionTour = action;
@@ -827,6 +853,15 @@ formulaireTour.addEventListener('submit', (event) => {
   if (!sessionActive || envoyerTour.disabled || !modeTours || !navigator.onLine) return;
   const texte = sessionActive.session.brouillon.trim();
   void modifierTour(sessionActive, 'demarrer', { texte, clientId: crypto.randomUUID() });
+});
+voirConfirmation.addEventListener('click', () => {
+  if (!sessionActive || voirConfirmation.hidden || !modeTours || !navigator.onLine) return;
+  const [ligne] = confirmationsEnAttente(sessionActive);
+  const element = ligne && cartes.get(ligne.cle)?.element;
+  if (!element) return;
+  const controle = element.querySelector('input:not(:disabled), button:not(:disabled)');
+  (controle ?? element).scrollIntoView({ block: controle ? 'center' : 'nearest', inline: 'nearest' });
+  controle?.focus({ preventScroll: true });
 });
 arreterTour.addEventListener('click', () => {
   const tour = sessionActive?.session.tourActif?.id;
