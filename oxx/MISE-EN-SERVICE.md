@@ -148,6 +148,12 @@ Le 14 décembre à 08 h 43, le relevé indique `pret` sur la passerelle, HTTP 40
 
 Le relevé compare maintenant le propriétaire unique en boucle locale avant et après chaque GET OXX. Il vérifie l’heure de création du processus, le parent PowerShell, le marqueur de lancement et, si Windows expose les arguments, le point d’entrée prévu. À 09 h 54, les deux propriétaires et leurs marqueurs concordent. Le backend annonce encore 404 et son point d’entrée est visible. La passerelle annonce `pret` et ses arguments restent inaccessibles au compte non élevé. La version effectivement chargée et l’arrêt piloté doivent être confirmés depuis le terminal propriétaire avant transfert. Les contrôles de comparaison passent 4/4 en 105 ms, dont la réutilisation d’un PID et une commande inaccessible. Le relevé réel aboutit en moins de quatre secondes sans lancer de tour. Il n’affiche ni arguments bruts ni métadonnées privées du marqueur.
 
+Le relevé distinct du registre demande à Windows quels processus utilisent le fichier et recoupe le propriétaire de 8507 par PID et heure de création. Le backend actif tient le registre attendu ouvert à 10 h 12. La sonde écarte aussi une copie de fichier indépendante. Les deux contrôles passent en 1,08 s et 0,48 s, respectivement, après compilation du module natif. Cette observation sans génération confirme le fichier ouvert. La version exécutée et l’application effective de la fermeture des admissions se contrôlent lors de la fenêtre OXX. [Observation des fichiers ouverts par le gestionnaire de redémarrage Windows](https://learn.microsoft.com/en-us/windows/win32/api/restartmanager/nf-restartmanager-rmgetlist)
+
+```powershell
+pwsh -NoProfile -File oxx/deploiement/verifier-registre-actif.ps1
+```
+
 ## Vérification des clients
 
 Les quatre accès utilisent le même backend, le même moteur et les mêmes droits par projet. Le contrôle final se fait dans un projet de test avec un fil commun. La procédure de retour arrière désigne Pi Web et Bonsai comme secours locaux.
