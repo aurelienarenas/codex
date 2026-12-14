@@ -6,6 +6,18 @@ Lancer depuis la racine du dépôt avec Node.js 24 et sans installation de dépe
 node oxx/cli/oxx.mjs --aide
 ```
 
+## Agent IA : jeton de service Cloudflare Access
+
+Mode explicite et exclusif : `--access-service-origine https://hôte`. Il doit s’agir de l’origine HTTPS exacte de `--url`. La CLI lit `OXX_ACCESS_CLIENT_ID` et `OXX_ACCESS_CLIENT_SECRET`, ou bien `OXX_ACCESS_SERVICE_FICHIER`, qui désigne un fichier JSON local `{"clientId":"…","clientSecret":"…"}` de 4 Kio au plus, gardé hors Git. Ces variables sont effacées dès le démarrage, avant l’analyse des arguments. Aucune valeur n’est acceptée en argument.
+
+- `CF-Access-Client-Id` et `CF-Access-Client-Secret` partent sur chaque requête, renouvellement compris, et seulement vers cette origine.
+- Le mode est refusé avec `--demo`, `--access-origine`, `OXX_ACCESS_TOKEN`, `OXX_TOKEN`, `OXX_IDENTIFIANT` ou `OXX_SECRET`. Il est aussi refusé si le pont n’annonce pas `accesCloudflare`.
+- Les variables de service présentes sans l’option sont refusées.
+- `["deconnexion"]` efface les deux valeurs : toute requête suivante est bloquée localement.
+- Les secrets sont masqués des sorties et des erreurs.
+
+Le pont doit associer l’identité signée `common_name` aux projets autorisés : c’est le lot serveur.
+
 ## Accès authentifié
 
 Renseigner `OXX_URL` avec l’origine du pont ou fournir `--url`. La session authentifiée exige HTTPS avec un certificat valide. Pour un pont de laboratoire, `session --loopback` autorise HTTP vers l’adresse littérale `127.0.0.1`. La CLI bloque les redirections.

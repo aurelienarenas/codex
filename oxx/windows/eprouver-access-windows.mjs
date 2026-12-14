@@ -28,6 +28,11 @@ await unlink(cle);
 const spki = new X509Certificate(tls.cert).publicKey.export({ type: 'spki', format: 'der' });
 const empreinte = createHash('sha256').update(spki).digest('base64');
 const jeton = ['cpu', 'access', randomBytes(24).toString('base64url')].join('.');
+// Jeton de service synthétique, régénéré à chaque épreuve, jamais écrit sur disque.
+const serviceId = randomBytes(16).toString('hex') + '.access';
+const serviceSecret = randomBytes(32).toString('hex');
+let modeService = false;
+const entetesService = ['cf-access-client-id', 'cf-access-client-secret'];
 const attendues = new Set(['/', '/accueil', '/substitution', '/relais', '/fin']);
 const positives = new Map();
 let preuve = Promise.withResolvers();
@@ -51,12 +56,14 @@ const oxx = createServer(tls, (entree, sortie) => {
     const chemin = entree.url;
     if (chemin === '/sans-access') {
       assert.equal(Object.hasOwn(entree.headers, 'cf-access-token'), false);
+      assert.ok(entetesService.every((nom) => !Object.hasOwn(entree.headers, nom)));
       sortie.writeHead(204).end();
       sansAccess.resolve();
       return;
     }
     if (chemin === logoutCanonique || chemin === logoutAlternatif || chemin === '/apres-logout' || chemin === '/apres-logout-alt') {
       assert.equal(Object.hasOwn(entree.headers, 'cf-access-token'), false, 'Jeton Access transmis à la déconnexion ou à son retour.');
+      assert.ok(entetesService.every((nom) => !Object.hasOwn(entree.headers, nom)), 'Jeton de service transmis à la déconnexion.');
       assert.equal(Object.hasOwn(entree.headers, 'cookie'), false);
       if (chemin === logoutCanonique || chemin === logoutAlternatif) {
         assert.equal(chemin, cheminLogout);
@@ -71,7 +78,14 @@ const oxx = createServer(tls, (entree, sortie) => {
       return;
     }
     if (!attendues.has(chemin)) { sortie.writeHead(404).end(); return; }
-    assert.ok(entree.headers['cf-access-token'] === jeton, 'Jeton Access absent ou différent du témoin.');
+    if (modeService) {
+      assert.equal(Object.hasOwn(entree.headers, 'cf-access-token'), false, 'Jeton humain mêlé au jeton de service.');
+      assert.ok(entree.headers['cf-access-client-id'] === serviceId && entree.headers['cf-access-client-secret'] === serviceSecret,
+        'Jeton de service absent ou substitué.');
+    } else {
+      assert.ok(entree.headers['cf-access-token'] === jeton, 'Jeton Access absent ou différent du témoin.');
+      assert.ok(entetesService.every((nom) => !Object.hasOwn(entree.headers, nom)), 'En-tête de service inattendu.');
+    }
     assert.equal(Object.hasOwn(entree.headers, 'cookie'), false);
     positives.set(chemin, (positives.get(chemin) ?? 0) + 1);
     if (chemin === '/') { sortie.writeHead(302, { location: '/accueil' }).end(); return; }
@@ -79,7 +93,8 @@ const oxx = createServer(tls, (entree, sortie) => {
       sortie.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(`<!doctype html><meta charset="utf-8">
         <title>OXX Access local</title><script>
         (async () => {
-          await fetch('/substitution', { headers: { 'CF-Access-Token': 'valeur.contenu.non-fiable' } });
+          await fetch('/substitution', { headers: { 'CF-Access-Token': 'valeur.contenu.non-fiable',
+            'CF-Access-Client-Id': 'contenu-non-fiable.access', 'CF-Access-Client-Secret': 'contenu-non-fiable' } });
           await fetch('/relais').catch(() => {});
           await fetch('/fin');
           location.href = ${JSON.stringify(autreOrigine + '/navigation')};
@@ -105,11 +120,11 @@ async function ecouter(serveur) {
   return 'https://127.0.0.1:' + serveur.address().port;
 }
 
-async function eprouver(args, condition, epingler = true) {
+async function eprouver(args, condition, epingler = true, secrets = { OXX_ACCESS_TOKEN: jeton }) {
   const environnement = Object.fromEntries(Object.entries(process.env)
-    .filter(([nom]) => !/^WEBVIEW2_|^OXX_ACCESS_TOKEN$/iu.test(nom)));
+    .filter(([nom]) => !/^WEBVIEW2_|^OXX_ACCESS_(TOKEN|CLIENT_ID|CLIENT_SECRET)$/iu.test(nom)));
   // La confiance TLS de cette fixture est limitée à sa clé épinglée, dans ce WebView2 seulement.
-  const client = spawn(programme, args, { stdio: 'ignore', env: { ...environnement, OXX_ACCESS_TOKEN: jeton,
+  const client = spawn(programme, args, { stdio: 'ignore', env: { ...environnement, ...secrets,
     ...(epingler && { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--ignore-certificate-errors-spki-list=' + empreinte }) } });
   const ferme = once(client, 'close');
   const pwsh = join(process.env.WINDIR, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -152,7 +167,38 @@ try {
   await eprouver(['--access-origine', origine], once(oxx, 'tlsClientError'), false);
   assert.equal(requetesOxx, avantTLSInconnu, 'Aucune requête HTTP ne doit atteindre le serveur TLS non approuvé.');
   assert.equal(requetesHorsOrigine, 0);
-  const bilan = { tlsLoopbackEpingle: true, tlsNonApprouveSansRequeteHttp: true, requetesAccess: 2 * positives.size, sansOptionSansJeton: 1,
+
+  // Mode agent : jeton de service exclusif, mêmes garanties d’origine, de substitution et de déconnexion.
+  const service = { OXX_ACCESS_CLIENT_ID: serviceId, OXX_ACCESS_CLIENT_SECRET: serviceSecret };
+  modeService = true;
+  positives.clear();
+  preuve = Promise.withResolvers();
+  cheminLogout = logoutCanonique;
+  retourPrevu = '/apres-logout';
+  await eprouver(['--access-service-origine', origine], preuve.promise, true, service);
+  assert.deepEqual([...positives.keys()], [...attendues]);
+  assert.ok([...positives.values()].every((nombre) => nombre === 1));
+  assert.deepEqual([logoutSansJeton, retourSansJeton], [2, 2]);
+  // Refus locaux sans aucune requête : mélange humain/service, secret manquant, format invalide, origine HTTP.
+  const refus = [
+    [['--access-service-origine', origine], { ...service, OXX_ACCESS_TOKEN: jeton }],
+    [['--access-service-origine', origine], { OXX_ACCESS_CLIENT_ID: serviceId }],
+    [['--access-service-origine', origine], { ...service, OXX_ACCESS_CLIENT_SECRET: serviceSecret + '!' }],
+    [['--access-service-origine', origine.replace('https:', 'http:')], service],
+    [['--access-origine', origine], { ...service, OXX_ACCESS_TOKEN: jeton }],
+  ];
+  for (const [args, secrets] of refus) {
+    const avant = requetesOxx;
+    await eprouver(args, attendre(2500), true, secrets);
+    assert.equal(requetesOxx, avant, 'Requête émise malgré un refus local : ' + args[0]);
+  }
+  const avantTLSService = requetesOxx;
+  await eprouver(['--access-service-origine', origine], once(oxx, 'tlsClientError'), false, service);
+  assert.equal(requetesOxx, avantTLSService, 'Jeton de service émis sous TLS non approuvé.');
+  assert.equal(requetesHorsOrigine, 0);
+  modeService = false;
+
+  const bilan = { service: { requetes: positives.size, refusLocaux: refus.length, tlsNonApprouveSansRequeteHttp: true }, tlsLoopbackEpingle: true, tlsNonApprouveSansRequeteHttp: true, requetesAccess: 2 * positives.size, sansOptionSansJeton: 1,
     substitutionsDuContenuBloquees: 2, requetesHorsOrigine, logoutSansJeton, retourSansJeton,
     logoutAlternatifSansJeton, retourAlternatifSansJeton, cookies: 0,
     secondes: (performance.now() - debut) / 1000 };

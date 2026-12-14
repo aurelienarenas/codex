@@ -172,7 +172,8 @@ process.once('beforeExit', () => {
             $lancement.Environment['OXX_ETAT_LABO'] = Join-Path $dossier 'etat'
             $lancement.Environment['OXX_PROJET_SERVICE'] = [string]$parametres.projet
             $lancement.Environment['COREX_PROD_API_KEY'] = [string]$cleMoteur
-            foreach ($cleAcces in @('OXX_ACCESS_EMAIL','OXX_ACCESS_COMPTES','OXX_ACCESS_ISSUER','OXX_ACCESS_AUDIENCE')) {
+            foreach ($cleAcces in @('OXX_ACCESS_EMAIL','OXX_ACCESS_COMPTES','OXX_ACCESS_ISSUER','OXX_ACCESS_AUDIENCE',
+                    'OXX_ACCESS_SERVICES')) {
                 $lancement.Environment.Remove($cleAcces) | Out-Null
             }
             # accessComptes : association explicite adresse/identifiant/projets, exclusive de l'ancien accessEmail.
@@ -207,11 +208,26 @@ process.once('beforeExit', () => {
                 $lancement.Environment['OXX_ACCESS_ISSUER'] = [string]$parametres.accessIssuer
                 $lancement.Environment['OXX_ACCESS_AUDIENCE'] = [string]$parametres.accessAudience
             }
+            # accessServices (opt-in) : chemin absolu d'un fichier privé {version:1,services:[...]} portant Client IDs
+            # publics, identifiants, projets et révocation, jamais de Client Secret. Seul le chemin est transmis ; le
+            # fichier est lu et validé par le backend avant l'app-server. Aucun message ne cite le chemin.
+            if ($proprietesAcces -contains 'accessServices') {
+                $cheminServices = $parametres.accessServices
+                if (!$lancement.Environment.ContainsKey('OXX_ACCESS_ISSUER') -or $cheminServices -isnot [string] -or
+                    ![IO.Path]::IsPathFullyQualified($cheminServices) -or
+                    !$cheminServices.EndsWith('.json', [StringComparison]::OrdinalIgnoreCase) -or
+                    !(Test-Path -LiteralPath $cheminServices -PathType Leaf)) {
+                    throw "accessServices exige accessComptes ou accessEmail et le chemin absolu d'un fichier .json existant."
+                }
+                $lancement.Environment['OXX_ACCESS_SERVICES'] = $cheminServices
+            }
         } else {
             $lancement.Environment['OXX_ORIGINE_HTTPS'] = [string]$parametres.origine
             $arguments = @((Join-Path $depot 'deploiement/passerelle.mjs'),'--port',"$Port")
             # La passerelle vérifie l'assertion sans connaître les comptes : aucune adresse ne lui est transmise.
-            foreach ($cleAcces in @('OXX_ACCESS_EMAIL','OXX_ACCESS_COMPTES')) { $lancement.Environment.Remove($cleAcces) | Out-Null }
+            foreach ($cleAcces in @('OXX_ACCESS_EMAIL','OXX_ACCESS_COMPTES','OXX_ACCESS_SERVICES')) {
+                $lancement.Environment.Remove($cleAcces) | Out-Null
+            }
             $lancement.Environment['OXX_ACCESS_ISSUER'] = [string]$parametres.accessIssuer
             $lancement.Environment['OXX_ACCESS_AUDIENCE'] = [string]$parametres.accessAudience
         }

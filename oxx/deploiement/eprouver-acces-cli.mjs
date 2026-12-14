@@ -16,12 +16,17 @@ import { chargerRessourcesWeb } from '../server/ressources-web.mjs';
 
 const [artefacts, openssl, ...extra] = process.argv.slice(2);
 const optionsExtra = new Map();
-for (let i = 0; i < extra.length; i += 2) {
-  assert.ok(['--web-cli', '--windows-exe'].includes(extra[i]) && !optionsExtra.has(extra[i]) && isAbsolute(extra[i + 1] ?? ''),
+const extraAvecChemin = [];
+for (let i = 0; i < extra.length; i++) {
+  // --agents : parcours jeton de service (CLI, puis navigateur automatisé si --web-cli). Sans valeur.
+  if (extra[i] === '--agents' && !optionsExtra.has('--agents')) { optionsExtra.set('--agents', true); continue; }
+  assert.ok(['--web-cli', '--windows-exe', '--captures'].includes(extra[i]) && !optionsExtra.has(extra[i]) && isAbsolute(extra[i + 1] ?? ''),
     'Option inconnue, répétée ou sans chemin absolu : ' + extra[i]);
   optionsExtra.set(extra[i], extra[i + 1]);
+  extraAvecChemin.push(extra[i], extra[++i]);
 }
-assert.ok(extra.length % 2 === 0 && [artefacts, openssl].every((chemin) => isAbsolute(chemin ?? '')) &&
+const agents = optionsExtra.has('--agents');
+assert.ok(extraAvecChemin.length % 2 === 0 && [artefacts, openssl].every((chemin) => isAbsolute(chemin ?? '')) &&
   (!optionsExtra.has('--web-cli') || /\.[cm]?js$/u.test(optionsExtra.get('--web-cli'))) &&
   (!optionsExtra.has('--windows-exe') || (process.platform === 'win32' && /\.exe$/iu.test(optionsExtra.get('--windows-exe')))),
   'Indiquer les chemins absolus du dossier d’artefacts existant et d’OpenSSL, puis éventuellement --web-cli CHEMIN_ABSOLU et --windows-exe CHEMIN_ABSOLU.');
@@ -33,6 +38,17 @@ const versParent = relative(depot, parent);
 assert.ok(isAbsolute(versParent) || versParent === '..' || versParent.startsWith('..' + sep));
 const debut = performance.now();
 const dossier = await mkdtemp(join(parent, 'oxx-access-cli-'));
+// Captures facultatives : hors dépôt, fil synthétique uniquement, chacune qualifiée dans captures.json.
+let dossierCaptures;
+const captures = [];
+if (optionsExtra.has('--captures')) {
+  const racineCaptures = await realpath(optionsExtra.get('--captures'));
+  const versCaptures = relative(depot, racineCaptures);
+  assert.ok(isAbsolute(versCaptures) || versCaptures === '..' || versCaptures.startsWith('..' + sep),
+    'Le dossier de captures doit rester hors dépôt.');
+  dossierCaptures = await mkdtemp(join(racineCaptures, 'oxx-captures-'));
+}
+const qualification = 'Banc local synthétique, non production ; aucun secret ni conversation réelle.';
 const cleTls = join(dossier, 'boucle.key');
 const certificat = join(dossier, 'boucle.crt');
 const configTls = join(dossier, 'boucle.cnf');
@@ -74,6 +90,14 @@ let jetonEnCours;
 const versEdge = [];
 const versPont = [];
 const erreursTls = [];
+// Jeton de service synthétique (format Cloudflare). Le bord simulé applique le mode strict : en-têtes sur
+// chaque requête, aucun cookie. Sur aa2f6d6 la passerelle ne connaît que les identités e-mail : le bord
+// relaie donc un JWT e-mail du compte autorisé. Le JWT common_name relève du lot serveur.
+const serviceId = createHash('sha256').update('agent-id-' + process.pid + debut).digest('hex').slice(0, 32) + '.access';
+const serviceSecret = createHash('sha256').update('agent-secret-' + process.pid + debut).digest('hex');
+let modeService = false;
+let jwtService;
+const secretsService = [serviceId, serviceSecret];
 
 // Banc Web (facultatif) : deux comptes synthétiques et un troisième JWT valide mais absent de la liste.
 const emailB = 'autre-compte@example.invalid';
@@ -96,7 +120,15 @@ const edge = createServer(tls, async (entree, sortie) => {
     assert.ok(entree.headers.host === new URL(origineHttps).host);
     let jwt;
     let headers;
-    if (modeWeb) {
+    if (modeService) {
+      const { 'cf-access-client-id': id, 'cf-access-client-secret': secretRecu, ...reste } = entree.headers;
+      for (const nom of ['authorization', 'proxy-authorization', 'cookie', 'cf-access-token', 'cf-access-jwt-assertion']) {
+        assert.ok(!Object.hasOwn(reste, nom), 'En-tête inattendu en mode service : ' + nom);
+      }
+      assert.ok(id === serviceId && secretRecu === serviceSecret, 'Jeton de service absent ou différent sur une requête.');
+      jwt = jwtService;
+      headers = reste;
+    } else if (modeWeb) {
       // Cookie signé CF_Authorization simulé : accepté ici, supprimé avant relais, jamais renvoyé.
       const { cookie, ...reste } = entree.headers;
       for (const nom of ['authorization', 'proxy-authorization', 'cf-access-token', 'cf-access-jwt-assertion']) {
@@ -109,6 +141,8 @@ const edge = createServer(tls, async (entree, sortie) => {
       headers = reste;
     } else {
       aucunIdentifiantOxx(entree.headers);
+      assert.ok(!Object.hasOwn(entree.headers, 'cf-access-client-id') && !Object.hasOwn(entree.headers, 'cf-access-client-secret'),
+        'Jeton de service mêlé au jeton humain.');
       ({ 'cf-access-token': jwt, ...headers } = entree.headers);
       assert.ok(jwt === jetonEnCours, 'Le bord TLS doit recevoir uniquement le JWT Access prévu.');
       assert.ok(!Object.hasOwn(headers, 'cf-access-jwt-assertion'));
@@ -166,6 +200,40 @@ async function lancerCli(args, jeton, entree = '', ajouterCertificat = true) {
   } finally { clearTimeout(alarme); }
 }
 
+// CLI en mode agent : seules les deux variables de service sont transmises, jamais OXX_ACCESS_TOKEN.
+async function lancerCliService(args, entree = '', origineService = origineHttps) {
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([nom]) => /^(path|systemroot|windir|comspec|pathext|temp|tmp)$/iu.test(nom)));
+  Object.assign(env, { OXX_ACCESS_CLIENT_ID: serviceId, OXX_ACCESS_CLIENT_SECRET: serviceSecret, NODE_EXTRA_CA_CERTS: certificat });
+  const script = fileURLToPath(new URL('../cli/oxx.mjs', import.meta.url));
+  const enfant = spawn(process.execPath, [script, ...args, '--url', origineHttps, '--access-service-origine', origineService,
+    '--delai-ms', '3000'], { cwd: dossier, env, windowsHide: true });
+  const fin = once(enfant, 'close');
+  const alarme = setTimeout(() => enfant.kill(), 8000);
+  let stdout = '';
+  let stderr = '';
+  enfant.stdout.setEncoding('utf8').on('data', (data) => { stdout += data; });
+  enfant.stderr.setEncoding('utf8').on('data', (data) => { stderr += data; });
+  enfant.stdin.on('error', () => {});
+  enfant.stdin.end(entree);
+  try {
+    const [code, signal] = await fin;
+    assert.equal(signal, null);
+    for (const secret of secretsService) {
+      assert.ok(!stdout.includes(secret) && !stderr.includes(secret), 'Un jeton de service figure dans une sortie de la CLI.');
+    }
+    assert.ifError(erreurRelais);
+    return { code, stderr, stdout, lignes: stdout.trim().split('\n').filter(Boolean).map((ligne) => JSON.parse(ligne)) };
+  } finally { clearTimeout(alarme); }
+}
+
+async function ecrireCapture(nom, contenu, nature) {
+  const tout = [...secretsService, valide, expire, autreAudience, ...jetonsWeb];
+  if (typeof contenu === 'string') assert.ok(tout.every((s) => !contenu.includes(s)), 'Secret présent dans une capture.');
+  await writeFile(join(dossierCaptures, nom), contenu, { flag: 'wx' });
+  captures.push({ fichier: nom, nature, qualification });
+}
+
 try {
   origineHttps = 'https://127.0.0.1:' + await ecouter(edge);
   const chargerCles = async (url) => {
@@ -197,8 +265,11 @@ try {
     appelerAmont(options, recevoir) {
       assert.deepEqual([options.hostname, options.port, options.agent], ['127.0.0.1', 8507, false]);
       aucunIdentifiantOxx(options.headers);
-      assert.ok(modeWeb ? jetonsWeb.has(options.headers['cf-access-jwt-assertion'])
-        : options.headers['cf-access-jwt-assertion'] === valide);
+      assert.ok(modeService ? options.headers['cf-access-jwt-assertion'] === jwtService
+        : modeWeb ? jetonsWeb.has(options.headers['cf-access-jwt-assertion'])
+          : options.headers['cf-access-jwt-assertion'] === valide);
+      assert.ok(!Object.hasOwn(options.headers, 'cf-access-client-id') && !Object.hasOwn(options.headers, 'cf-access-client-secret'),
+        'Le jeton de service doit s’arrêter au bord.');
       assert.ok(!Object.hasOwn(options.headers, 'cookie'), 'Le cookie doit être supprimé avant le relais.');
       assert.ok(!Object.hasOwn(options.headers, 'cf-access-token'));
       versPont.push({ route: options.method + ' ' + options.path });
@@ -248,6 +319,47 @@ try {
   const bilan = { commandesCliSession: commandes.length, requetesTls: versEdge.length, requetesPont: versPont.length,
     lecturesMemeFil: 2, refusJwt: 2, tlsNonApprouveSansRequeteHttp: true, bearerOuCookie: 0, tours,
     lecturesLocalesJwk: appelsCles, secondes: (performance.now() - debut) / 1000 };
+
+  if (dossierCaptures) {
+    await ecrireCapture('cli-humain.txt', '# ' + qualification + '\n# Sortie CLI après connexion Access humaine, fil synthétique.\n' +
+      session.lignes.map((ligne) => JSON.stringify(ligne)).join('\n') + '\n', 'sortie texte CLI (pas une image)');
+  }
+
+  if (agents) {
+    modeService = true;
+    jwtService = valide;
+    const debutEdgeAgent = versEdge.length;
+    const debutPontAgent = versPont.length;
+    const commandesAgent = [['connexion'], ['sessions'], cible, ['renouveler'], cible, ['deconnexion'], ['sessions'], ['renouveler']];
+    const agent = await lancerCliService(['session'], commandesAgent.map((c) => JSON.stringify(c)).join('\n'));
+    assert.equal(agent.stderr, '');
+    const [cx, cat, lu1, ren, lu2, dec, apresDec, renApresDec] = agent.lignes;
+    assert.deepEqual([cx, ren, dec], [{ verdict: 'connexion' }, { verdict: 'renouveler' }, { verdict: 'deconnexion', portee: 'locale' }]);
+    assert.deepEqual(cat.sessions.map(({ projet, session }) => ({ projet, session })), [{ projet: fil.projet, session: fil.session }]);
+    assert.deepEqual(lu1.elements.map((element) => element.texte), [texte]);
+    assert.deepEqual(lu2, lu1);
+    assert.ok(apresDec.code && renApresDec.code, 'Requête possible après déconnexion du jeton de service.');
+    const routesAgent = versEdge.slice(debutEdgeAgent);
+    assert.deepEqual(routesAgent.map(({ route, statut }) => [route, statut]),
+      ['GET /configuration', 'POST /auth/renouveler', 'GET /sessions', journal, 'POST /auth/renouveler', journal]
+        .map((route) => [route, 200]));
+    assert.equal(versPont.length - debutPontAgent, routesAgent.length);
+    // Origine divergente et HTTP : refus local, aucune requête au bord.
+    const avantRefus = versEdge.length;
+    for (const autreOrigine of ['https://127.0.0.2:1', origineHttps.replace('https:', 'http:')]) {
+      const refus = await lancerCliService(['sessions'], '', autreOrigine);
+      assert.equal(refus.code, 2);
+      assert.match(refus.stderr, /origine HTTPS exacte/u);
+    }
+    assert.equal(versEdge.length, avantRefus);
+    modeService = false;
+    bilan.agentCli = { requetesAvecJetonService: routesAgent.length, cookiesAccess: 0, bloqueApresDeconnexion: true,
+      identiteRelayee: 'email synthétique (raccordement common_name en attente du lot serveur)' };
+    if (dossierCaptures) {
+      await ecrireCapture('cli-agent.txt', '# ' + qualification + '\n# Sortie CLI agent (jeton de service), fil synthétique.\n' +
+        agent.stdout, 'sortie texte CLI agent (pas une image)');
+    }
+  }
 
   if (windowsExe) {
     const chronoWindows = performance.now();
@@ -314,6 +426,37 @@ throw 'Texte exact du fil absent de la fenêtre.'
         ferme.then(() => { throw new Error('Le client Windows s’est arrêté avant la preuve.'); })]);
       vueUia = JSON.parse(sortieClient);
       await new Promise((resolve) => setTimeout(resolve, 500));
+      if (dossierCaptures) {
+        // Capture de la seule fenêtre OXX (PrintWindow), jamais de l’écran : aucune autre fenêtre ne peut y figurer.
+        // Bureau verrouillé ou image uniforme : blocage exact rapporté, aucune image simulée.
+        const cheminPng = join(dossierCaptures, 'windows-humain.png');
+        const scriptCapture = `
+$ErrorActionPreference = 'Stop'
+if (Get-Process -Name LogonUI -ErrorAction SilentlyContinue) { 'BLOCAGE:bureau verrouillé (LogonUI actif)'; exit 0 }
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class Pw{[DllImport("user32.dll")]public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint f);[DllImport("user32.dll")]public static extern bool GetWindowRect(IntPtr h,out R r);public struct R{public int L,T,Ri,B;}}'
+$h = [IntPtr]${Number(vueUia.handle)}
+$r = New-Object Pw+R
+if (-not [Pw]::GetWindowRect($h, [ref]$r)) { 'BLOCAGE:GetWindowRect a échoué'; exit 0 }
+$l = $r.Ri - $r.L; $t = $r.B - $r.T
+if ($l -le 0 -or $t -le 0) { 'BLOCAGE:fenêtre sans surface visible'; exit 0 }
+$b = New-Object System.Drawing.Bitmap $l, $t
+$g = [System.Drawing.Graphics]::FromImage($b)
+$dc = $g.GetHdc(); $ok = [Pw]::PrintWindow($h, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
+if (-not $ok) { 'BLOCAGE:PrintWindow a échoué'; exit 0 }
+$couleurs = @{}; for ($x = 0; $x -lt $l; $x += [Math]::Max(1, [int]($l / 24))) { for ($y = 0; $y -lt $t; $y += [Math]::Max(1, [int]($t / 24))) { $couleurs[$b.GetPixel($x, $y).ToArgb()] = 1 } }
+if ($couleurs.Count -lt 3) { 'BLOCAGE:image uniforme, rendu WebView2 non capturé'; exit 0 }
+$b.Save(${litteral(cheminPng)}, [System.Drawing.Imaging.ImageFormat]::Png); 'OK'
+`;
+        let resultatCapture;
+        try {
+          resultatCapture = execFileSync(pwsh, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+            Buffer.from(scriptCapture, 'utf16le').toString('base64')], { windowsHide: true, timeout: 15000, env: envPs, encoding: 'utf8' }).trim();
+        } catch { resultatCapture = 'BLOCAGE:script de capture interrompu'; }
+        if (resultatCapture === 'OK') captures.push({ fichier: 'windows-humain.png', nature: 'image PrintWindow de la fenêtre OXX',
+          contenu: 'fil synthétique ' + fil.session, qualification });
+        else captures.push({ fichier: null, nature: 'capture Windows', blocage: resultatCapture.replace(/^BLOCAGE:/u, ''), qualification });
+      }
     } finally {
       if (client.exitCode === null && client.signalCode === null && client.pid) {
         const limite = setTimeout(() => client.kill(), 6000);
@@ -374,7 +517,9 @@ throw 'Texte exact du fil absent de la fenêtre.'
         for (const jeton of jetonsWeb) {
           assert.ok(!sortieStd.includes(jeton) && !sortieErr.includes(jeton), 'Un secret figure dans une sortie Playwright.');
         }
-        return { code, signal, stdout: sortieStd, stderr: sortieErr };
+        // Playwright peut rappeler le code exécuté : les valeurs de service synthétiques sont masquées avant tout message.
+        const masquer = (texteSortie) => secretsService.reduce((acc, s) => acc.replaceAll(s, '[secret masqué]'), texteSortie);
+        return { code, signal, stdout: masquer(sortieStd), stderr: masquer(sortieErr) };
       } finally { clearTimeout(alarme); }
     };
 
@@ -423,6 +568,7 @@ throw 'Texte exact du fil absent de la fenêtre.'
       await page.setViewportSize({ width: 320, height: 640 });
       await page.reload({ waitUntil: 'domcontentloaded' });
       const etroit = await attendre();
+      ${c.capture ? `await page.screenshot({ path: ${JSON.stringify(c.capture)} });` : ''}
       const autre = await page.evaluate(async ([url, extrait]) => {
         const reponse = await fetch(url, { cache: 'no-store', redirect: 'error' });
         const corps = await reponse.text();
@@ -446,7 +592,7 @@ throw 'Texte exact du fil absent de la fenêtre.'
       const cheminEtat = join(dossier, 'etat-' + nom + '.json');
       const cheminConfig = join(dossier, 'playwright-' + nom + '.json');
       const cheminScript = join(dossier, 'preuve-' + nom + '.js');
-      await writeFile(cheminEtat, JSON.stringify({ cookies: [{ name: 'CF_Authorization', value: jeton,
+      await writeFile(cheminEtat, JSON.stringify({ cookies: jeton === null ? [] : [{ name: 'CF_Authorization', value: jeton,
         domain: '127.0.0.1', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' }], origins: [] }),
       { flag: 'wx' });
       // ignoreHTTPSErrors ne vaut que pour ce contexte neuf ; le filtre loopback est posé avant toute navigation.
@@ -493,8 +639,12 @@ throw 'Texte exact du fil absent de la fenêtre.'
       assert.deepEqual(resultat.cookies, ['CF_Authorization']);
     };
 
-    const compteA = await executerContexte('a', jwtA, scriptAutorise({ autre: { projet: filB.projet, session: filB.session }, texteAutre: texteB }));
+    const captureWeb = dossierCaptures && join(dossierCaptures, 'web-humain-a.png');
+    const compteA = await executerContexte('a', jwtA, scriptAutorise({ autre: { projet: filB.projet, session: filB.session },
+      texteAutre: texteB, capture: captureWeb }));
     verifierAutorise(compteA, fil, texte, texteB);
+    if (captureWeb) captures.push({ fichier: 'web-humain-a.png', nature: 'image Playwright, compte A seul',
+      contenu: 'fil synthétique ' + fil.session, qualification });
     const compteB = await executerContexte('b', jwtB, scriptAutorise({ autre: { projet: fil.projet, session: fil.session }, texteAutre: texte }));
     verifierAutorise(compteB, filB, texteB, texte);
     const compteC = await executerContexte('c', jwtC, scriptRefuse);
@@ -509,10 +659,50 @@ throw 'Texte exact du fil absent de la fenêtre.'
       !final.corps.includes(fil.projet) && !final.corps.includes(filB.projet));
     assert.deepEqual(compteC.cookies, ['CF_Authorization']);
 
+    let agentWeb;
+    if (agents) {
+      // Navigateur automatisé : aucun cookie, en-têtes de service ajoutés au contexte réseau pour l’origine
+      // HTTPS exacte seulement ; toute autre origine est abandonnée. Le JS de l’application ne les voit jamais.
+      modeWeb = false;
+      modeService = true;
+      jwtService = jwtA;
+      const captureAgent = dossierCaptures && join(dossierCaptures, 'web-agent.png');
+      const scriptAgent = `async (page) => {${scriptCommun}
+        await page.route('**/*', (route) => {
+          let url;
+          try { url = new URL(route.request().url()); } catch { return route.abort(); }
+          if (url.origin !== origine || url.protocol !== 'https:') return route.abort();
+          return route.continue({ headers: { ...route.request().headers(),
+            'cf-access-client-id': ${JSON.stringify(serviceId)}, 'cf-access-client-secret': ${JSON.stringify(serviceSecret)} } });
+        });
+        await page.goto(origine + '/', { waitUntil: 'domcontentloaded' });
+        await page.waitForFunction(() => document.querySelector('#connexion')?.dataset.state === 'online' &&
+          document.querySelectorAll('#entries .entry-text').length > 0, null, { timeout: 20000 });
+        const vue = await etat();
+        ${captureAgent ? `await page.screenshot({ path: ${JSON.stringify(captureAgent)} });` : ''}
+        const visibleParJs = await page.evaluate(() => document.documentElement.outerHTML + document.cookie +
+          JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }) + location.href);
+        const cookies = (await page.context().cookies()).map((cookie) => cookie.name);
+        return { vue, cookies, demandes, lectures, fuiteJs: [${JSON.stringify(serviceId)}, ${JSON.stringify(serviceSecret)}]
+          .some((s) => visibleParJs.includes(s)) };
+      }`;
+      agentWeb = await executerContexte('agent', null, scriptAgent);
+      assert.deepEqual(agentWeb.vue.textes, [texte]);
+      assert.equal(agentWeb.vue.panneauConnexion, false);
+      assert.equal(agentWeb.vue.stockage, 0);
+      assert.deepEqual(agentWeb.cookies, [], 'Access strict ne doit poser aucun cookie.');
+      assert.equal(agentWeb.fuiteJs, false, 'Jeton de service visible du JS, du DOM, du stockage ou de l’URL.');
+      assert.ok(agentWeb.lectures.every(({ projet, session }) => projet === fil.projet && session === fil.session));
+      modeService = false;
+      modeWeb = true;
+      if (captureAgent) captures.push({ fichier: 'web-agent.png', nature: 'image Playwright, navigateur agent',
+        contenu: 'fil synthétique ' + fil.session, qualification });
+    }
+
     assert.ifError(erreurRelais);
     const routesWeb = versEdge.slice(debutWeb);
     const interdites = (routes) => routes.filter((route) => /\/auth\/connexion|\/tour(\/|\?|$)/u.test(route)).length;
-    const interditesNavigateur = [compteA, compteB, compteC].reduce((total, resultat) => total + interdites(resultat.demandes ?? []), 0);
+    const interditesNavigateur = [compteA, compteB, compteC, agentWeb].filter(Boolean).reduce((total, resultat) => total + interdites(resultat.demandes ?? []), 0);
     assert.equal(interdites(routesWeb.map(({ route }) => route)), 0);
     assert.equal(interditesNavigateur, 0);
     assert.equal(tours, 0);
@@ -523,6 +713,12 @@ throw 'Texte exact du fil absent de la fenêtre.'
       comptesLus: 2, relectures320: 2, refusAutreCompte: 2, troisiemeCompteSansFil: true, authConnexionEtTour: 0,
       cookieApplicatifOuBearer: 0, secondes: (performance.now() - chronoWeb) / 1000 },
       secondes: (performance.now() - debut) / 1000 });
+  }
+  if (dossierCaptures) {
+    if (!windowsExe) captures.push({ fichier: null, nature: 'capture Windows', blocage: 'non demandée (--windows-exe absent)', qualification });
+    if (!webCli) captures.push({ fichier: null, nature: 'capture Web', blocage: 'non demandée (--web-cli absent)', qualification });
+    await writeFile(join(dossierCaptures, 'captures.json'), JSON.stringify({ qualification, captures }, null, 2) + '\n', { flag: 'wx' });
+    bilan.captures = captures.map(({ fichier, blocage }) => fichier ?? 'bloquée : ' + blocage);
   }
   await writeFile(join(dossier, 'bilan-acces-cli.json'), JSON.stringify(bilan) + '\n', { flag: 'wx' });
   console.log(JSON.stringify(bilan));

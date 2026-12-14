@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as createTcp } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +27,8 @@ const demarrage = ['demarrer', ...contexte, '--texte', '  Texte du tour  ', '--c
 
 async function lancer(url, args, variables = {}, entree, prechargement) {
   const env = { ...process.env };
-  for (const nom of ['OXX_URL', 'OXX_TOKEN', 'OXX_IDENTIFIANT', 'OXX_SECRET', 'OXX_RENOUVELLEMENT', 'OXX_ACCESS_TOKEN', 'NODE_DEBUG']) {
+  for (const nom of ['OXX_URL', 'OXX_TOKEN', 'OXX_IDENTIFIANT', 'OXX_SECRET', 'OXX_RENOUVELLEMENT', 'OXX_ACCESS_TOKEN', 'NODE_DEBUG',
+    'OXX_ACCESS_CLIENT_ID', 'OXX_ACCESS_CLIENT_SECRET', 'OXX_ACCESS_SERVICE_FICHIER']) {
     delete env[nom];
   }
   try {
@@ -119,6 +124,112 @@ test('interopère avec le pont pour sessions, reprise du journal et formulaires 
     ['confirmer', { projet, session, epoque, tour }, { id: 0, result: { answers: { decision: { answers: ['Non'] } } } }],
     ['confirmer', { projet, session, epoque, tour }, { id: '0', result: { answers: { decision: { answers: ['Non'] } } } }],
   ]);
+});
+
+// Valeurs synthétiques au format Cloudflare, jamais réelles.
+const serviceId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90.access';
+const serviceSecret = 'f'.repeat(24) + '0123456789abcdef0123456789abcdef0123456789';
+const service = { OXX_ACCESS_CLIENT_ID: serviceId, OXX_ACCESS_CLIENT_SECRET: serviceSecret };
+
+function sansFuiteService(sortie) {
+  for (const valeur of [serviceId, serviceSecret]) {
+    assert.ok(!sortie.stdout.includes(valeur) && !sortie.stderr.includes(valeur), 'Fuite du jeton de service.');
+  }
+}
+
+test('le jeton de service est refusé localement sans requête : secret, format, origine, HTTP, exclusivité', async (t) => {
+  let acces = 0;
+  const url = await ecouter(t, (_, res) => { acces++; res.writeHead(500).end(); });
+  const https = 'https://127.0.0.1:1';
+  const autre = 'https://127.0.0.1:2';
+  const dossier = await mkdtemp(join(tmpdir(), 'oxx-service-'));
+  t.after(() => rm(dossier, { recursive: true, force: true }));
+  const fichierValide = join(dossier, 'valide.json');
+  const fichierEnorme = join(dossier, 'enorme.json');
+  const fichierChamps = join(dossier, 'champs.json');
+  await writeFile(fichierValide, JSON.stringify({ clientId: serviceId, clientSecret: serviceSecret }));
+  await writeFile(fichierEnorme, JSON.stringify({ clientId: serviceId, clientSecret: 'a'.repeat(5000) }));
+  await writeFile(fichierChamps, JSON.stringify({ clientId: serviceId, clientSecret: serviceSecret, extra: 'x' }));
+  const cas = [
+    [https, ['sessions', '--access-service-origine', https], {}, /jeton de service valide/u],
+    [https, ['sessions', '--access-service-origine', https], { OXX_ACCESS_CLIENT_ID: serviceId }, /jeton de service valide/u],
+    [https, ['sessions', '--access-service-origine', https], { ...service, OXX_ACCESS_CLIENT_ID: 'court.access' }, /jeton de service valide/u],
+    [https, ['sessions', '--access-service-origine', https], { ...service, OXX_ACCESS_CLIENT_SECRET: serviceSecret + '!' }, /jeton de service valide/u],
+    [https, ['sessions', '--access-service-origine', https], { ...service, OXX_ACCESS_CLIENT_SECRET: 'a'.repeat(257) }, /jeton de service valide/u],
+    [https, ['sessions', '--access-service-origine', autre], service, /origine HTTPS exacte/u],
+    [url, ['sessions', '--access-service-origine', url], service, /origine HTTPS exacte/u],
+    [https, ['sessions', '--access-service-origine', 'http://127.0.0.1:1'], service, /origine HTTPS exacte/u],
+    [https, ['sessions', '--access-service-origine', https, '--access-origine', https], service, /exclusif/u],
+    [https, ['sessions', '--access-service-origine', https], { ...service, OXX_ACCESS_TOKEN: 'a.b.c' }, /exclusif/u],
+    [https, ['sessions', '--access-service-origine', https], { ...service, OXX_TOKEN: jeton }, /exclusif/u],
+    [https, ['sessions'], service, /sans --access-service-origine/u],
+    [https, ['sessions', '--access-origine', https], { ...service, OXX_ACCESS_TOKEN: 'a.b.c' }, /sans --access-service-origine/u],
+    [https, ['sessions', '--access-service-origine', https], { ...service, OXX_ACCESS_SERVICE_FICHIER: fichierValide }, /pas les deux/u],
+    [https, ['sessions', '--access-service-origine', https], { OXX_ACCESS_SERVICE_FICHIER: fichierEnorme }, /Fichier de jeton de service invalide/u],
+    [https, ['sessions', '--access-service-origine', https], { OXX_ACCESS_SERVICE_FICHIER: fichierChamps }, /Fichier de jeton de service invalide/u],
+    [https, ['sessions', '--access-service-origine', https], { OXX_ACCESS_SERVICE_FICHIER: join(dossier, 'absent') }, /Lecture du fichier/u],
+    [url, ['sessions', '--demo', '--access-service-origine', url], service, /exclusif|démonstration/u],
+  ];
+  for (const [cible, args, variables, motif] of cas) {
+    const sortie = await lancer(cible, args, variables);
+    assert.equal(sortie.code, 2, sortie.stderr);
+    assert.match(sortie.stderr, motif);
+    sansFuiteService(sortie);
+  }
+  assert.equal(acces, 0);
+});
+
+test('le jeton de service ne part pas si TLS est refusé', async (t) => {
+  const recu = [];
+  const tcp = createTcp((socket) => { socket.on('data', (donnees) => { recu.push(donnees); socket.destroy(); }); });
+  tcp.listen(0, '127.0.0.1');
+  await once(tcp, 'listening');
+  t.after(() => tcp.close());
+  const origineTls = 'https://127.0.0.1:' + tcp.address().port;
+  const sortie = await lancer(origineTls, ['sessions', '--access-service-origine', origineTls], service);
+  assert.equal(sortie.code, 1);
+  sansFuiteService(sortie);
+  const brut = Buffer.concat(recu).toString('latin1');
+  assert.ok(recu.length >= 1 && !brut.includes(serviceSecret) && !brut.includes(serviceId) && !brut.includes('CF-Access'));
+});
+
+test('les deux en-têtes de service partent sur chaque requête, renouvellement compris, puis plus rien après déconnexion', async (t) => {
+  const vues = [];
+  const url = await ecouter(t, (req, res) => {
+    vues.push({ route: req.method + ' ' + req.url, id: req.headers['cf-access-client-id'],
+      secret: req.headers['cf-access-client-secret'], humain: req.headers['cf-access-token'],
+      cookie: req.headers.cookie, autorisation: req.headers.authorization });
+    const corps = req.url === '/configuration' ? { accesCloudflare: true }
+      : req.url === '/auth/renouveler' ? { identifiant: 'agent-synthetique-cli' }
+        : req.url === '/sessions' ? { sessions: [{ projet, session }] } : undefined;
+    if (!corps) { res.writeHead(404, { 'content-type': 'application/json' }).end('{}'); return; }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(corps));
+  });
+  const port = new URL(url).port;
+  const origineTls = 'https://127.0.0.1:' + port;
+  // Préchargement de test : la pile https de la CLI est détournée vers la fixture HTTP de boucle locale.
+  const prechargement = 'data:text/javascript,' + encodeURIComponent(`
+    import http from 'node:http'; import https from 'node:https'; import { syncBuiltinESMExports } from 'node:module';
+    https.request = (cible, options, rappel) => {
+      const u = new URL(cible); if (u.origin !== ${JSON.stringify(origineTls)}) throw new Error('origine');
+      u.protocol = 'http:'; const { rejectUnauthorized, ...reste } = options; return http.request(u, reste, rappel);
+    };
+    syncBuiltinESMExports();`);
+  const lignes = [['connexion'], ['sessions'], ['renouveler'], ['sessions'], ['deconnexion'], ['sessions'], ['renouveler']];
+  const execution = lancer(origineTls, ['session', '--access-service-origine', origineTls], service,
+    lignes.map((ligne) => JSON.stringify(ligne)).join('\n') + '\n', prechargement);
+  const sortie = await execution;
+  sansFuiteService(sortie);
+  const resultats = sortie.stdout.trim().split('\n').map((ligne) => JSON.parse(ligne));
+  assert.deepEqual(resultats.slice(0, 5).map((r) => r.verdict ?? r.sessions?.length),
+    ['connexion', 1, 'renouveler', 1, 'deconnexion']);
+  assert.ok(resultats.slice(5).every((r) => r.code === 1 || r.code === 2));
+  assert.deepEqual(vues.map(({ route }) => route), ['GET /configuration', 'POST /auth/renouveler', 'GET /sessions',
+    'POST /auth/renouveler', 'GET /sessions']);
+  for (const vue of vues) {
+    assert.deepEqual([vue.id, vue.secret, vue.humain, vue.cookie, vue.autorisation],
+      [serviceId, serviceSecret, undefined, undefined, undefined]);
+  }
 });
 
 async function ecouter(t, traiter) {

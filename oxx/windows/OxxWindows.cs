@@ -52,6 +52,16 @@ namespace Oxx.Windows
             return jeton != null && jeton.Length <= 8192 && Regex.IsMatch(jeton,
                 @"\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z");
         }
+
+        public static bool ServiceIdValide(string id)
+        {
+            return id != null && id.Length <= 135 && Regex.IsMatch(id, @"\A[A-Za-z0-9]{16,128}\.access\z", RegexOptions.CultureInvariant);
+        }
+
+        public static bool ServiceSecretValide(string secret)
+        {
+            return secret != null && secret.Length <= 256 && Regex.IsMatch(secret, @"\A[A-Za-z0-9]{32,256}\z", RegexOptions.CultureInvariant);
+        }
     }
 
     internal sealed class Fenetre : Form
@@ -63,19 +73,34 @@ namespace Oxx.Windows
         private readonly WebView2 web = new WebView2();
         private readonly string profil;
         private const string EnteteAccess = "CF-Access-Token";
+        private const string EnteteServiceId = "CF-Access-Client-Id";
+        private const string EnteteServiceSecret = "CF-Access-Client-Secret";
+        public const string OptionService = "--access-service-origine";
         private Uri destination;
         private Uri origineAccess;
         private string jetonAccess;
+        private string serviceId;
+        private string serviceSecret;
         private int processusRendu;
 
-        public Fenetre(string profil, string[] arguments, string jetonInitial)
+        public Fenetre(string profil, string[] arguments, string jetonInitial, string idInitial, string secretInitial)
         {
             this.profil = profil;
-            var demandeAccess = arguments.Length != 0 && arguments[0] == "--access-origine";
-            if (demandeAccess && arguments.Length == 2 && Destination.JetonAccessValide(jetonInitial))
+            var demandeHumain = arguments.Length != 0 && arguments[0] == "--access-origine";
+            var demandeService = arguments.Length != 0 && arguments[0] == OptionService;
+            var demandeAccess = demandeHumain || demandeService;
+            if (demandeHumain && arguments.Length == 2 && Destination.JetonAccessValide(jetonInitial) &&
+                idInitial == null && secretInitial == null)
             {
                 origineAccess = Destination.LireOrigineAccess(arguments[1]);
                 if (origineAccess != null) jetonAccess = jetonInitial;
+            }
+            // Mode agent exclusif : aucun jeton humain, les deux valeurs de service valides, HTTPS exact.
+            if (demandeService && arguments.Length == 2 && jetonInitial == null &&
+                Destination.ServiceIdValide(idInitial) && Destination.ServiceSecretValide(secretInitial))
+            {
+                origineAccess = Destination.LireOrigineAccess(arguments[1]);
+                if (origineAccess != null) { serviceId = idInitial; serviceSecret = secretInitial; }
             }
             Text = "OXX";
             Font = new Font("Segoe UI", 10);
@@ -134,7 +159,9 @@ namespace Oxx.Windows
                 {
                     if (origineAccess == null)
                     {
-                        etat.Text = "Access exige une origine HTTPS explicite et un jeton utilisateur valide.";
+                        etat.Text = demandeService
+                            ? "Le jeton de service exige une origine HTTPS explicite et deux valeurs valides, sans jeton utilisateur."
+                            : "Access exige une origine HTTPS explicite et un jeton utilisateur valide.";
                         return;
                     }
                     adresse.Text = origineAccess.AbsoluteUri;
@@ -241,12 +268,21 @@ namespace Oxx.Windows
                 {
                     var requete = evenement.Request;
                     var entetes = requete.Headers;
-                    if (entetes.Contains(EnteteAccess)) entetes.RemoveHeader(EnteteAccess);
+                    foreach (var nom in new[] { EnteteAccess, EnteteServiceId, EnteteServiceSecret })
+                        if (entetes.Contains(nom)) entetes.RemoveHeader(nom);
                     if (Destination.MemeOrigine(destination, requete.Uri))
                     {
                         OublierSiDeconnexionAccess(requete.Uri);
-                        if (jetonAccess != null && Destination.MemeOrigine(origineAccess, requete.Uri))
-                            entetes.SetHeader(EnteteAccess, jetonAccess);
+                        if (Destination.MemeOrigine(origineAccess, requete.Uri) &&
+                            new Uri(requete.Uri, UriKind.Absolute).Scheme == Uri.UriSchemeHttps)
+                        {
+                            if (jetonAccess != null) entetes.SetHeader(EnteteAccess, jetonAccess);
+                            else if (serviceId != null && serviceSecret != null)
+                            {
+                                entetes.SetHeader(EnteteServiceId, serviceId);
+                                entetes.SetHeader(EnteteServiceSecret, serviceSecret);
+                            }
+                        }
                         return;
                     }
                 }
@@ -284,6 +320,8 @@ namespace Oxx.Windows
         private void OublierAccess()
         {
             jetonAccess = null;
+            serviceId = null;
+            serviceSecret = null;
             origineAccess = null;
         }
 
@@ -317,14 +355,21 @@ namespace Oxx.Windows
         private static void Main(string[] args)
         {
             const string variableAccess = "OXX_ACCESS_TOKEN";
-            var jetonAccess = args.Length == 2 && args[0] == "--access-origine"
-                ? Environment.GetEnvironmentVariable(variableAccess) : null;
-            Environment.SetEnvironmentVariable(variableAccess, null, EnvironmentVariableTarget.Process);
+            const string variableId = "OXX_ACCESS_CLIENT_ID";
+            const string variableSecret = "OXX_ACCESS_CLIENT_SECRET";
+            var modeAccess = args.Length == 2 && (args[0] == "--access-origine" || args[0] == Fenetre.OptionService);
+            // Toutes les valeurs présentes sont lues puis effacées avant toute autre opération,
+            // pour que la Fenetre refuse un mélange humain/service plutôt que de l'ignorer.
+            var jetonAccess = modeAccess ? Environment.GetEnvironmentVariable(variableAccess) : null;
+            var serviceId = modeAccess ? Environment.GetEnvironmentVariable(variableId) : null;
+            var serviceSecret = modeAccess ? Environment.GetEnvironmentVariable(variableSecret) : null;
+            foreach (var nom in new[] { variableAccess, variableId, variableSecret })
+                Environment.SetEnvironmentVariable(nom, null, EnvironmentVariableTarget.Process);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             var profil = Path.Combine(Path.GetTempPath(), "OxxWebView2-" + Guid.NewGuid().ToString("N"));
-            var fenetre = new Fenetre(profil, args, jetonAccess);
-            jetonAccess = null;
+            var fenetre = new Fenetre(profil, args, jetonAccess, serviceId, serviceSecret);
+            jetonAccess = serviceId = serviceSecret = null;
             try { Application.Run(fenetre); }
             finally
             {

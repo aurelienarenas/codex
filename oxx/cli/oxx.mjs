@@ -20,6 +20,9 @@ Usage
 Options communes
   --url ORIGINE       Origine du pont, ou variable OXX_URL
   --access-origine ORIGINE  HTTPS exact pour envoyer OXX_ACCESS_TOKEN à Cloudflare Access
+  --access-service-origine ORIGINE  Mode agent exclusif : HTTPS exact recevant CF-Access-Client-Id
+                      et CF-Access-Client-Secret, lus dans OXX_ACCESS_CLIENT_ID et
+                      OXX_ACCESS_CLIENT_SECRET ou dans le fichier JSON OXX_ACCESS_SERVICE_FICHIER
   --demo              Démonstration sur http://127.0.0.1:PORT uniquement
   --delai-ms N        Délai maximal par requête, 15000 ms par défaut
   --aide, -h          Afficher cette aide
@@ -44,9 +47,9 @@ const routes = {
   confirmer: { chemin: '/confirmation', succes: 'envoyee', options: ['projet', 'session', 'epoque', 'tour', 'id-json',
     'choix-json', 'choix-fichier'] },
 };
-const communes = ['url', 'access-origine', 'demo', 'delai-ms', 'aide'];
+const communes = ['url', 'access-origine', 'access-service-origine', 'demo', 'delai-ms', 'aide'];
 const options = Object.fromEntries([...new Set(Object.values(routes).flatMap(({ options }) => options))]
-  .concat(['url', 'access-origine', 'delai-ms']).map((nom) => [nom, { type: 'string' }]));
+  .concat(['url', 'access-origine', 'access-service-origine', 'delai-ms']).map((nom) => [nom, { type: 'string' }]));
 options.demo = { type: 'boolean' };
 options.aide = { type: 'boolean', short: 'h' };
 options.loopback = { type: 'boolean' };
@@ -102,7 +105,7 @@ function lireOptions(args, session = false) {
   if (positionals.length !== 1 || (!ouvrirSession && !Object.hasOwn(routes, commande))) {
     throw new ErreurCLI('Commande invalide. Voir --aide.');
   }
-  const permis = new Set(ouvrirSession ? ['url', 'access-origine', 'delai-ms', 'loopback']
+  const permis = new Set(ouvrirSession ? ['url', 'access-origine', 'access-service-origine', 'delai-ms', 'loopback']
     : session ? routes[commande].options : [...communes, ...routes[commande].options]);
   for (const token of tokens) {
     if (token.kind === 'option' && !permis.delete(token.name)) {
@@ -150,6 +153,59 @@ function origine(raw, demo) {
 function delaiRequete(values) {
   return values['delai-ms'] === undefined ? delaiParDefaut
     : entier(values['delai-ms'], 'delai-ms', 1, 300_000);
+}
+
+const formatServiceId = /^[A-Za-z0-9]{16,128}\.access$/u;
+const formatServiceSecret = /^[A-Za-z0-9]{32,256}$/u;
+const variablesService = ['OXX_ACCESS_CLIENT_ID', 'OXX_ACCESS_CLIENT_SECRET', 'OXX_ACCESS_SERVICE_FICHIER'];
+
+// Lit et efface au plus tôt les variables du jeton de service, avant toute validation.
+function extraireEnvService() {
+  const lues = Object.fromEntries(variablesService.map((nom) => [nom, process.env[nom]]));
+  for (const nom of variablesService) delete process.env[nom];
+  return lues;
+}
+
+async function preparerService(values, pont, env) {
+  const humain = process.env.OXX_ACCESS_TOKEN;
+  delete process.env.OXX_ACCESS_TOKEN;
+  const origineService = origine(values['access-service-origine'], false);
+  if (values.demo || values['access-origine'] !== undefined || humain !== undefined || process.env.OXX_TOKEN !== undefined ||
+      process.env.OXX_IDENTIFIANT !== undefined || process.env.OXX_SECRET !== undefined) {
+    throw new ErreurCLI('Le mode jeton de service est exclusif : retirer --demo, --access-origine, OXX_ACCESS_TOKEN, ' +
+      'OXX_TOKEN, OXX_IDENTIFIANT et OXX_SECRET.');
+  }
+  if (!origineService.startsWith('https:') || origineService !== pont) {
+    throw new ErreurCLI('L’origine du jeton de service doit être l’origine HTTPS exacte du pont.');
+  }
+  let id = env.OXX_ACCESS_CLIENT_ID;
+  let secret = env.OXX_ACCESS_CLIENT_SECRET;
+  const fichier = env.OXX_ACCESS_SERVICE_FICHIER;
+  if (fichier !== undefined) {
+    if (id !== undefined || secret !== undefined) {
+      throw new ErreurCLI('Fournir le jeton de service soit par variables, soit par fichier, pas les deux.');
+    }
+    let contenu;
+    try { contenu = await readFile(fichier, 'utf8'); }
+    catch { throw new ErreurCLI('Lecture du fichier de jeton de service impossible.'); }
+    if (contenu.length > 4096) throw new ErreurCLI('Fichier de jeton de service invalide.');
+    let lu;
+    const sansBom = contenu.charCodeAt(0) === 0xFEFF ? contenu.slice(1) : contenu;
+    try { lu = JSON.parse(sansBom); } catch { lu = undefined; }
+    if (!objet(lu) || Object.keys(lu).sort().join() !== 'clientId,clientSecret') {
+      throw new ErreurCLI('Fichier de jeton de service invalide.');
+    }
+    ({ clientId: id, clientSecret: secret } = lu);
+  }
+  if (typeof id !== 'string' || typeof secret !== 'string' || !formatServiceId.test(id) || !formatServiceSecret.test(secret)) {
+    throw new ErreurCLI('Fournir un jeton de service valide (OXX_ACCESS_CLIENT_ID et OXX_ACCESS_CLIENT_SECRET, ' +
+      'ou OXX_ACCESS_SERVICE_FICHIER).');
+  }
+  return { type: 'service', origine: origineService, id, secret };
+}
+
+function secretsAccess(access) {
+  return access ? [access.jeton, access.id, access.secret].filter(Boolean) : [];
 }
 
 function preparerAccess(values, pont) {
@@ -246,7 +302,15 @@ async function appeler({ cible, jeton, access, cloudflare, renouvellement, corps
     if (cible.protocol !== 'https:' || cible.origin !== access.origine) {
       throw new ErreurCLI('Destination refusée pour le jeton Cloudflare Access.');
     }
-    headers['CF-Access-Token'] = access.jeton;
+    if (access.type === 'service') {
+      if (!access.id || !access.secret) {
+        throw new ErreurCLI('Jeton de service retiré après déconnexion. Relancer la session.', 1);
+      }
+      headers['CF-Access-Client-Id'] = access.id;
+      headers['CF-Access-Client-Secret'] = access.secret;
+    } else {
+      headers['CF-Access-Token'] = access.jeton;
+    }
   }
   if (corps !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -256,7 +320,7 @@ async function appeler({ cible, jeton, access, cloudflare, renouvellement, corps
   if (renouvellement) headers.Cookie = nomCookie + '=' + renouvellement;
   const envoyer = cible.protocol === 'https:' ? httpsRequest : httpRequest;
   function incertain(statut) {
-    const ref = clientId && [jeton, access?.jeton].every((secret) => !secret || !clientId.includes(secret))
+    const ref = clientId && [jeton, ...secretsAccess(access)].every((secret) => !secret || !clientId.includes(secret))
       ? ` Identifiant de départ ${clientId}.` : '';
     return new ErreurCLI('État de l’action incertain. Consultez le journal avant toute nouvelle action.' + ref, 3, statut);
   }
@@ -322,7 +386,7 @@ async function appeler({ cible, jeton, access, cloudflare, renouvellement, corps
     throw incertain();
   }
   const verdict = typeof resultat.verdict === 'string' && /^[a-z_]{1,60}$/u.test(resultat.verdict) &&
-    [jeton, access?.jeton].every((secret) => !secret || !resultat.verdict.includes(secret)) ? ` (${resultat.verdict})` : '';
+    [jeton, ...secretsAccess(access)].every((secret) => !secret || !resultat.verdict.includes(secret)) ? ` (${resultat.verdict})` : '';
   throw new ErreurCLI(`Requête refusée par le pont OXX · HTTP ${statut}${verdict}.`, 1, statut);
 }
 
@@ -347,7 +411,7 @@ function lireRenouvellement(cookies = []) {
 async function tenirSession(pont, delai, access, cloudflare) {
   const { OXX_IDENTIFIANT: identifiant, OXX_SECRET: secret } = process.env;
   let renouvellementInitial = process.env.OXX_RENOUVELLEMENT;
-  const secrets = new Set([secret, renouvellementInitial, access?.jeton]);
+  const secrets = new Set([secret, renouvellementInitial, ...secretsAccess(access)]);
   let jeton;
   let renouvellement;
   let admise = false;
@@ -364,6 +428,8 @@ async function tenirSession(pont, delai, access, cloudflare) {
         if (cloudflare) {
           admise = false;
           if (action === 'deconnexion') {
+            // Mode service : les deux valeurs sont oubliées, toute requête suivante est bloquée localement.
+            if (access?.type === 'service') access.id = access.secret = undefined;
             afficher({ verdict: action, portee: 'locale' }, secrets);
           } else {
             const cible = new URL(routesAuth.renouveler, pont);
@@ -436,26 +502,34 @@ async function tenirSession(pont, delai, access, cloudflare) {
 }
 
 async function main() {
+  const envService = extraireEnvService();
   const { commande, values } = lireOptions(process.argv.slice(2));
   if (!commande) {
     console.log(aide);
     return;
+  }
+  const service = values['access-service-origine'] !== undefined;
+  if (!service && Object.values(envService).some((valeur) => valeur !== undefined)) {
+    throw new ErreurCLI('Jeton de service fourni sans --access-service-origine : aucun envoi.');
   }
   const pont = origine(values.url ?? process.env.OXX_URL, values.demo);
   const delai = delaiRequete(values);
   if (['http', 'https', 'net', 'tls'].some((section) => debuglog(section).enabled)) {
     throw new ErreurCLI('Désactiver les traces NODE_DEBUG du transport avant de lancer OXX.');
   }
-  const access = preparerAccess(values, pont);
+  const access = service ? await preparerService(values, pont, envService) : preparerAccess(values, pont);
   if (commande === 'session') {
     if (pont.startsWith('http:') && !values.loopback) {
       throw new ErreurCLI('La session authentifiée exige HTTPS. Utiliser --loopback pour un pont local en HTTP.');
     }
-    await tenirSession(pont, delai, access, await lireModeCloudflare(pont, delai, access));
+    const modeCloudflare = await lireModeCloudflare(pont, delai, access);
+    if (service && !modeCloudflare) throw new ErreurCLI('Le pont n’annonce pas Cloudflare Access : jeton de service refusé.', 1);
+    await tenirSession(pont, delai, access, modeCloudflare);
     return;
   }
   const requete = await preparer(commande, values, pont, delai);
   const cloudflare = await lireModeCloudflare(pont, delai, access);
+  if (service && !cloudflare) throw new ErreurCLI('Le pont n’annonce pas Cloudflare Access : jeton de service refusé.', 1);
   let jeton;
   if (values.demo) {
     const cible = new URL('/configuration', requete.cible);
@@ -473,7 +547,7 @@ async function main() {
     if (!jeton || !formatJeton.test(jeton)) throw new ErreurCLI('Renseigner OXX_TOKEN avant tout accès authentifié.');
   }
   const resultat = await appeler({ ...requete, jeton, access, cloudflare });
-  afficher(commande === 'sessions' ? listes(resultat) : resultat, [jeton, access?.jeton], 2);
+  afficher(commande === 'sessions' ? listes(resultat) : resultat, [jeton, ...secretsAccess(access)], 2);
 }
 
 try {

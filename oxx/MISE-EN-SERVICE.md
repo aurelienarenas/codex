@@ -36,6 +36,65 @@ Le banc `oxx/deploiement/eprouver-acces-cli.mjs` accepte `--web-cli` suivi du ch
 
 Le même banc accepte `--windows-exe` suivi du chemin absolu du client compilé. Sur trois passages, le vrai client Windows lit le même fil que la CLI et Chromium à travers la passerelle. Chaque lecture Windows reçoit un HTTP 200 sur le fil exact, avec sept requêtes TLS en 1,88 à 1,94 s et aucun envoi de tour. UI Automation confirme le texte du fil et l’absence du formulaire de connexion locale. La confiance TLS du WebView2 de copie est limitée à la clé de la fixture. La recette avec le compte réel et le portail public reste ouverte.
 
+### Identités de service Cloudflare Access (opt-in)
+
+Les agents CLI, Windows et navigateur peuvent avoir chacun une identité de service Access (Service Token). Elle est distincte des comptes humains, qui restent configurés par `accessComptes` ou `accessEmail`. Le mode est désactivé par défaut. Il s’active par la clé `accessServices` de `service.json`, qui donne le chemin absolu d’un fichier JSON privé. Le contrôleur Windows transmet seulement ce chemin au backend, par la variable `OXX_ACCESS_SERVICES`. Il retire cette variable pour la passerelle et pour tout lancement qui n’a pas choisi ce mode. Le backend lit et valide le fichier avant de lancer l’app-server, puis passe les services au pont. Il n’écrit pas le fichier. Les erreurs ne citent ni le chemin, ni les Client IDs, ni les adresses.
+
+Gabarit du fichier privé. Les valeurs sont fictives et doivent être remplacées hors du dépôt :
+
+```json
+{
+  "version": 1,
+  "services": [
+    { "canal": "cli", "clientId": "<client-id-cli>.access", "identifiant": "agent-cli", "projets": ["projets"], "revoque": false },
+    { "canal": "windows", "clientId": "<client-id-windows>.access", "identifiant": "agent-windows", "projets": ["projets"], "revoque": false },
+    { "canal": "navigateur", "clientId": "<client-id-navigateur>.access", "identifiant": "agent-navigateur", "projets": ["projets"], "revoque": false }
+  ]
+}
+```
+
+Extrait de `service.json`, en plus des clés humaines `accessComptes` ou `accessEmail`, `accessIssuer` et `accessAudience` :
+
+```json
+"accessServices": "C:\\chemin\\prive\\services-access.json"
+```
+
+Le démarrage échoue dans chacun des cas suivants :
+
+- le fichier est absent, relatif, sans extension `.json`, dépasse 16 Kio, n’est pas en UTF-8 ou n’est pas un JSON valide ;
+- l’enveloppe n’est pas exactement `{version: 1, services}` ;
+- la liste est vide ou contient plus de trois entrées ;
+- une entrée n’a pas exactement les champs `canal`, `clientId`, `identifiant`, `projets` et `revoque` ;
+- un canal n’est pas `cli`, `windows` ou `navigateur`, ou figure deux fois ;
+- un Client ID est mal formé ou figure deux fois, casse ignorée ;
+- un identifiant reprend celui d’un humain ou du compte local, casse ignorée, ou figure deux fois ;
+- `projets` est vide ou contient autre chose que `projets` ;
+- `revoque` n’est pas un booléen ;
+- les services sont fournis sans configuration humaine Access.
+
+Le fichier ne contient jamais de Client Secret. Le secret reste dans le magasin de chaque client, et ce lot ne modifie pas les clients. `revoque: true` laisse démarrer le backend, puis refuse ce service avec 403 `acces_revoque`. Sans fichier de services, une assertion de service signée n’obtient aucun projet (403 `aucun_projet`).
+
+**Sauvegarde et retour.**
+
+1. Copier `service.json` et noter la révision active du backend.
+2. Déposer le fichier privé hors du dépôt, avec une ACL limitée au compte du service.
+3. Ajouter `accessServices` à `service.json`.
+4. Redémarrer le backend dans la fenêtre de transfert. Un refus de démarrage laisse le service arrêté, sans app-server lancé.
+5. Vérifier qu’un humain lit toujours son fil, puis vérifier chaque canal.
+
+Pour couper un seul agent, passer son `revoque` à `true` et redémarrer le backend. Pour revenir en arrière, restaurer la copie de `service.json` sans `accessServices` et redémarrer le backend. Les humains gardent alors leur accès. Supprimer ensuite le fichier privé si besoin.
+
+Tests à lancer : `node --test oxx/server/pont-loopback.test.mjs`. Ils démarrent le vrai backend en mode `--service` jusqu’au refus du registre, ce qui prouve que le fichier est chargé. Ils couvrent aussi 22 refus sans fuite, ainsi que la révocation et l’absence de services sur le pont. L’épreuve `eprouver-panne-demo-web-codex.mjs` vérifie en plus que la variable est ignorée hors mode service.
+
+**Avant mise en production, ces étapes restent nécessaires :**
+
+- créer les trois Service Tokens dans Cloudflare Zero Trust ;
+- ajouter une politique `Service Auth` sur l’application Access pour ces trois jetons ;
+- capturer une assertion JWT réelle émise pour un Service Token, afin de vérifier la forme `common_name`/`sub` attendue par `acces-cloudflare.mjs`. Cette forme est documentée, mais pas encore mesurée sur le compte ;
+- exécuter la recette des trois clients avec leurs vrais jetons.
+
+Aucune de ces étapes n’est faite dans ce lot, et le mode ne doit pas être activé en production avant.
+
 ## Démarrage Windows
 
 Le script `deploiement/preparer-taches-windows.ps1` enregistre les tâches `Core X OXX - Backend` et `Core X OXX - Passerelle` sous le compte courant. Les tâches sont créées désactivées. Le Planificateur les exécutera à l’ouverture d’une session de ce compte après activation. Le mode interactif permet de réutiliser les secrets DPAPI existants, sans retenir le mot de passe Windows. La sonde isolée a exécuté PowerShell 7.7.1 et déchiffré un secret factice sous le même compte. [Types de session du Planificateur](https://learn.microsoft.com/windows/win32/taskschd/taskschedulerschema-logontype-principaltype-element)

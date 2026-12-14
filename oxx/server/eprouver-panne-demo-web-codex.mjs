@@ -38,8 +38,10 @@ async function observer(lire, correspond) {
 async function eprouver({ scenario, message, type, etatActif, etatFinal }) {
   const debut = performance.now();
   const dossier = await mkdtemp(join(passage, scenario + '-'));
+  // Hors mode service, OXX_ACCESS_SERVICES est ignorée et retirée : un chemin absent ne bloque pas le démarrage.
+  const servicesIgnores = join(dossier, 'services-access-absent.json');
   const processus = spawn(process.execPath, [demo, binaire, dossier, '--sonde-panne'],
-    { windowsHide: true });
+    { windowsHide: true, env: { ...process.env, OXX_ACCESS_SERVICES: servicesIgnores } });
   const stdout = createInterface({ input: processus.stdout });
   const sortieEnfant = once(processus, 'close');
   let diagnostic = '';
@@ -143,6 +145,7 @@ async function eprouver({ scenario, message, type, etatActif, etatFinal }) {
   }
   assert.equal(processus.exitCode, 0, diagnostic);
   assert.match(diagnostic, /App-server arrêté\. Le journal reste consultable\./u);
+  assert.equal(diagnostic.includes(servicesIgnores) || /services Cloudflare Access/iu.test(diagnostic), false);
   const [artefacts] = await readdir(dossier);
   const mesures = JSON.parse(await readFile(join(dossier, artefacts, 'bilan.json'), 'utf8'));
   assert.deepEqual(mesures, { requetes: 1, fluxInterrompus: type === 'agentMessage' ? 1 : 0,

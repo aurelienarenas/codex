@@ -7,11 +7,11 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as attendre } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { demarrerPontLoopback } from './pont-loopback.mjs';
+import { canauxServicesAccess, demarrerPontLoopback, indexerServicesCloudflare } from './pont-loopback.mjs';
 import { chargerRessourcesWeb } from './ressources-web.mjs';
 import { ouvrirRegistreIntentions } from './registre-intentions.mjs';
 import { creerAuthentification } from './authentification.mjs';
-import { creerVerificationAccess } from './acces-cloudflare.mjs';
+import { creerVerificationAccess, lireServicesAccess } from './acces-cloudflare.mjs';
 
 const [binaire, dossier, variante, ...extra] = process.argv.slice(2);
 const sondePanne = variante === '--sonde-panne';
@@ -68,11 +68,59 @@ if (comptesCloudflare) {
   try { indexerComptesCloudflare(comptesCloudflare); }
   catch { throw new Error('Comptes Cloudflare Access invalides ou ambigus (adresse, identité unique, périmètre).'); }
 }
+// Identités de service Access (opt-in) : OXX_ACCESS_SERVICES ne porte que le chemin absolu d’un fichier privé
+// { "version": 1, "services": [...] } (Client IDs publics, identifiants, projets, révocation ; jamais de Client
+// Secret). Hors mode service, la variable est ignorée et retirée. Aucun message ne cite le chemin ni le contenu.
+const cheminServicesCloudflare = service ? process.env.OXX_ACCESS_SERVICES || undefined : undefined;
+delete process.env.OXX_ACCESS_SERVICES;
+if (cheminServicesCloudflare && !comptesCloudflare) {
+  throw new Error('Les identités de service Cloudflare Access exigent accessComptes ou accessEmail pour les humains.');
+}
+const clesServiceFichier = 'canal,clientId,identifiant,projets,revoque';
+function validerServicesCloudflare(services) {
+  // Forme stricte au démarrage : cinq champs explicites, canal connu, périmètre non vide parmi les projets servis.
+  if (!Array.isArray(services) || services.length === 0 || services.length > canauxServicesAccess.length) {
+    throw new Error();
+  }
+  const copie = services.map((entree) => {
+    const cles = entree && typeof entree === 'object' && !Array.isArray(entree) &&
+      Object.getPrototypeOf(entree) === Object.prototype ? Object.keys(entree).sort().join(',') : '';
+    if (cles !== clesServiceFichier || !canauxServicesAccess.includes(entree.canal) ||
+        typeof entree.revoque !== 'boolean' || !Array.isArray(entree.projets) || entree.projets.length === 0 ||
+        !entree.projets.every((projet) => projet === nomProjet)) {
+      throw new Error();
+    }
+    return { canal: entree.canal, clientId: entree.clientId, identifiant: entree.identifiant,
+      projets: [...entree.projets], revoque: entree.revoque };
+  });
+  // Aucun identifiant de service ne reprend celui du compte local ou d’un humain, casse comprise.
+  const reserves = [process.env.OXX_IDENTIFIANT, ...comptesCloudflare.map(({ identifiant }) => identifiant)]
+    .filter((identifiant) => typeof identifiant === 'string');
+  const reservesMinuscules = new Set(reserves.map((identifiant) => identifiant.toLowerCase()));
+  if (copie.some(({ identifiant }) => typeof identifiant !== 'string' || reservesMinuscules.has(identifiant.toLowerCase()))) {
+    throw new Error();
+  }
+  indexerServicesCloudflare(copie, { identifiantsReserves: new Set(reserves) });
+  return copie;
+}
+let servicesCloudflare;
+if (cheminServicesCloudflare) {
+  let services;
+  try { services = await lireServicesAccess(cheminServicesCloudflare); }
+  catch { throw new Error('Configuration des services Cloudflare Access illisible ou invalide.'); }
+  try { servicesCloudflare = validerServicesCloudflare(services); }
+  catch {
+    throw new Error('Services Cloudflare Access invalides ou ambigus (canal cli/windows/navigateur unique, ' +
+      `Client ID, identifiant distinct des humains et du compte local, projets explicites parmi ["${nomProjet}"], ` +
+      'revoque booléen).');
+  }
+}
 const accesCloudflare = comptesCloudflare ? {
   verifier: creerVerificationAccess({
     emetteur: process.env.OXX_ACCESS_ISSUER, audience: process.env.OXX_ACCESS_AUDIENCE,
   }),
   comptes: comptesCloudflare,
+  ...(servicesCloudflare && { services: servicesCloudflare }),
 } : undefined;
 const depot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
 const parent = await realpath(dossier);

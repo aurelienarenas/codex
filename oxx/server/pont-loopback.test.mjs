@@ -1164,7 +1164,8 @@ async function ouvrirServicesAccess(t, { services = servicesCopie, envois = [], 
       verifier: creerVerificationAccess({ emetteur: emetteurCopie, audience: audienceCopie,
         chargerCles: async () => ({ keys: [jwkCopie] }) }),
       comptes: [{ email: emailPremiere, identifiant: 'humain-1', projets: [a.projet] }],
-      services,
+      // services: null simule l’absence de configuration des services (mode non choisi).
+      ...(services !== null && { services }),
       ...(journal && { journaliser: (evenement) => journal.push(evenement) }),
     },
   });
@@ -1427,4 +1428,108 @@ test('la configuration privée des services se lit depuis un chemin absolu born�
       return true;
     });
   }
+});
+
+// Démarrage réel du backend en mode service : le bloc Access (comptes puis services) est franchi avant le registre.
+// Le refus « registre d’admission requis » prouve donc que le fichier a été lu et validé sans lancer l’app-server.
+test('le démarrage opt-in charge le fichier privé des services et refuse sans fuite une configuration incohérente', async (t) => {
+  const dossier = await mkdtemp(join(tmpdir(), 'oxx-demarrage-services-'));
+  t.after(() => rm(dossier, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('./demo-web-codex.mjs', import.meta.url));
+  const base = Object.fromEntries(Object.entries(process.env)
+    .filter(([cle]) => /^(path|systemroot|windir|comspec|pathext|temp|tmp|systemdrive)$/iu.test(cle)));
+  Object.assign(base, { OXX_IDENTIFIANT: identifiantLocal, OXX_SECRET: randomBytes(32).toString('base64url'),
+    OXX_ACCESS_ISSUER: emetteurCopie, OXX_ACCESS_AUDIENCE: audienceCopie,
+    OXX_ACCESS_COMPTES: JSON.stringify([{ email: emailPremiere, identifiant: 'humain-1', projets: ['projets'] }]) });
+  const [cli, windows, navigateur] = servicesCopie.map((service) => ({ ...service, projets: ['projets'], revoque: false }));
+  const valides = [cli, windows, navigateur];
+  let rang = 0;
+  async function fichier(contenu) {
+    const chemin = join(dossier, `services-${++rang}.json`);
+    await writeFile(chemin, typeof contenu === 'string' ? contenu : JSON.stringify(contenu));
+    return chemin;
+  }
+  const services = (liste) => ({ version: 1, services: liste });
+  function demarrer(env) {
+    try {
+      execFileSync(process.execPath, [script, process.execPath, dossier, '--service'],
+        { env: { ...base, ...env }, timeout: 30_000, windowsHide: true, stdio: 'pipe' });
+      return '';
+    } catch (erreur) { return String(erreur.stderr); }
+  }
+  const accepte = /registre d.admission est requis/u;
+  const illisible = /services Cloudflare Access illisible ou invalide/u;
+  const incoherent = /Services Cloudflare Access invalides ou ambigus/u;
+  for (const [env, attendu] of [
+    // Opt-in valide : trois canaux, puis un seul canal, puis un canal révoqué ; tous chargés au démarrage.
+    [{ OXX_ACCESS_SERVICES: await fichier(services(valides)) }, accepte],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([navigateur])) }, accepte],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([cli, { ...windows, revoque: true }])) }, accepte],
+    // Mode non choisi : variable vide ignorée, comportement humain inchangé.
+    [{ OXX_ACCESS_SERVICES: '' }, accepte],
+    // Services sans configuration humaine Access : refus.
+    [{ OXX_ACCESS_COMPTES: '', OXX_ACCESS_SERVICES: await fichier(services(valides)) }, /exigent accessComptes ou accessEmail/u],
+    // Fichier absent, relatif, mauvaise extension, JSON mal formé, enveloppe inattendue.
+    [{ OXX_ACCESS_SERVICES: join(dossier, 'absent.json') }, illisible],
+    [{ OXX_ACCESS_SERVICES: 'services-access.json' }, illisible],
+    [{ OXX_ACCESS_SERVICES: (await fichier(services(valides))).replace(/\.json$/u, '.json.txt') }, illisible],
+    [{ OXX_ACCESS_SERVICES: await fichier('{"version":1,"services":[{"clientId":"' + clientCli + '"') }, illisible],
+    [{ OXX_ACCESS_SERVICES: await fichier({ ...services(valides), version: 2 }) }, illisible],
+    [{ OXX_ACCESS_SERVICES: await fichier({ ...services(valides), secret: secretClientCopie }) }, illisible],
+    // Champs incohérents : chaque cas fait échouer le démarrage.
+    [{ OXX_ACCESS_SERVICES: await fichier(services([])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([{ ...cli, secret: secretClientCopie }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([{ ...cli, revoque: undefined }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([{ ...cli, revoque: 'non' }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([{ ...cli, projets: [] }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([{ ...cli, projets: ['autre'] }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([{ ...cli, canal: 'mobile' }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([cli, { ...windows, canal: 'cli' }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([cli, { ...windows, clientId: clientCli.toUpperCase() }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([{ ...cli, clientId: emailPremiere }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([{ ...cli, identifiant: 'humain-1' }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([{ ...cli, identifiant: 'HUMAIN-1' }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([{ ...cli, identifiant: identifiantLocal }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([cli, { ...windows, identifiant: cli.identifiant }])) }, incoherent],
+    [{ OXX_ACCESS_SERVICES: await fichier(services([...valides, { ...cli, clientId: clientInconnu, identifiant: 'agent-4' }])) },
+      incoherent],
+  ]) {
+    const sortie = demarrer(env);
+    assert.match(sortie, attendu);
+    // Ni chemin du fichier, ni Client ID, ni identifiant de service, ni adresse, ni secret dans l’erreur.
+    for (const interdit of [dossier, 'services-', '.access', 'agent-', '@', secretClientCopie]) {
+      assert.equal(sortie.includes(interdit), false, 'Le refus de démarrage cite une valeur privée.');
+    }
+  }
+});
+
+test('un fichier de services chargé applique la révocation et son absence n’ouvre aucun droit aux services', async (t) => {
+  const dossier = await mkdtemp(join(tmpdir(), 'oxx-services-charges-'));
+  t.after(() => rm(dossier, { recursive: true, force: true }));
+  const chemin = join(dossier, 'services-access.json');
+  await writeFile(chemin, JSON.stringify({ version: 1, services: [
+    { ...servicesCopie[0], revoque: false }, { ...servicesCopie[1], projets: [a.projet], revoque: true },
+    { ...servicesCopie[2], revoque: false },
+  ] }));
+  const cibleA = new URLSearchParams({ projet: a.projet, session: a.session });
+  const envois = [];
+  const charge = await ouvrirServicesAccess(t, { services: await lireServicesAccess(chemin), envois });
+  const [jwtCli, jwtWindows] = [clientCli, clientWindows].map((client) => jwtService(client));
+  assert.equal((await charge.appeler('/journal?' + cibleA, jwtCli)).statut, 200);
+  for (const resultat of [await charge.appeler('/sessions', jwtWindows), await charge.appeler('/journal?' + cibleA, jwtWindows),
+    await charge.appeler('/confirmation?' + cibleA, jwtWindows, { corps: confirmation })]) {
+    verifier(resultat, 403, 'acces_revoque');
+  }
+  assert.deepEqual(envois, []);
+
+  // Sans configuration des services : toute assertion de service signée reste sans droit ; l’humain est inchangé.
+  const absent = await ouvrirServicesAccess(t, { services: null, envois });
+  for (const jwt of [jwtCli, jwtWindows, jwtService(clientNavigateur)]) {
+    verifier(await absent.appeler('/sessions', jwt), 403, 'aucun_projet');
+    verifier(await absent.appeler('/journal?' + cibleA, jwt), 403, 'aucun_projet');
+    verifier(await absent.appeler('/confirmation?' + cibleA, jwt, { corps: confirmation }), 403, 'aucun_projet');
+  }
+  assert.deepEqual((await absent.appeler('/auth/renouveler', jwtHumain(emailPremiere), { corps: {} })).corps,
+    { identifiant: 'humain-1' });
+  assert.deepEqual(envois, []);
 });

@@ -28,6 +28,12 @@ La fenêtre bloque les navigations et ressources WebView2 vers une autre origine
 
 `--access-origine` attend le schéma HTTPS, l’hôte et le port éventuel de l’instance. Le processus OXX lit `OXX_ACCESS_TOKEN`, efface sa variable avant le démarrage de WebView2 et conserve le jeton en mémoire. Seules les requêtes vers l’origine déclarée reçoivent `CF-Access-Token`. Les droits OXX continuent de s’appliquer dans le service. [Authentification CLI Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/authenticate-agents/)
 
+## Agent IA (jeton de service Access)
+
+`--access-service-origine https://hôte/` active un mode exclusif. Le processus lit `OXX_ACCESS_CLIENT_ID` (`…​.access`) et `OXX_ACCESS_CLIENT_SECRET`, puis efface ces deux variables et `OXX_ACCESS_TOKEN` avant de démarrer WebView2. Si un jeton humain est aussi présent, si une valeur manque ou est mal formée, ou si l’origine n’est pas HTTPS, aucune page n’est ouverte. Chaque requête vers l’origine exacte reçoit `CF-Access-Client-Id` et `CF-Access-Client-Secret`. Les valeurs injectées par la page sont retirées, et rien n’est envoyé vers une autre origine ni sous HTTP. `/cdn-cgi/access/logout` et la fermeture effacent les deux valeurs. Ce client ne lit pas de fichier de secret : utiliser des variables du processus. Le mode humain refuse les variables de service.
+
+Épreuve : `node oxx/windows/eprouver-access-windows.mjs <OXX.exe> <artefacts hors dépôt> <openssl.exe>`. Elle couvre le parcours service, cinq refus locaux et le refus TLS.
+
 Utiliser le chemin approuvé de `cloudflared.exe` et réaliser l’authentification hors de la fenêtre OXX si Cloudflare ouvre le navigateur. La commande PowerShell capture le jeton sans l’afficher. [Commande `cloudflared access token`](https://developers.cloudflare.com/cloudflare-one/tutorials/cli/#token)
 
 ```powershell
