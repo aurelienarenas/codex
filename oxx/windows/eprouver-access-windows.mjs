@@ -29,8 +29,17 @@ const spki = new X509Certificate(tls.cert).publicKey.export({ type: 'spki', form
 const empreinte = createHash('sha256').update(spki).digest('base64');
 const jeton = ['cpu', 'access', randomBytes(24).toString('base64url')].join('.');
 // Jeton de service synthétique, régénéré à chaque épreuve, jamais écrit sur disque.
+// Deux formats Cloudflare documentés : cfast_ + 48 alphanumériques (témoin principal) et ancien 64 hexadécimaux.
+function alphanumerique(n) {
+  let texte = '';
+  while (texte.length < n) texte += randomBytes(n).toString('base64').replace(/[^A-Za-z0-9]/gu, '');
+  return texte.slice(0, n);
+}
 const serviceId = randomBytes(16).toString('hex') + '.access';
-const serviceSecret = randomBytes(32).toString('hex');
+const serviceSecretCfast = 'cfast_' + alphanumerique(48);
+const serviceSecretHex = randomBytes(32).toString('hex');
+assert.ok(/^cfast_[A-Za-z0-9]{48}$/u.test(serviceSecretCfast) && serviceSecretCfast.length === 54);
+let serviceSecret = serviceSecretCfast;
 let modeService = false;
 const entetesService = ['cf-access-client-id', 'cf-access-client-secret'];
 const attendues = new Set(['/', '/accueil', '/substitution', '/relais', '/fin']);
@@ -179,11 +188,29 @@ try {
   assert.deepEqual([...positives.keys()], [...attendues]);
   assert.ok([...positives.values()].every((nombre) => nombre === 1));
   assert.deepEqual([logoutSansJeton, retourSansJeton], [2, 2]);
+  // Même parcours avec l’ancien format hexadécimal de 64 caractères.
+  serviceSecret = serviceSecretHex;
+  positives.clear();
+  preuve = Promise.withResolvers();
+  await eprouver(['--access-service-origine', origine], preuve.promise, true,
+    { ...service, OXX_ACCESS_CLIENT_SECRET: serviceSecretHex });
+  assert.deepEqual([...positives.keys()], [...attendues]);
+  assert.ok([...positives.values()].every((nombre) => nombre === 1));
+  assert.deepEqual([logoutSansJeton, retourSansJeton], [3, 3]);
+  serviceSecret = serviceSecretCfast;
+  // Formats et longueurs refusés localement : aucune requête.
+  const corpsCfast = serviceSecretCfast.slice('cfast_'.length);
+  const secretsMalformes = [
+    'cfast_' + corpsCfast.slice(0, 47), 'cfast_' + corpsCfast + 'a', 'cfast_' + corpsCfast.slice(0, 47) + '_',
+    'cfast_' + corpsCfast.slice(0, 47) + '-', 'CFAST_' + corpsCfast, 'cfast-' + corpsCfast, 'cfast' + corpsCfast + 'a',
+    corpsCfast, serviceSecretHex.slice(0, 63), serviceSecretHex + '0', 'g' + serviceSecretHex.slice(1), 'a'.repeat(32),
+  ];
   // Refus locaux sans aucune requête : mélange humain/service, secret manquant, format invalide, origine HTTP.
   const refus = [
     [['--access-service-origine', origine], { ...service, OXX_ACCESS_TOKEN: jeton }],
     [['--access-service-origine', origine], { OXX_ACCESS_CLIENT_ID: serviceId }],
     [['--access-service-origine', origine], { ...service, OXX_ACCESS_CLIENT_SECRET: serviceSecret + '!' }],
+    ...secretsMalformes.map((secret) => [['--access-service-origine', origine], { ...service, OXX_ACCESS_CLIENT_SECRET: secret }]),
     [['--access-service-origine', origine.replace('https:', 'http:')], service],
     [['--access-origine', origine], { ...service, OXX_ACCESS_TOKEN: jeton }],
   ];
@@ -198,7 +225,8 @@ try {
   assert.equal(requetesHorsOrigine, 0);
   modeService = false;
 
-  const bilan = { service: { requetes: positives.size, refusLocaux: refus.length, tlsNonApprouveSansRequeteHttp: true }, tlsLoopbackEpingle: true, tlsNonApprouveSansRequeteHttp: true, requetesAccess: 2 * positives.size, sansOptionSansJeton: 1,
+  const bilan = { service: { requetes: positives.size, formatsAcceptes: ['cfast_ + 48 alphanumériques', '64 hexadécimaux'],
+    refusFormat: secretsMalformes.length, refusLocaux: refus.length, tlsNonApprouveSansRequeteHttp: true }, tlsLoopbackEpingle: true, tlsNonApprouveSansRequeteHttp: true, requetesAccess: 2 * positives.size, sansOptionSansJeton: 1,
     substitutionsDuContenuBloquees: 2, requetesHorsOrigine, logoutSansJeton, retourSansJeton,
     logoutAlternatifSansJeton, retourAlternatifSansJeton, cookies: 0,
     secondes: (performance.now() - debut) / 1000 };

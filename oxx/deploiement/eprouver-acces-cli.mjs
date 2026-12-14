@@ -99,8 +99,17 @@ const erreursTls = [];
 // relaie l’assertion de service signée de ce canal : { sub: '', common_name: Client ID }, sans e-mail. Le pont
 // ne reconnaît l’agent que par ce common_name signé (accesCloudflare.services), jamais par un e-mail humain.
 const canauxService = ['cli', 'windows', 'navigateur'];
+// Secrets synthétiques au nouveau format Cloudflare complet : cfast_ + 48 alphanumériques (54 caractères).
+// La checksum n’est vérifiée que par Cloudflare ; l’ancien format hexadécimal reste couvert par les bancs unitaires.
+function alphanumerique(n) {
+  let texte = '';
+  while (texte.length < n) texte += randomBytes(n).toString('base64').replace(/[^A-Za-z0-9]/gu, '');
+  return texte.slice(0, n);
+}
 const pairesService = Object.fromEntries(canauxService.map((canal) =>
-  [canal, { id: randomBytes(16).toString('hex') + '.access', secret: randomBytes(32).toString('hex') }]));
+  [canal, { id: randomBytes(16).toString('hex') + '.access', secret: 'cfast_' + alphanumerique(48) }]));
+assert.ok(canauxService.every((canal) => /^cfast_[A-Za-z0-9]{48}$/u.test(pairesService[canal].secret)),
+  'Secret de service synthétique hors format cfast_.');
 const identifiantsService = { cli: 'agent-cli-labo', windows: 'agent-windows-labo', navigateur: 'agent-navigateur-labo' };
 // Canal de service en cours au bord (null : parcours humain ou Web humain).
 let canalService = null;
@@ -640,7 +649,8 @@ try {
     }
     assert.equal(versEdge.length, avantRefus);
     canalService = null;
-    bilan.agentCli = { requetesAvecJetonService: routesAgent.length, cookiesAccess: 0, bloqueApresDeconnexion: true,
+    bilan.agentCli = { formatSecret: 'cfast_ + 48 alphanumériques', requetesAvecJetonService: routesAgent.length,
+      cookiesAccess: 0, bloqueApresDeconnexion: true,
       identiteRelayee: 'assertion de service signée (common_name du canal cli, sans e-mail)', identifiantPont: identifiantsService.cli };
     if (dossierCaptures) {
       await ecrireCapture('cli-agent.txt', '# ' + qualification + '\n# Sortie CLI agent (jeton de service), fil synthétique.\n' +

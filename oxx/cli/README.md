@@ -10,6 +10,7 @@ node oxx/cli/oxx.mjs --aide
 
 Mode explicite et exclusif : `--access-service-origine https://hôte`. Il doit s’agir de l’origine HTTPS exacte de `--url`. La CLI lit `OXX_ACCESS_CLIENT_ID` et `OXX_ACCESS_CLIENT_SECRET`, ou bien `OXX_ACCESS_SERVICE_FICHIER`, qui désigne un fichier JSON local `{"clientId":"…","clientSecret":"…"}` de 4 Kio au plus, gardé hors Git. Ces variables sont effacées dès le démarrage, avant l’analyse des arguments. Aucune valeur n’est acceptée en argument.
 
+- Formats acceptés pour le secret, et seulement ceux-ci : le nouveau format `cfast_` suivi de 48 caractères alphanumériques (54 au total), ou l’ancien format de 64 caractères hexadécimaux. Cloudflare vérifie lui-même la checksum du nouveau format. Le Client ID garde la forme `….access`. [Service tokens Cloudflare](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/) Exemple fictif de fichier : `{"clientId":"0123456789abcdef0123456789abcdef.access","clientSecret":"cfast_Fictif0123456789Fictif0123456789Fictif0123456789"}` (valeur inutilisable).
 - `CF-Access-Client-Id` et `CF-Access-Client-Secret` partent sur chaque requête, renouvellement compris, et seulement vers cette origine.
 - Le mode est refusé avec `--demo`, `--access-origine`, `OXX_ACCESS_TOKEN`, `OXX_TOKEN`, `OXX_IDENTIFIANT` ou `OXX_SECRET`. Il est aussi refusé si le pont n’annonce pas `accesCloudflare`.
 - Les variables de service présentes sans l’option sont refusées.

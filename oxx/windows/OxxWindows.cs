@@ -60,7 +60,10 @@ namespace Oxx.Windows
 
         public static bool ServiceSecretValide(string secret)
         {
-            return secret != null && secret.Length <= 256 && Regex.IsMatch(secret, @"\A[A-Za-z0-9]{32,256}\z", RegexOptions.CultureInvariant);
+            // Formats Cloudflare documentés : cfast_ + 48 alphanumériques, ou ancien 64 hexadécimaux.
+            // La checksum du nouveau format est vérifiée par Cloudflare.
+            return secret != null && secret.Length <= 64 && Regex.IsMatch(secret,
+                @"\A(?:cfast_[A-Za-z0-9]{48}|[0-9A-Fa-f]{64})\z", RegexOptions.CultureInvariant);
         }
     }
 

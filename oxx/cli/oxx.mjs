@@ -156,7 +156,9 @@ function delaiRequete(values) {
 }
 
 const formatServiceId = /^[A-Za-z0-9]{16,128}\.access$/u;
-const formatServiceSecret = /^[A-Za-z0-9]{32,256}$/u;
+// Formats Cloudflare documentés : cfast_ + 48 alphanumériques (54 caractères), ou ancien 64 hexadécimaux.
+// La checksum du nouveau format est vérifiée par Cloudflare, pas ici.
+const formatServiceSecret = /^(?:cfast_[A-Za-z0-9]{48}|[0-9A-Fa-f]{64})$/u;
 const variablesService = ['OXX_ACCESS_CLIENT_ID', 'OXX_ACCESS_CLIENT_SECRET', 'OXX_ACCESS_SERVICE_FICHIER'];
 
 // Lit et efface au plus tôt les variables du jeton de service, avant toute validation.

@@ -126,13 +126,38 @@ test('interopère avec le pont pour sessions, reprise du journal et formulaires 
   ]);
 });
 
-// Valeurs synthétiques au format Cloudflare, jamais réelles.
+// Valeurs fictives au format Cloudflare, jamais réelles : nouveau format cfast_ + 48 alphanumériques
+// (54 caractères, checksum non vérifiée localement) et ancien format 64 hexadécimaux.
 const serviceId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90.access';
-const serviceSecret = 'f'.repeat(24) + '0123456789abcdef0123456789abcdef0123456789';
+const serviceSecret = 'cfast_' + 'AbCdEf0123456789'.repeat(3);
+const serviceSecretHex = '0123456789abcdef'.repeat(4);
+assert.equal(serviceSecret.length, 54);
+assert.equal(serviceSecretHex.length, 64);
 const service = { OXX_ACCESS_CLIENT_ID: serviceId, OXX_ACCESS_CLIENT_SECRET: serviceSecret };
+const corpsCfast = serviceSecret.slice('cfast_'.length);
+// Formats et longueurs refusés localement, sans aucune requête.
+const secretsMalformes = [
+  'cfast_' + corpsCfast.slice(0, 47),
+  'cfast_' + corpsCfast + 'a',
+  'cfast_' + corpsCfast.slice(0, 47) + '_',
+  'cfast_' + corpsCfast.slice(0, 47) + '-',
+  'cfast__' + corpsCfast.slice(1),
+  'CFAST_' + corpsCfast,
+  'cfast-' + corpsCfast,
+  'cfast' + corpsCfast + 'a',
+  corpsCfast,
+  'cfast_',
+  ' ' + serviceSecret,
+  serviceSecret + '\n',
+  serviceSecretHex.slice(0, 63),
+  serviceSecretHex + '0',
+  'g' + serviceSecretHex.slice(1),
+  'a'.repeat(32),
+  'a'.repeat(128),
+];
 
 function sansFuiteService(sortie) {
-  for (const valeur of [serviceId, serviceSecret]) {
+  for (const valeur of [serviceId, serviceSecret, serviceSecretHex]) {
     assert.ok(!sortie.stdout.includes(valeur) && !sortie.stderr.includes(valeur), 'Fuite du jeton de service.');
   }
 }
@@ -150,7 +175,16 @@ test('le jeton de service est refusé localement sans requête : secret, format,
   await writeFile(fichierValide, JSON.stringify({ clientId: serviceId, clientSecret: serviceSecret }));
   await writeFile(fichierEnorme, JSON.stringify({ clientId: serviceId, clientSecret: 'a'.repeat(5000) }));
   await writeFile(fichierChamps, JSON.stringify({ clientId: serviceId, clientSecret: serviceSecret, extra: 'x' }));
+  const casFormat = [];
+  for (const [indice, secret] of secretsMalformes.entries()) {
+    const fichier = join(dossier, `malforme-${indice}.json`);
+    await writeFile(fichier, JSON.stringify({ clientId: serviceId, clientSecret: secret }));
+    casFormat.push(
+      [https, ['sessions', '--access-service-origine', https], { ...service, OXX_ACCESS_CLIENT_SECRET: secret }, /jeton de service valide/u],
+      [https, ['sessions', '--access-service-origine', https], { OXX_ACCESS_SERVICE_FICHIER: fichier }, /jeton de service valide/u]);
+  }
   const cas = [
+    ...casFormat,
     [https, ['sessions', '--access-service-origine', https], {}, /jeton de service valide/u],
     [https, ['sessions', '--access-service-origine', https], { OXX_ACCESS_CLIENT_ID: serviceId }, /jeton de service valide/u],
     [https, ['sessions', '--access-service-origine', https], { ...service, OXX_ACCESS_CLIENT_ID: 'court.access' }, /jeton de service valide/u],
@@ -215,20 +249,35 @@ test('les deux en-têtes de service partent sur chaque requête, renouvellement 
       u.protocol = 'http:'; const { rejectUnauthorized, ...reste } = options; return http.request(u, reste, rappel);
     };
     syncBuiltinESMExports();`);
+  const dossier = await mkdtemp(join(tmpdir(), 'oxx-service-positif-'));
+  t.after(() => rm(dossier, { recursive: true, force: true }));
+  const fichierCfast = join(dossier, 'cfast.json');
+  const fichierHex = join(dossier, 'hex.json');
+  await writeFile(fichierCfast, String.fromCharCode(0xFEFF) + JSON.stringify({ clientId: serviceId, clientSecret: serviceSecret }));
+  await writeFile(fichierHex, JSON.stringify({ clientId: serviceId, clientSecret: serviceSecretHex }));
+  // Témoins positifs : cfast_ complet et ancien hexadécimal, par variables puis par fichier JSON (BOM toléré).
+  const variantes = [
+    ['variables cfast_', service, serviceSecret],
+    ['variables hexadécimales', { OXX_ACCESS_CLIENT_ID: serviceId, OXX_ACCESS_CLIENT_SECRET: serviceSecretHex }, serviceSecretHex],
+    ['fichier cfast_', { OXX_ACCESS_SERVICE_FICHIER: fichierCfast }, serviceSecret],
+    ['fichier hexadécimal', { OXX_ACCESS_SERVICE_FICHIER: fichierHex }, serviceSecretHex],
+  ];
   const lignes = [['connexion'], ['sessions'], ['renouveler'], ['sessions'], ['deconnexion'], ['sessions'], ['renouveler']];
-  const execution = lancer(origineTls, ['session', '--access-service-origine', origineTls], service,
-    lignes.map((ligne) => JSON.stringify(ligne)).join('\n') + '\n', prechargement);
-  const sortie = await execution;
-  sansFuiteService(sortie);
-  const resultats = sortie.stdout.trim().split('\n').map((ligne) => JSON.parse(ligne));
-  assert.deepEqual(resultats.slice(0, 5).map((r) => r.verdict ?? r.sessions?.length),
-    ['connexion', 1, 'renouveler', 1, 'deconnexion']);
-  assert.ok(resultats.slice(5).every((r) => r.code === 1 || r.code === 2));
-  assert.deepEqual(vues.map(({ route }) => route), ['GET /configuration', 'POST /auth/renouveler', 'GET /sessions',
-    'POST /auth/renouveler', 'GET /sessions']);
-  for (const vue of vues) {
-    assert.deepEqual([vue.id, vue.secret, vue.humain, vue.cookie, vue.autorisation],
-      [serviceId, serviceSecret, undefined, undefined, undefined]);
+  for (const [libelle, variables, secretAttendu] of variantes) {
+    vues.length = 0;
+    const sortie = await lancer(origineTls, ['session', '--access-service-origine', origineTls], variables,
+      lignes.map((ligne) => JSON.stringify(ligne)).join('\n') + '\n', prechargement);
+    sansFuiteService(sortie);
+    const resultats = sortie.stdout.trim().split('\n').map((ligne) => JSON.parse(ligne));
+    assert.deepEqual(resultats.slice(0, 5).map((r) => r.verdict ?? r.sessions?.length),
+      ['connexion', 1, 'renouveler', 1, 'deconnexion'], libelle);
+    assert.ok(resultats.slice(5).every((r) => r.code === 1 || r.code === 2), libelle);
+    assert.deepEqual(vues.map(({ route }) => route), ['GET /configuration', 'POST /auth/renouveler', 'GET /sessions',
+      'POST /auth/renouveler', 'GET /sessions'], libelle);
+    for (const vue of vues) {
+      assert.deepEqual([vue.id, vue.secret, vue.humain, vue.cookie, vue.autorisation],
+        [serviceId, secretAttendu, undefined, undefined, undefined], libelle);
+    }
   }
 });
 
