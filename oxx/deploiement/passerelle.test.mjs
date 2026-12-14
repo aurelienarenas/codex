@@ -262,6 +262,111 @@ test('seule une assertion applicative avec une identité complète identifie un 
   }
 });
 
+// Service Tokens synthétiques : forme documentée (common_name = Client ID, sub vide). Forme réelle du compte à mesurer.
+const clientsService = { cli: '0'.repeat(31) + '1.access', windows: '0'.repeat(31) + '2.access',
+  navigateur: '0'.repeat(31) + '3.access' };
+
+test('une assertion de service signée est identifiée par son seul common_name, une forme ambiguë par personne', async () => {
+  const verifier = creerVerificationAccess({ emetteur, audience, chargerCles: async () => ({ keys: [jwk] }) });
+  const lireAvec = (assertion) => verifier({ headersDistinct: { 'cf-access-jwt-assertion': [assertion] }, headers: {} });
+  const autreCle = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+  const service = jeton({ type: 'app', sub: '', common_name: clientsService.cli });
+  const preuve = await lireAvec(service);
+  assert.deepEqual(preuve, { assertion: service, email: undefined, sujet: undefined, service: clientsService.cli,
+    expiration: preuve.expiration });
+  assert.ok(preuve.expiration > Date.now());
+  assert.equal((await lireAvec(jeton({ type: 'app', common_name: clientsService.windows }))).service, clientsService.windows);
+  for (const modifications of [
+    { email: 'aurelien@example.invalid', sub: 'id-test-access' }, { email: 'aurelien@example.invalid' },
+    { sub: 'non-vide' }, { type: 'org' }, { type: undefined }, { common_name: 'a'.repeat(129) },
+    { common_name: 'x@example.invalid' }, { common_name: '' }, { common_name: 42 }, { common_name: ['a'] },
+  ]) {
+    const resultat = await lireAvec(jeton({ type: 'app', sub: '', common_name: clientsService.cli, ...modifications }));
+    assert.deepEqual([resultat.service, resultat.email, resultat.sujet], [undefined, undefined, undefined]);
+  }
+  assert.equal(await lireAvec(jeton({ type: 'app', sub: '', common_name: clientsService.cli }, {}, autreCle)), undefined);
+  assert.equal(await lireAvec(jeton({ type: 'app', sub: '', common_name: clientsService.cli, exp: 1 })), undefined);
+  assert.equal(await lireAvec(jeton({ type: 'app', sub: '', common_name: clientsService.cli, aud: ['b'.repeat(64)] })), undefined);
+});
+
+test('à travers la passerelle, trois Service Tokens lisent chacun leur fil et le projet partagé, sans en-tête non signé',
+  async (t) => {
+    const fils = Object.fromEntries(Object.keys(clientsService).map((canal) =>
+      [canal, { projet: 'projet-' + canal, session: 'fil-' + canal, epoque: 'epoque-' + canal }]));
+    const commun = { projet: 'projet-commun', session: 'fil-commun', epoque: 'epoque-commun' };
+    const authentification = await creerAuthentification({
+      comptes: [{ identifiant: 'proprietaire', secret: 'secret-synthetique-local', projets: [commun.projet] }],
+    });
+    const journal = [];
+    const pont = await demarrerPontLoopback({ origineHttps, authentification, envoyer: assert.fail, accesCloudflare: {
+      verifier: creerVerificationAccess({ emetteur, audience, chargerCles: async () => ({ keys: [jwk] }) }),
+      comptes: [{ email: 'proprietaire@example.invalid', identifiant: 'proprietaire', projets: [commun.projet] }],
+      services: Object.entries(clientsService).map(([canal, clientId]) =>
+        ({ canal, clientId, identifiant: 'agent-' + canal, projets: [fils[canal].projet, commun.projet] })),
+      journaliser: (evenement) => journal.push(evenement),
+    } });
+    t.after(() => pont.fermer());
+    for (const fil of [...Object.values(fils), commun]) pont.ouvrirSession(fil);
+    const portPont = Number(new URL(pont.url).port);
+    const relayes = [];
+    const { appeler } = await monterSurPort(t, portPont, {
+      appelerAmont(options, recevoir) {
+        relayes.push(options.headers);
+        return request({ ...options, port: portPont }, recevoir);
+      },
+    });
+    const host = new URL(origineHttps).host;
+    const secretClient = 'secret-synthetique-de-service';
+    const nonSignes = { 'cf-access-client-id': clientsService.cli, 'cf-access-client-secret': secretClient,
+      'cf-access-authenticated-user-email': 'proprietaire@example.invalid', 'x-oxx-identite': 'agent-cli' };
+    const journalDe = (fil) => '/journal?' + new URLSearchParams({ projet: fil.projet, session: fil.session });
+    async function statut(route, headers, attendu, verdict) {
+      const reponse = await appeler(route, 'GET', headers);
+      const corps = JSON.parse(await lire(reponse));
+      assert.equal(reponse.statusCode, attendu, route);
+      if (verdict) assert.deepEqual(corps, { verdict });
+      return corps;
+    }
+
+    // Client ID/Secret seuls : la passerelle refuse avant le pont.
+    await statut('/sessions', { host, ...nonSignes }, 403, 'acces_interdit');
+    await statut(journalDe(fils.cli), { host, ...nonSignes }, 403, 'acces_interdit');
+    assert.equal(relayes.length, 0);
+
+    for (const canal of Object.keys(clientsService)) {
+      // Assertion signée du canal courant, en-têtes non signés du canal CLI : seul le signé compte.
+      const { 'x-oxx-identite': _, ...clientNonSigne } = nonSignes;
+      const headers = { host, 'cf-access-jwt-assertion': jeton({ type: 'app', sub: '', common_name: clientsService[canal] }),
+        ...clientNonSigne };
+      const { sessions } = await statut('/sessions', headers, 200);
+      assert.deepEqual(sessions.map(({ projet }) => projet).sort(), [commun.projet, fils[canal].projet].sort());
+      assert.equal((await statut(journalDe(fils[canal]), headers, 200)).epoque, fils[canal].epoque);
+      assert.equal((await statut(journalDe(commun), headers, 200)).epoque, commun.epoque);
+      for (const autre of Object.keys(clientsService).filter((nom) => nom !== canal)) {
+        await statut(journalDe(fils[autre]), headers, 403, 'projet_interdit');
+      }
+      await statut(journalDe(fils[canal]), { ...headers, 'x-oxx-identite': canal === 'cli' ? 'agent-windows' : 'agent-cli' },
+        409, 'identite_modifiee');
+    }
+    await statut('/sessions', { host, 'cf-access-jwt-assertion':
+      jeton({ type: 'app', sub: '', common_name: clientsService.cli }, {}, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey) },
+    403, 'acces_interdit');
+
+    assert.ok(relayes.length > 0);
+    for (const headers of relayes) {
+      for (const nom of ['cf-access-client-id', 'cf-access-client-secret', 'cf-access-authenticated-user-email']) {
+        assert.equal(headers[nom], undefined, 'En-tête client relayé : ' + nom);
+      }
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual([...new Set(journal.map(({ identifiant }) => identifiant))].sort(),
+      ['agent-cli', 'agent-navigateur', 'agent-windows']);
+    const texteJournal = JSON.stringify(journal);
+    for (const interdit of [...Object.values(clientsService), secretClient, '@', 'cf-access']) {
+      assert.equal(texteJournal.includes(interdit), false, 'Le journal contient une valeur interdite.');
+    }
+  });
+
 test('refuse avant le relais les hôtes, origines, cibles et jetons invalides', async (t) => {
   let passages = 0;
   let demandesCles = 0;

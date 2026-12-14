@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { creerVerificationAccess, lireServicesAccess } from './acces-cloudflare.mjs';
 import { creerAuthentification } from './authentification.mjs';
-import { demarrerPontLoopback, indexerComptesCloudflare } from './pont-loopback.mjs';
+import { demarrerPontLoopback, indexerComptesCloudflare, indexerServicesCloudflare } from './pont-loopback.mjs';
 import { ouvrirLiaisonFilsLabo } from './liaison-fils-labo.mjs';
 
 const a = { projet: 'projet-A', session: 'session-A', epoque: 'app-1' };
@@ -1123,5 +1124,307 @@ test('le service refuse au démarrage une configuration Access ambiguë ou inval
     const sortie = demarrer(env);
     assert.match(sortie, attendu);
     assert.equal(/premiere@|seconde@|PREMIERE@/u.test(sortie), false);
+  }
+});
+
+// Identités de service Access (Service Tokens) : Client ID, clés, émetteur et assertions de copie uniquement.
+// La forme common_name/sub vide suit la documentation Cloudflare ; celle du compte réel reste à mesurer.
+const emetteurCopie = 'https://copie.cloudflareaccess.com';
+const audienceCopie = 'c'.repeat(64);
+const paireCopie = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwkCopie = { ...paireCopie.publicKey.export({ format: 'jwk' }), kid: 'cle-copie', alg: 'RS256', use: 'sig' };
+const autreCleCopie = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+function signerCopie(charge, { cle = paireCopie.privateKey, entete = {} } = {}) {
+  const encoder = (objet) => Buffer.from(JSON.stringify(objet)).toString('base64url');
+  const donnees = encoder({ alg: 'RS256', kid: jwkCopie.kid, ...entete }) + '.' + encoder({
+    iss: emetteurCopie, aud: [audienceCopie], exp: Math.floor(Date.now() / 1000) + 300, type: 'app', ...charge });
+  return donnees + '.' + sign('RSA-SHA256', Buffer.from(donnees), cle).toString('base64url');
+}
+const clientCli = '0'.repeat(31) + '1.access';
+const clientWindows = '0'.repeat(31) + '2.access';
+const clientNavigateur = '0'.repeat(31) + '3.access';
+const clientInconnu = '0'.repeat(31) + '9.access';
+const secretClientCopie = 'secret-synthetique-jamais-journalise';
+const jwtService = (clientId, charge = {}, options) => signerCopie({ sub: '', common_name: clientId, ...charge }, options);
+const jwtHumain = (email, charge = {}) => signerCopie({ email, sub: 'sujet-' + email.split('@')[0], ...charge });
+const servicesCopie = [
+  { canal: 'cli', clientId: clientCli, identifiant: 'agent-cli', projets: [a.projet] },
+  { canal: 'windows', clientId: clientWindows, identifiant: 'agent-windows', projets: [b.projet] },
+  // a.projet est explicitement partagé entre l’agent CLI, l’agent navigateur et le compte humain.
+  { canal: 'navigateur', clientId: clientNavigateur, identifiant: 'agent-navigateur', projets: [a.projet] },
+];
+
+async function ouvrirServicesAccess(t, { services = servicesCopie, envois = [], journal } = {}) {
+  const authentification = await creerAuthentification({
+    comptes: [{ identifiant: identifiantLocal, secret: randomBytes(32).toString('base64url'), projets: [a.projet, b.projet] }],
+  });
+  const pont = await demarrerPontLoopback({
+    envoyer: (...args) => envois.push(args), authentification, origineHttps: originePublique,
+    accesCloudflare: {
+      verifier: creerVerificationAccess({ emetteur: emetteurCopie, audience: audienceCopie,
+        chargerCles: async () => ({ keys: [jwkCopie] }) }),
+      comptes: [{ email: emailPremiere, identifiant: 'humain-1', projets: [a.projet] }],
+      services,
+      ...(journal && { journaliser: (evenement) => journal.push(evenement) }),
+    },
+  });
+  t.after(() => pont.fermer());
+  const journalA = pont.ouvrirSession(a);
+  demander(journalA, a);
+  demander(pont.ouvrirSession(b), b);
+
+  function ouvrir(route, assertion, { corps, headers = {}, attendreCorps = false } = {}) {
+    const body = corps && JSON.stringify(corps);
+    const requete = request(new URL(route, pont.url), {
+      method: corps ? 'POST' : 'GET', signal: AbortSignal.timeout(5000), headers: {
+        Host: hotePublic,
+        ...(assertion && { 'Cf-Access-Jwt-Assertion': assertion }),
+        ...(corps && { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), Origin: originePublique }),
+        ...(attendreCorps && { Expect: '100-continue' }), ...headers,
+      },
+    });
+    const resultat = once(requete, 'response').then(async ([reponse]) => {
+      const morceaux = [];
+      for await (const morceau of reponse) morceaux.push(morceau);
+      const texte = Buffer.concat(morceaux).toString('utf8');
+      assert.equal(texte.includes('@') || texte.includes('.access'), false, 'Une réponse publie une adresse ou un Client ID.');
+      return { statut: reponse.statusCode, corps: JSON.parse(texte) };
+    });
+    if (!attendreCorps) requete.end(body);
+    return { requete, body, resultat };
+  }
+  return { pont, journalA, ouvrir, appeler: (route, assertion, options) => ouvrir(route, assertion, options).resultat };
+}
+
+test('les identités de service sont bornées à trois canaux distincts, sans fusion avec les comptes e-mail', async () => {
+  const index = indexerServicesCloudflare(servicesCopie);
+  assert.deepEqual([...index.keys()], [clientCli, clientWindows, clientNavigateur]);
+  assert.deepEqual([...index.values()].map(({ canal, identifiant, revoque }) => [canal, identifiant, revoque]),
+    [['cli', 'agent-cli', false], ['windows', 'agent-windows', false], ['navigateur', 'agent-navigateur', false]]);
+  assert.equal(indexerServicesCloudflare([{ ...servicesCopie[0], projets: [] }]).get(clientCli).projets.size, 0);
+  assert.equal(indexerServicesCloudflare([{ ...servicesCopie[0], revoque: true }]).get(clientCli).revoque, true);
+  const [cli, windows, navigateur] = servicesCopie;
+  for (const [services, options] of [
+    [undefined], [[]], [[null]], [['texte']], [[[cli]]],
+    [[cli, windows, navigateur, { ...cli, canal: 'autre', clientId: clientInconnu, identifiant: 'agent-4' }]],
+    [[cli, { ...windows, canal: 'cli' }]],
+    [[cli, { ...windows, clientId: cli.clientId }]],
+    [[cli, { ...windows, clientId: cli.clientId.toUpperCase() }]],
+    [[cli, { ...windows, identifiant: cli.identifiant }]],
+    [[cli], { identifiantsReserves: new Set([cli.identifiant]) }],
+    [[{ ...cli, canal: 'mobile' }]],
+    [[{ ...cli, role: 'admin' }]],
+    [[{ ...cli, email: emailPremiere }]],
+    [[{ ...cli, secret: secretClientCopie }]],
+    [[{ canal: 'cli', clientId: cli.clientId, identifiant: cli.identifiant }]],
+    [[{ ...cli, clientId: emailPremiere }]],
+    [[{ ...cli, clientId: 'a'.repeat(129) }]],
+    [[{ ...cli, clientId: ' ' + cli.clientId }]],
+    [[{ ...cli, identifiant: 'x'.repeat(129) }]],
+    [[{ ...cli, identifiant: 'agent\u0000' }]],
+    [[{ ...cli, projets: a.projet }]],
+    [[{ ...cli, projets: [a.projet, a.projet] }]],
+    [[{ ...cli, projets: Array.from({ length: 65 }, (_, i) => 'projet-' + i) }]],
+    [[{ ...cli, projets: ['p'.repeat(129)] }]],
+    [[{ ...cli, revoque: 'oui' }]],
+  ]) {
+    assert.throws(() => indexerServicesCloudflare(services, options), (erreur) => {
+      assert.match(erreur.message, /^Services? Cloudflare Access invalides?/u);
+      assert.equal(/\.access|agent-|@|secret-/u.test(erreur.message), false);
+      return true;
+    });
+  }
+  // Au démarrage : un identifiant OXX de service ne peut pas reprendre celui d’un compte e-mail.
+  const authentification = await creerAuthentification({
+    comptes: [{ identifiant: identifiantLocal, secret: randomBytes(32).toString('base64url'), projets: [a.projet] }],
+  });
+  try {
+    for (const accesCloudflare of [
+      { verifier: assert.fail, comptes: [{ email: emailPremiere, identifiant: 'agent-cli', projets: [] }], services: servicesCopie },
+      { verifier: assert.fail, comptes: [{ email: emailPremiere, identifiant: 'humain-1', projets: [] }], services: servicesCopie,
+        journaliser: 'console' },
+    ]) {
+      await assert.rejects(demarrerPontLoopback({ envoyer: assert.fail, authentification, origineHttps: originePublique,
+        accesCloudflare }), /Service Cloudflare Access invalide|Journal des accès/u);
+    }
+  } finally { authentification.fermer(); }
+});
+
+test('trois identités de service signées gardent leur périmètre et seule une assertion signée accorde un droit', async (t) => {
+  const envois = [];
+  const journal = [];
+  const { appeler } = await ouvrirServicesAccess(t, { envois, journal });
+  const cibleA = new URLSearchParams({ projet: a.projet, session: a.session });
+  const cibleB = new URLSearchParams({ projet: b.projet, session: b.session });
+  const [jwtCli, jwtWindows, jwtNavigateur] = [clientCli, clientWindows, clientNavigateur].map((client) => jwtService(client));
+
+  for (const [jwt, identifiant, projets] of [[jwtCli, 'agent-cli', [a.projet]], [jwtWindows, 'agent-windows', [b.projet]],
+    [jwtNavigateur, 'agent-navigateur', [a.projet]]]) {
+    assert.deepEqual((await appeler('/configuration', jwt)).corps, { authentification: true, tours: false, accesCloudflare: true });
+    assert.deepEqual((await appeler('/auth/renouveler', jwt, { corps: {} })).corps, { identifiant });
+    assert.deepEqual((await appeler('/sessions', jwt)).corps.sessions.map(({ projet }) => projet), projets);
+  }
+  assert.equal((await appeler('/journal?' + cibleA, jwtCli)).statut, 200);
+  assert.equal((await appeler('/journal?' + cibleB, jwtWindows)).statut, 200);
+  verifier(await appeler('/journal?' + cibleB, jwtCli), 403, 'projet_interdit');
+  verifier(await appeler('/journal?' + cibleB, jwtNavigateur), 403, 'projet_interdit');
+  verifier(await appeler('/journal?' + cibleA, jwtWindows), 403, 'projet_interdit');
+  verifier(await appeler('/confirmation?' + cibleA, jwtWindows, { corps: confirmation }), 403, 'projet_interdit');
+
+  // Parcours humain inchangé, sans fusion avec les services.
+  assert.deepEqual((await appeler('/auth/renouveler', jwtHumain(emailPremiere), { corps: {} })).corps, { identifiant: 'humain-1' });
+  verifier(await appeler('/journal?' + cibleB, jwtHumain(emailPremiere)), 403, 'projet_interdit');
+
+  // L’en-tête Web de cohérence s’applique aux services sans rien accorder.
+  assert.equal((await appeler('/journal?' + cibleA, jwtNavigateur, { headers: { 'X-Oxx-Identite': 'agent-navigateur' } })).statut, 200);
+  for (const autre of ['agent-cli', 'humain-1']) {
+    verifier(await appeler('/journal?' + cibleA, jwtNavigateur, { headers: { 'X-Oxx-Identite': autre } }), 409, 'identite_modifiee');
+  }
+  verifier(await appeler('/journal?' + cibleB, jwtNavigateur, { headers: { 'X-Oxx-Identite': 'agent-navigateur' } }),
+    403, 'projet_interdit');
+
+  // Assertions signées mais sans association exacte : aucun droit (pas de repli sur la casse).
+  for (const assertion of [jwtService(clientInconnu), jwtService(clientCli.toUpperCase()), jwtHumain(emailTierce)]) {
+    verifier(await appeler('/auth/renouveler', assertion, { corps: {} }), 403, 'aucun_projet');
+    verifier(await appeler('/sessions', assertion), 403, 'aucun_projet');
+    verifier(await appeler('/journal?' + cibleA, assertion), 403, 'aucun_projet');
+    verifier(await appeler('/confirmation?' + cibleA, assertion, { corps: confirmation }), 403, 'aucun_projet');
+  }
+
+  // Absente, ambiguë, mal formée, forgée, expirée, hors audience ou émetteur, trop grande : personne n’est identifié.
+  const tropGrande = jwtService(clientCli, { remplissage: 'x'.repeat(6200) });
+  assert.ok(tropGrande.length > 8192);
+  for (const assertion of [
+    undefined,
+    jwtService(clientCli, { email: emailPremiere }),
+    jwtHumain(emailPremiere, { common_name: clientCli }),
+    jwtService(clientCli, { sub: 'sujet-inattendu' }),
+    jwtService(clientCli, { type: 'org' }),
+    jwtService('a'.repeat(129)),
+    jwtService(clientCli, {}, { cle: autreCleCopie }),
+    jwtService(clientCli, {}, { entete: { alg: 'none' } }),
+    jwtService(clientCli, { exp: Math.floor(Date.now() / 1000) - 1 }),
+    jwtService(clientCli, { aud: ['d'.repeat(64)] }),
+    jwtService(clientCli, { iss: 'https://autre.cloudflareaccess.com' }),
+    tropGrande,
+  ]) {
+    verifier(await appeler('/sessions', assertion), 401, 'authentification_requise');
+    verifier(await appeler('/confirmation?' + cibleA, assertion, { corps: confirmation }), 401, 'authentification_requise');
+  }
+
+  // En-têtes client non signés (Client ID/Secret, e-mail relayé) : ignorés, ils n’ouvrent ni n’étendent rien.
+  const nonSignes = { 'Cf-Access-Client-Id': clientCli, 'Cf-Access-Client-Secret': secretClientCopie,
+    'Cf-Access-Authenticated-User-Email': emailPremiere };
+  verifier(await appeler('/sessions', undefined, { headers: { ...nonSignes, 'X-Oxx-Identite': 'agent-cli' } }),
+    401, 'authentification_requise');
+  verifier(await appeler('/journal?' + cibleA, jwtWindows, { headers: nonSignes }), 403, 'projet_interdit');
+  verifier(await appeler('/confirmation?' + cibleA, jwtService(clientInconnu), { corps: confirmation, headers: nonSignes }),
+    403, 'aucun_projet');
+  assert.deepEqual(envois, []);
+
+  // Journal : trois identités distinctes, sans assertion, Client ID, secret, adresse ni paramètre de requête.
+  await appeler('/configuration', jwtCli);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(Object.keys(journal[0]).sort(), ['canal', 'identifiant', 'methode', 'nature', 'route', 'statut']);
+  for (const [identifiant, canal] of [['agent-cli', 'cli'], ['agent-windows', 'windows'], ['agent-navigateur', 'navigateur']]) {
+    const evenements = journal.filter((evenement) => evenement.identifiant === identifiant);
+    assert.ok(evenements.length > 0);
+    assert.ok(evenements.every((evenement) => evenement.nature === 'service' && evenement.canal === canal));
+  }
+  assert.ok(journal.filter(({ identifiant }) => identifiant === 'humain-1').every(({ nature, canal }) => nature === 'humain' && canal === null));
+  assert.ok(journal.some(({ nature, identifiant, statut }) => nature === 'service' && identifiant === null && statut === 403));
+  assert.ok(journal.some(({ nature, statut }) => nature === 'anonyme' && statut === 401));
+  const texteJournal = JSON.stringify(journal);
+  for (const interdit of [clientCli, clientWindows, clientNavigateur, clientInconnu, '.access', jwtCli, secretClientCopie,
+    '@', a.session, '?']) {
+    assert.equal(texteJournal.includes(interdit), false, 'Le journal contient une valeur interdite.');
+  }
+});
+
+test('un projet explicitement partagé par deux services et un humain garde un seul fil et une seule confirmation', async (t) => {
+  const envois = [];
+  const { appeler } = await ouvrirServicesAccess(t, { envois });
+  const cibleA = new URLSearchParams({ projet: a.projet, session: a.session });
+  const [jwtCli, jwtWindows, jwtNavigateur] = [clientCli, clientWindows, clientNavigateur].map((client) => jwtService(client));
+  const humain = jwtHumain(emailPremiere);
+  for (const jwt of [jwtCli, jwtNavigateur, humain]) {
+    assert.deepEqual((await appeler('/sessions', jwt)).corps, { sessions: [{ projet: a.projet, session: a.session, titre: a.session }] });
+  }
+  verifier(await appeler('/journal?' + cibleA, jwtWindows), 403, 'projet_interdit');
+  verifier(await appeler('/confirmation?' + cibleA, jwtCli, { corps: confirmation }), 200, 'envoyee');
+  verifier(await appeler('/confirmation?' + cibleA, jwtNavigateur, { corps: confirmation }), 409, 'demande_indisponible');
+  verifier(await appeler('/confirmation?' + cibleA, humain, { corps: confirmation }), 409, 'demande_indisponible');
+  verifier(await appeler('/confirmation?' + cibleA, jwtWindows, { corps: confirmation }), 403, 'projet_interdit');
+  assert.equal(envois.length, 1);
+  assert.deepEqual(envois[0][0], { ...a, tour: confirmation.tour });
+  const vues = await Promise.all([jwtCli, jwtNavigateur, humain].map((jwt) => appeler('/journal?' + cibleA, jwt)));
+  assert.ok(vues.every(({ statut, corps }) => statut === 200 && corps.elements.length === 1));
+  assert.deepEqual(vues[1].corps.elements, vues[0].corps.elements);
+  assert.deepEqual(vues[2].corps.elements, vues[0].corps.elements);
+});
+
+test('révocation et expiration d’un service sont recoupées après le corps et avant tout effet', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const envois = [];
+  const services = [servicesCopie[0], { ...servicesCopie[1], projets: [a.projet], revoque: true }, servicesCopie[2]];
+  const { pont, ouvrir, appeler, journalA } = await ouvrirServicesAccess(t, { services, envois });
+  const cibleA = new URLSearchParams({ projet: a.projet, session: a.session });
+  const jwtWindows = jwtService(clientWindows);
+  for (const resultat of [
+    await appeler('/configuration', jwtWindows), await appeler('/sessions', jwtWindows),
+    await appeler('/auth/renouveler', jwtWindows, { corps: {} }), await appeler('/journal?' + cibleA, jwtWindows),
+    await appeler('/confirmation?' + cibleA, jwtWindows, { corps: confirmation }),
+  ]) verifier(resultat, 403, 'acces_revoque');
+
+  async function suspendre(assertion, pendant) {
+    const { requete, body, resultat } = ouvrir('/confirmation?' + cibleA, assertion, { corps: confirmation, attendreCorps: true });
+    const attente = once(requete, 'continue');
+    requete.flushHeaders();
+    await Promise.race([attente, resultat]);
+    pendant();
+    requete.end(body);
+    return resultat;
+  }
+  const jwtCli = jwtService(clientCli);
+  verifier(await suspendre(jwtCli, () => assert.equal(pont.revoquerServiceAccess('agent-cli'), true)), 403, 'acces_revoque');
+  verifier(await appeler('/sessions', jwtCli), 403, 'acces_revoque');
+  assert.equal(pont.revoquerServiceAccess('identifiant-absent'), false);
+  // Le navigateur n’est pas touché par la révocation du CLI, puis son assertion expire pendant le transit du corps.
+  const jwtNavigateur = jwtService(clientNavigateur);
+  assert.equal((await appeler('/journal?' + cibleA, jwtNavigateur)).statut, 200);
+  verifier(await suspendre(jwtNavigateur, () => t.mock.timers.setTime(Date.now() + 301_000)), 401, 'authentification_requise');
+  assert.deepEqual(envois, []);
+  assert.equal(journalA.lire({ session: a.session }).elements[0].etat, 'attente');
+});
+
+test('la configuration privée des services se lit depuis un chemin absolu borné sans citer son contenu', async (t) => {
+  const dossier = await mkdtemp(join(tmpdir(), 'oxx-services-access-'));
+  t.after(() => rm(dossier, { recursive: true, force: true }));
+  const valide = JSON.stringify({ version: 1, services: servicesCopie });
+  const chemin = join(dossier, 'services-access.json');
+  await writeFile(chemin, valide);
+  const services = await lireServicesAccess(chemin);
+  assert.deepEqual(services, servicesCopie);
+  assert.equal(indexerServicesCloudflare(services).size, 3);
+  await mkdir(join(dossier, 'repertoire.json'));
+  for (const [fichier, contenu] of [
+    ['services-access.json', undefined],
+    [join(dossier, 'services-access.txt'), valide],
+    [join(dossier, 'absent.json'), undefined],
+    [join(dossier, 'repertoire.json'), undefined],
+    [join(dossier, 'trop-grand.json'), valide + ' '.repeat(16_384)],
+    [join(dossier, 'malforme.json'), '{"version":1,"services":[{"clientId":"' + clientCli + '"'],
+    [join(dossier, 'latin1.json'), Buffer.from([0x7b, 0xe9, 0x7d])],
+    [join(dossier, 'version.json'), JSON.stringify({ version: 2, services: servicesCopie })],
+    [join(dossier, 'cle-inconnue.json'), JSON.stringify({ version: 1, services: servicesCopie, secret: secretClientCopie })],
+    [join(dossier, 'liste.json'), JSON.stringify(servicesCopie)],
+  ]) {
+    if (contenu !== undefined) await writeFile(fichier, contenu);
+    await assert.rejects(lireServicesAccess(fichier), (erreur) => {
+      assert.match(erreur.message, /services Access/u);
+      assert.equal(erreur.message.includes(clientCli) || erreur.message.includes(dossier) ||
+        erreur.message.includes(secretClientCopie), false);
+      return true;
+    });
   }
 });

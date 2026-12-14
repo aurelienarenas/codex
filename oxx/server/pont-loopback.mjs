@@ -1,5 +1,6 @@
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { formeIdentifiantService } from './acces-cloudflare.mjs';
 import { creerJournalConversation } from './journal-conversation.mjs';
 import { rapprocherConfirmationNative } from './projection-confirmation-native-labo.mjs';
 
@@ -106,6 +107,43 @@ export function indexerComptesCloudflare(comptes) {
   return index;
 }
 
+// Identités de service Access (Service Tokens) : au plus une par canal, trois au total, indexées par le Client ID
+// signé dans common_name. Index distinct des comptes e-mail : aucun identifiant OXX commun, aucune fusion.
+// Les messages d’erreur ne citent ni Client ID ni identifiant.
+export const canauxServicesAccess = Object.freeze(['cli', 'windows', 'navigateur']);
+const maxProjetsService = 64;
+const clesService = new Set(['canal', 'clientId', 'identifiant', 'projets', 'revoque']);
+export function indexerServicesCloudflare(services, { identifiantsReserves = new Set() } = {}) {
+  if (!Array.isArray(services) || services.length === 0 || services.length > canauxServicesAccess.length) {
+    throw new TypeError('Services Cloudflare Access invalides.');
+  }
+  const index = new Map();
+  const canaux = new Set();
+  const clients = new Set();
+  const identifiants = new Set();
+  for (const service of services) {
+    const cles = service && typeof service === 'object' && !Array.isArray(service) &&
+      Object.getPrototypeOf(service) === Object.prototype ? Object.keys(service) : [];
+    const { canal, clientId, identifiant, projets, revoque = false } =
+      service && cles.every((cle) => clesService.has(cle)) ? service : {};
+    if (!canauxServicesAccess.includes(canal) || canaux.has(canal) ||
+        typeof clientId !== 'string' || !formeIdentifiantService.test(clientId) || clients.has(clientId.toLowerCase()) ||
+        !chaineRenseignee(identifiant) || identifiant.length > 128 || /\p{C}/u.test(identifiant) ||
+        identifiants.has(identifiant) || identifiantsReserves.has(identifiant) ||
+        !Array.isArray(projets) || projets.length > maxProjetsService ||
+        !projets.every((projet) => chaineRenseignee(projet) && projet.length <= 128) ||
+        new Set(projets).size !== projets.length || typeof revoque !== 'boolean') {
+      throw new TypeError('Service Cloudflare Access invalide ou ambigu.');
+    }
+    canaux.add(canal);
+    clients.add(clientId.toLowerCase());
+    identifiants.add(identifiant);
+    index.set(clientId, { service: true, canal, identifiant, revoque,
+      projets: new Map(projets.map((projet) => [projet, {}])) });
+  }
+  return index;
+}
+
 export async function demarrerPontLoopback({
   envoyer, ressourcesDemo = new Map(), tours, maintenant = () => performance.now(),
   authentification, origineHttps, accesCloudflare, moteur,
@@ -141,6 +179,15 @@ export async function demarrerPontLoopback({
   }
   const verifierCloudflare = accesCloudflare?.verifier;
   const comptesCloudflare = accesCloudflare && indexerComptesCloudflare(accesCloudflare.comptes);
+  const servicesCloudflare = accesCloudflare?.services === undefined ? new Map()
+    : indexerServicesCloudflare(accesCloudflare.services,
+      { identifiantsReserves: new Set([...comptesCloudflare.values()].map(({ identifiant }) => identifiant)) });
+  const journaliserAcces = accesCloudflare?.journaliser;
+  if (journaliserAcces !== undefined && typeof journaliserAcces !== 'function') {
+    throw new TypeError('Journal des accès Cloudflare invalide.');
+  }
+  // Étiquette de journal par réponse publique : nature, canal et identifiant OXX seulement.
+  const etiquettesAcces = new WeakMap();
   const droits = new Map();
   const sessions = new Map();
   let fermeture;
@@ -225,25 +272,50 @@ export async function demarrerPontLoopback({
   async function lireIdentiteCloudflare(requete) {
     const preuve = await verifierCloudflare(requete);
     if (!preuve) return;
-    const { assertion, email, sujet, expiration } = preuve;
-    if (chaineRenseignee(assertion) && typeof email === 'string' && /^[^\s@]+@[^\s@]+$/u.test(email) &&
-        chaineRenseignee(sujet) && Number.isFinite(expiration) && expiration > Date.now()) {
+    const { assertion, email, sujet, service, expiration } = preuve;
+    if (!chaineRenseignee(assertion) || !Number.isFinite(expiration) || expiration <= Date.now()) return;
+    // Exactement une forme : humaine (e-mail + sujet) ou service (Client ID signé). Jamais les deux.
+    if (service === undefined && typeof email === 'string' && /^[^\s@]+@[^\s@]+$/u.test(email) && chaineRenseignee(sujet)) {
       return { assertion, email, sujet, expiration };
+    }
+    if (email === undefined && sujet === undefined && typeof service === 'string' && formeIdentifiantService.test(service)) {
+      return { assertion, service, expiration };
     }
   }
 
-  async function confirmerIdentiteCloudflare(requete, reponse, identite) {
+  function compteCloudflare(identite) {
+    if (!identite) return;
+    return identite.service === undefined ? comptesCloudflare.get(identite.email) : servicesCloudflare.get(identite.service);
+  }
+
+  // Recoupe après lecture du corps et avant tout effet : même assertion signée, même compte, compte non révoqué.
+  async function confirmerIdentiteCloudflare(requete, reponse, identite, compte) {
     const actuelle = await lireIdentiteCloudflare(requete);
     if (!actuelle || identite.expiration <= Date.now()) {
       refuser(reponse, 401, 'authentification_requise');
       return false;
     }
     if (actuelle.assertion !== identite.assertion || actuelle.email !== identite.email ||
-        actuelle.sujet !== identite.sujet || actuelle.expiration !== identite.expiration) {
+        actuelle.sujet !== identite.sujet || actuelle.service !== identite.service ||
+        actuelle.expiration !== identite.expiration || compteCloudflare(actuelle) !== compte) {
       refuser(reponse, 409, 'autorisation_modifiee');
       return false;
     }
+    if (compte?.revoque) {
+      refuser(reponse, 403, 'acces_revoque');
+      return false;
+    }
     return true;
+  }
+
+  function revoquerServiceAccess(identifiant) {
+    for (const service of servicesCloudflare.values()) {
+      if (service.identifiant === identifiant) {
+        service.revoque = true;
+        return true;
+      }
+    }
+    return false;
   }
 
   async function traiter(requete, reponse) {
@@ -279,8 +351,17 @@ export async function demarrerPontLoopback({
       return terminer(reponse, 200, { service: 'oxx', version: 1, lecture, tours: etat });
     }
     const identite = publique ? await lireIdentiteCloudflare(requete) : undefined;
+    const compte = compteCloudflare(identite);
+    if (publique) {
+      etiquettesAcces.set(reponse, {
+        nature: !identite ? 'anonyme' : identite.service === undefined ? 'humain' : 'service',
+        canal: compte?.canal ?? null, identifiant: compte?.identifiant ?? null,
+        methode: requete.method, route: cible.pathname.slice(0, 128),
+      });
+    }
     if (publique && !identite) return refuser(reponse, 401, 'authentification_requise');
-    const compte = identite && comptesCloudflare.get(identite.email);
+    if (publique && compte?.revoque) return refuser(reponse, 403, 'acces_revoque');
+    const projetsDuCompte = () => (compte && !compte.revoque ? compte.projets : undefined);
     // Refus seulement : une identité attendue conforme ne dispense d’aucun contrôle de droit qui suit.
     const identiteLieeRefusee = () => {
       if (!publique) return false;
@@ -309,8 +390,8 @@ export async function demarrerPontLoopback({
         return refuser(reponse, 400, 'corps_invalide');
       }
       if (publique) {
-        if (!(await confirmerIdentiteCloudflare(requete, reponse, identite))) return;
-        if (!compte?.projets.size) return refuser(reponse, 403, 'aucun_projet');
+        if (!(await confirmerIdentiteCloudflare(requete, reponse, identite, compte))) return;
+        if (!projetsDuCompte()?.size) return refuser(reponse, 403, 'aucun_projet');
         return terminer(reponse, 200, { identifiant: compte.identifiant });
       }
       const resultat = await authentification.traiter(cible.pathname, corps, requete.headers.cookie);
@@ -327,10 +408,10 @@ export async function demarrerPontLoopback({
       return;
     }
     const jeton = !publique && /^Bearer ([A-Za-z0-9._~-]+)$/i.exec(requete.headers.authorization ?? '')?.[1];
-    const projetsCourants = () => publique ? compte?.projets : projetsActifs(jeton);
+    const projetsCourants = () => publique ? projetsDuCompte() : projetsActifs(jeton);
     if (requete.method === 'GET' && cible.pathname === '/sessions') {
       if (identiteLieeRefusee()) return;
-      if (publique && !compte?.projets.size) return refuser(reponse, 403, 'aucun_projet');
+      if (publique && !projetsDuCompte()?.size) return refuser(reponse, 403, 'aucun_projet');
       const projets = projetsCourants();
       if (!projets) return refuser(reponse, 401, 'authentification_requise');
       const liaisons = lireLiaisonFilsLabo && new Map([...projets.keys()].map((projet) =>
@@ -356,7 +437,7 @@ export async function demarrerPontLoopback({
         parametres.getAll('session').length !== 1) {
       return refuser(reponse, 400, 'cible_invalide');
     }
-    if (publique && !compte?.projets.size) return refuser(reponse, 403, 'aucun_projet');
+    if (publique && !projetsDuCompte()?.size) return refuser(reponse, 403, 'aucun_projet');
     const autorisation = verifierDroits(reponse, projetsCourants(), projet);
     if (!autorisation) return;
 
@@ -415,7 +496,7 @@ export async function demarrerPontLoopback({
     if (requete.headers.expect?.toLowerCase() === '100-continue') reponse.writeContinue();
     const corps = await lireJson(requete, reponse);
     if (!corps) return;
-    if (publique && !(await confirmerIdentiteCloudflare(requete, reponse, identite))) return;
+    if (publique && !(await confirmerIdentiteCloudflare(requete, reponse, identite, compte))) return;
     const autorisationActuelle = verifierDroits(reponse, projetsCourants(), projet);
     if (!autorisationActuelle) return;
     if (autorisationActuelle !== autorisation) {
@@ -466,6 +547,14 @@ export async function demarrerPontLoopback({
   }
 
   function traiterHttp(requete, reponse) {
+    if (journaliserAcces) {
+      reponse.once('finish', () => {
+        const etiquette = etiquettesAcces.get(reponse);
+        if (!etiquette) return;
+        try { journaliserAcces(Object.freeze({ ...etiquette, statut: reponse.statusCode })); }
+        catch { /* Le journal ne modifie jamais la réponse. */ }
+      });
+    }
     traiter(requete, reponse).catch(() => {
       if (reponse.destroyed) return;
       if (reponse.headersSent) reponse.destroy();
@@ -494,5 +583,6 @@ export async function demarrerPontLoopback({
     return fermeture;
   }
 
-  return { url: `http://${hote}:${serveur.address().port}`, autoriser, revoquer, ouvrirSession, fermer };
+  return { url: `http://${hote}:${serveur.address().port}`, autoriser, revoquer, ouvrirSession, fermer,
+    revoquerServiceAccess };
 }

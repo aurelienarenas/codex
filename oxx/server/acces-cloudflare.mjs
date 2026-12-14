@@ -1,10 +1,41 @@
 import { createPublicKey, verify } from 'node:crypto';
+import { open } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 
 const enteteAssertion = 'cf-access-jwt-assertion';
 const nomCookieAccess = 'CF_Authorization=';
 const tailleMaxJeton = 8192;
 const dureeCacheMs = 3_600_000;
 const delaiEntreChargementsMs = 60_000;
+const tailleMaxConfigurationServices = 16_384;
+
+// Client ID d’un Service Token tel que signé par Access dans common_name (forme réelle à mesurer sur le compte).
+// Jamais une adresse : le caractère @ est exclu, ce qui sépare structurellement services et humains.
+export const formeIdentifiantService = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+
+// Configuration privée des identités de service : { "version": 1, "services": [...] }, chemin absolu .json.
+// Les erreurs ne reprennent ni le chemin ni le contenu (JSON.parse peut citer un extrait du fichier).
+export async function lireServicesAccess(chemin) {
+  if (typeof chemin !== 'string' || chemin.length > 1024 || !isAbsolute(chemin) || !/\.json$/iu.test(chemin)) {
+    throw new TypeError('Chemin de configuration des services Access invalide.');
+  }
+  let fichier;
+  try {
+    fichier = await open(chemin, 'r');
+    const etat = await fichier.stat();
+    if (!etat.isFile() || etat.size > tailleMaxConfigurationServices) throw new Error();
+    const octets = await fichier.readFile();
+    if (octets.length > tailleMaxConfigurationServices) throw new Error();
+    const valeur = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(octets));
+    const cles = valeur && typeof valeur === 'object' && !Array.isArray(valeur) ? Object.keys(valeur).sort().join(',') : '';
+    if (cles !== 'services,version' || valeur.version !== 1 || !Array.isArray(valeur.services)) throw new Error();
+    return valeur.services;
+  } catch {
+    throw new TypeError('Configuration des services Access illisible ou invalide.');
+  } finally {
+    await fichier?.close();
+  }
+}
 
 async function lireClesCloudflare(url) {
   const reponse = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
@@ -66,7 +97,7 @@ export function creerVerificationAccess({ emetteur, audience, chargerCles = lire
       const [entete, corps, signature] = assertion.split('.');
       const { alg, kid } = JSON.parse(Buffer.from(entete, 'base64url'));
       if (alg !== 'RS256' || typeof kid !== 'string' || !kid) return;
-      const { aud, exp, iss, nbf, type, email, sub } = JSON.parse(Buffer.from(corps, 'base64url'));
+      const { aud, exp, iss, nbf, type, email, sub, common_name: nomCommun } = JSON.parse(Buffer.from(corps, 'base64url'));
       const audiences = Array.isArray(aud) ? aud : [aud];
       const maintenant = Date.now();
       const expiration = typeof exp === 'number' ? exp * 1000 : NaN;
@@ -77,9 +108,14 @@ export function creerVerificationAccess({ emetteur, audience, chargerCles = lire
       const cle = cles.get(kid);
       if (!cle || Date.now() >= Math.min(expiration, dernierSucces + dureeCacheMs) ||
           !verify('RSA-SHA256', Buffer.from(entete + '.' + corps), cle, Buffer.from(signature, 'base64url'))) return;
-      const identite = type === 'app' && typeof email === 'string' && email.length <= 254 &&
+      // Humain : e-mail et sujet, sans common_name. Service : common_name seul, sans e-mail ni sujet renseigné.
+      // Une assertion portant les deux formes est ambiguë et n’identifie personne.
+      const identite = type === 'app' && nomCommun === undefined && typeof email === 'string' && email.length <= 254 &&
         /^[^\s@\p{C}]+@[^\s@\p{C}.]+(?:\.[^\s@\p{C}.]+)+$/u.test(email) &&
         typeof sub === 'string' && /^[A-Za-z0-9._:-]{1,255}$/u.test(sub);
+      const service = type === 'app' && email === undefined && (sub === undefined || sub === '') &&
+        typeof nomCommun === 'string' && formeIdentifiantService.test(nomCommun);
+      if (service) return { assertion, email: undefined, sujet: undefined, service: nomCommun, expiration };
       return { assertion, email: identite ? email : undefined, sujet: identite ? sub : undefined, expiration };
     } catch {
       return undefined;
