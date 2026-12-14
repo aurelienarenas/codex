@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 const sha = (valeur) => createHash('sha256').update(valeur).digest('hex');
 const empreinte = /^[a-f0-9]{64}$/u;
 const tailleMaximale = 256 * 1024;
+const bornesTour = new Set(['task_started', 'task_complete', 'turn_aborted']);
 
 export function rapprocherConfirmationNative({ projet, session, epoqueOrigine, revision, tour }, preuve) {
   const { tentative, trace } = preuve ?? {};
@@ -21,14 +22,21 @@ export function rapprocherConfirmationNative({ projet, session, epoqueOrigine, r
   if (meta?.type !== 'session_meta' || meta.payload?.id !== session ||
       evenements.some((ligne) => !ligne || typeof ligne !== 'object' || Array.isArray(ligne) ||
         typeof ligne.type !== 'string' || ligne.type === 'session_meta')) return;
-  const debuts = evenements.filter((ligne) => ligne.type === 'event_msg' && ligne.payload?.type === 'task_started');
-  if (debuts.length !== 1 || debuts[0].payload.turn_id !== tour) return;
-
+  let debut = -1;
+  let fin = evenements.length;
   const indices = [];
   for (const [index, ligne] of evenements.entries()) {
+    if (ligne.type === 'event_msg' && bornesTour.has(ligne.payload?.type)) {
+      if (ligne.payload.type === 'task_started' && ligne.payload.turn_id === tour) {
+        if (debut !== -1) return;
+        debut = index;
+      } else if (debut !== -1 && fin === evenements.length) {
+        fin = index;
+      }
+    }
     if (ligne.type === 'response_item' && ligne.payload?.call_id === tentative.appel) indices.push(index);
   }
-  if (indices.length !== 2 || indices[0] <= evenements.indexOf(debuts[0])) return;
+  if (debut === -1 || indices.length !== 2 || indices[0] <= debut || indices[1] >= fin) return;
   const [appel, resultat] = indices.map((index) => evenements[index].payload);
   if (appel.type !== 'function_call' || appel.name !== 'request_user_input' ||
       typeof appel.arguments !== 'string' || sha(appel.arguments) !== tentative.argumentsSha256 ||

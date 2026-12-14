@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
@@ -10,12 +10,13 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as attendre } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { creerPasserelle } from './passerelle.mjs';
 import { examinerEtatReprise } from './verifier-etat-reprise.mjs';
 
 const [binaire, option, ...extra] = process.argv.slice(2);
-assert.ok(isAbsolute(binaire ?? '') && !extra.length && (option === undefined || option === '--migration'),
-  'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX [--migration]');
+assert.ok(isAbsolute(binaire ?? '') && !extra.length && [undefined, '--migration', '--transfert-passerelle'].includes(option),
+  'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX [--migration|--transfert-passerelle]');
 
 const hote = '127.0.0.1';
 const portService = 8507;
@@ -168,10 +169,68 @@ function lirePreuves() {
 const selectionnerHistorique = (journal) => journal.elements.map(({ cle, tour, type, texte, statutTour,
   finaleAttestee }) => ({ cle, tour, type, texte, statutTour, finaleAttestee: Boolean(finaleAttestee) }));
 
+async function transfererPasserelle(cible, acces, journal) {
+  assert.equal(process.platform, 'win32');
+  assert.ok(portBackend >= 49152 && portBackend !== passerelle.address().port);
+  const copie = join(dossier, 'deploiement');
+  await mkdir(copie);
+  for (const nom of ['service-windows.ps1', 'eprouver-tache-passerelle.ps1']) {
+    await copyFile(fileURLToPath(new URL(nom, import.meta.url)), join(copie, nom));
+  }
+  const temoin = join(copie, 'journal.json');
+  await writeFile(temoin, JSON.stringify({
+    ...cible, jeton: acces.jeton, epoque: journal.epoque, entrees: selectionnerHistorique(journal),
+  }), { flag: 'wx' });
+  const passerelleOriginale = new URL('./passerelle.mjs', import.meta.url).href;
+  await writeFile(join(copie, 'passerelle.mjs'), `
+import assert from 'node:assert/strict';
+import { request } from 'node:http';
+import { createInterface } from 'node:readline';
+import { creerPasserelle } from ${JSON.stringify(passerelleOriginale)};
+const [option, valeur, ...reste] = process.argv.slice(2);
+const port = Number(valeur);
+const amont = ${portBackend};
+assert.ok(option === '--port' && !reste.length && Number.isInteger(port) && port >= 49152 && port !== amont);
+const autorite = '127.0.0.1:' + amont;
+const serveur = creerPasserelle({
+  origineHttps: process.env.OXX_ORIGINE_HTTPS,
+  emetteur: process.env.OXX_ACCESS_ISSUER,
+  audience: process.env.OXX_ACCESS_AUDIENCE,
+  chargerCles() { throw new Error('Aucun accès externe dans le banc de transfert.'); },
+  appelerAmont(options, recevoir) {
+    assert.equal(options.hostname, '127.0.0.1');
+    assert.equal(options.port, 8507);
+    const headers = { ...options.headers };
+    if (headers.host === '127.0.0.1:8507') headers.host = autorite;
+    if (headers.origin === 'http://127.0.0.1:8507') headers.origin = 'http://' + autorite;
+    return request({ ...options, port: amont, headers }, recevoir);
+  },
+});
+serveur.listen(port, '127.0.0.1');
+const controle = createInterface({ input: process.stdin });
+controle.on('line', (ligne) => {
+  if (ligne.trim() !== 'q') return;
+  controle.close();
+  serveur.close();
+  serveur.closeIdleConnections();
+});
+`, { flag: 'wx' });
+  const { stdout } = await promisify(execFile)('pwsh', ['-NoProfile', '-NonInteractive', '-File',
+    join(copie, 'eprouver-tache-passerelle.ps1'), '-Transfert', '-TemoinJournal', temoin], {
+    cwd: copie, windowsHide: true, encoding: 'utf8', timeout: 55_000,
+  });
+  const bilan = JSON.parse(stdout);
+  assert.equal(bilan.lecturesJournal, 3);
+  assert.equal(bilan.connexionsIndisponibles, 2);
+  assert.equal(bilan.configurationIdentique, true);
+  assert.equal(bilan.refusDoubleLancement, true);
+  return bilan;
+}
+
 const debut = performance.now();
 let bilan;
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, interrompre);
-try {
+campagne: try {
   const version = execFileSync(binaire, ['--version'], { cwd: dossier, env: envSysteme, encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 5000 }).trim();
   assert.equal(version, 'codex-cli 0.174.0');
@@ -236,6 +295,23 @@ try {
   assert.equal(preuves[0].statut_terminal, 'completed');
   assert.equal(preuves[0].empreinte.length, 32);
   await verifierEtatInitial();
+
+  if (option === '--transfert-passerelle') {
+    const transfert = await transfererPasserelle(cible, accesAvant, avant);
+    assert.deepEqual(await lireJournal(cible, accesAvant), avant);
+    assert.deepEqual(lirePreuves(), preuves);
+    await arreterBackend();
+    const artefacts = (await readdir(dossier)).filter((nom) => nom.startsWith('web-codex-cpu-'));
+    assert.equal(artefacts.length, 1);
+    const { requetes, confirmations, remisesJsonRpc, proxy, panne } =
+      JSON.parse(await readFile(join(dossier, artefacts[0], 'bilan.json'), 'utf8'));
+    assert.equal(requetes, 1);
+    assert.equal(confirmations + remisesJsonRpc + proxy, 0);
+    assert.equal(panne, undefined);
+    bilan = { version, transfert, memeSessionEtEpoque: true, empreinteFinaleConservee: true,
+      entreesJournal: historique.length, requetesSimulateur: requetes, dureeMs: mesurer(debut) };
+    break campagne;
+  }
 
   async function verifierContinuite(ancienAcces, ancienneEpoque) {
     const ancienJeton = await appeler(cibler('/journal', cible), ancienAcces);

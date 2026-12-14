@@ -66,8 +66,8 @@ async function ouvrirBanc(t) {
       tentative: JSON.parse(await readFile(fichierTentative, 'utf8')),
     };
   };
-  function restaurer(lire = lireCopie, lecture = historique) {
-    const journal = pont.ouvrirSession({ ...cible, preuveConfirmationCopieLabo: { epoqueOrigine, lire } });
+  function restaurer(lire = lireCopie, lecture = historique, tourPreuve) {
+    const journal = pont.ouvrirSession({ ...cible, preuveConfirmationCopieLabo: { epoqueOrigine, lire, tour: tourPreuve } });
     journal.restaurer(lecture);
     return journal;
   }
@@ -83,7 +83,7 @@ async function ouvrirBanc(t) {
   pont.ouvrirSession(voisin);
   pont.autoriser({ jeton, projet: cible.projet, dureeMs: 50 });
   pont.autoriser({ jeton, projet: voisin.projet });
-  return { cible, voisin, epoqueOrigine, tour, requestId, tentative, lignes, pont, restaurer, lireCopie, appeler,
+  return { cible, voisin, epoqueOrigine, tour, requestId, tentative, lignes, historique, pont, restaurer, lireCopie, appeler,
     changerTrace: (trace) => writeFile(copie, typeof trace === 'string' ? trace : jsonl(trace)),
     changerTentative: (tentative) => writeFile(fichierTentative, JSON.stringify(tentative)),
     retirerFichier: () => rm(copie), lectures: () => lectures, dispatchs: () => dispatchs, expirer: () => { instant = 150; },
@@ -103,7 +103,7 @@ test('le pont successeur projette la confirmation de la copie exacte dans son to
   assert.equal(vue.corps.historiqueReconstruit, true);
   assert.deepEqual(confirmations(vue), [{
     cle: JSON.stringify(['confirmation_native', banc.tour, sha(banc.tentative.appel)]),
-    position: vue.corps.curseur, revision: vue.corps.curseur, tour: banc.tour, heure: null,
+    position: vue.corps.curseur + 0.5, revision: vue.corps.curseur, tour: banc.tour, heure: null,
     type: 'confirmation', etat: 'resolue', statutTour: 'interrupted', preuveConfirmation: 'trace_native',
   }]);
   assert.deepEqual(await banc.appeler({ query: { epoque: banc.cible.epoque, apres: vue.corps.curseur } }), vue);
@@ -134,9 +134,13 @@ test('une divergence de portée ou de trace laisse uniquement l’historique nat
   }
   await banc.changerTentative(banc.tentative);
   const [meta, debut, appel, sortie] = banc.lignes;
+  const autreDebut = { type: 'event_msg', payload: { type: 'task_started', turn_id: randomUUID() } };
+  const finTour = { type: 'event_msg', payload: { type: 'turn_aborted', turn_id: banc.tour } };
   for (const trace of [
     [meta, debut, appel], [meta, debut, appel, sortie, sortie], [meta, debut, sortie, appel],
     [meta, appel, debut, sortie], [meta, { ...debut, payload: { ...debut.payload, turn_id: randomUUID() } }, appel, sortie],
+    [meta, debut, appel, autreDebut, sortie], [meta, debut, finTour, appel, sortie], [meta, debut, appel, sortie, debut],
+    [meta, debut, appel, sortie, autreDebut, appel, sortie],
     [{ ...meta, payload: { id: banc.voisin.session } }, debut, appel, sortie],
     [meta, debut, appel, { ...sortie, payload: { ...sortie.payload, output: 'Autre résultat' } }],
     '{', ' '.repeat(256 * 1024 + 1),
@@ -150,8 +154,17 @@ test('une divergence de portée ou de trace laisse uniquement l’historique nat
   assert.equal(banc.dispatchs(), 0);
 });
 
-test('un nouveau tour retire la confirmation projetée même si sa preuve est déjà en cours de lecture', async (t) => {
+test('la confirmation reste à la fin de son tour restauré quand un nouveau tour se termine pendant sa lecture', async (t) => {
   const banc = await ouvrirBanc(t);
+  const tourRestaure = randomUUID();
+  const demande = (text) => ({ id: randomUUID(), type: 'userMessage', content: [{ type: 'text', text }] });
+  const finale = (text) => ({ id: randomUUID(), type: 'agentMessage', phase: 'final_answer', text });
+  const historique = { ...banc.historique, tours: [...banc.historique.tours, {
+    id: tourRestaure, status: 'completed', itemsView: 'full', items: [demande('Deuxième question'), finale('Deuxième finale')],
+  }] };
+  await banc.changerTrace([...banc.lignes, { type: 'event_msg', payload: { type: 'turn_aborted', turn_id: banc.tour } },
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: tourRestaure } },
+    { type: 'event_msg', payload: { type: 'task_complete', turn_id: tourRestaure } }]);
   const debut = Promise.withResolvers();
   const reprise = Promise.withResolvers();
   const journal = banc.restaurer(async () => {
@@ -161,25 +174,58 @@ test('un nouveau tour retire la confirmation projetée même si sa preuve est d�
       await reprise.promise;
     }
     return preuve;
-  });
+  }, historique);
+  const natifAvant = journal.lire(banc.cible);
   const precedente = await banc.appeler();
   assert.equal(confirmations(precedente).length, 1);
+  assert.equal(precedente.corps.curseur, natifAvant.curseur);
+  assert.deepEqual(precedente.corps.elements.map(({ tour, type }) => [tour, type]), [
+    [banc.tour, 'userMessage'], [banc.tour, 'confirmation'], [tourRestaure, 'userMessage'], [tourRestaure, 'agentMessage'],
+  ]);
+  const preuve = confirmations(precedente)[0];
   const query = { epoque: banc.cible.epoque, apres: precedente.corps.curseur };
   const lecture = banc.appeler({ query });
   await Promise.race([debut.promise, lecture.then(() => assert.fail('La lecture doit atteindre la preuve.'))]);
   const tour = randomUUID();
   const params = { threadId: banc.cible.session, turnId: tour };
   journal.recevoir({ method: 'turn/started', params }, banc.cible.epoque);
-  journal.recevoir({ method: 'item/completed', params: { ...params,
-    item: { id: randomUUID(), type: 'userMessage', content: [{ type: 'text', text: 'Tour suivant' }] },
-  } }, banc.cible.epoque);
+  for (const item of [demande('Tour suivant'), finale('Finale suivante')]) {
+    journal.recevoir({ method: 'item/completed', params: { ...params, item } }, banc.cible.epoque);
+  }
+  journal.recevoir({ method: 'turn/completed', params: { ...params, turn: { id: tour, status: 'completed' } } }, banc.cible.epoque);
   reprise.resolve();
   const resultat = await lecture;
   assert.equal(resultat.corps.verdict, 'instantane');
-  assert.deepEqual(confirmations(resultat), []);
-  assert.deepEqual(resultat.corps.elements.map(({ texte }) => texte), ['Question synthétique', 'Tour suivant']);
+  assert.deepEqual(confirmations(resultat), [preuve]);
+  assert.deepEqual(resultat.corps.elements.map(({ texte, type }) => texte ?? type),
+    ['Question synthétique', 'confirmation', 'Deuxième question', 'Deuxième finale', 'Tour suivant', 'Finale suivante']);
+  assert.deepEqual(resultat.corps.elements.map(({ position }) => position),
+    resultat.corps.elements.map(({ position }) => position).toSorted((a, b) => a - b));
+  assert.deepEqual(resultat.corps.elements.filter(({ type }) => type !== 'confirmation'), journal.lire(banc.cible).elements);
+  const deltaNatif = journal.lire({ ...banc.cible, apres: natifAvant.curseur });
+  assert.equal(deltaNatif.verdict, 'reprise');
+  assert.equal(resultat.corps.curseur, deltaNatif.curseur);
+  assert.ok(deltaNatif.elements.every((ligne) => ligne.tour === tour));
   assert.deepEqual(await banc.appeler({ query }), resultat);
-  assert.equal(banc.lectures(), 2);
+  await banc.retirerFichier();
+  assert.deepEqual((await banc.appeler({ query })).corps, journal.lire(banc.cible));
+  assert.deepEqual(journal.lire({ ...banc.cible, apres: natifAvant.curseur }), deltaNatif);
+  assert.equal(banc.dispatchs(), 0);
+});
+
+test('plusieurs tours interrompus requièrent un tour historique explicite pour la preuve sur copie', async (t) => {
+  const banc = await ouvrirBanc(t);
+  const autreTour = { ...banc.historique.tours[0], id: randomUUID(), items: [] };
+  const historique = { ...banc.historique, tours: [autreTour, ...banc.historique.tours] };
+  banc.restaurer(undefined, historique);
+  assert.deepEqual(confirmations(await banc.appeler()), []);
+  assert.equal(banc.lectures(), 0);
+  const successeur = { ...banc.cible, epoque: randomUUID() };
+  banc.pont.ouvrirSession({ ...successeur, preuveConfirmationCopieLabo: {
+    epoqueOrigine: banc.epoqueOrigine, lire: banc.lireCopie, tour: banc.tour,
+  } }).restaurer(historique);
+  assert.deepEqual(confirmations(await banc.appeler()).map(({ tour }) => tour), [banc.tour]);
+  assert.equal(banc.lectures(), 1);
 });
 
 for (const [cas, arreter, statut, verdict] of [

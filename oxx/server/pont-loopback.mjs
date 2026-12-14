@@ -153,10 +153,11 @@ export async function demarrerPontLoopback({
   function ouvrirSession({ projet, session, titre, epoque, profondeur, fichierEcrivable, preuveConfirmationCopieLabo }) {
     if (fermeture) throw new Error('Pont fermé.');
     if (typeof projet !== 'string' || !projet) throw new TypeError('Projet requis.');
-    const { epoqueOrigine, lire: lirePreuve } = preuveConfirmationCopieLabo ?? {};
+    const { epoqueOrigine, lire: lirePreuve, tour: tourPreuve } = preuveConfirmationCopieLabo ?? {};
     if (preuveConfirmationCopieLabo !== undefined && (!lireLiaisonFilsLabo || typeof lirePreuve !== 'function' ||
-        !chaineRenseignee(epoqueOrigine) || epoqueOrigine === epoque)) {
-      throw new TypeError('La preuve de confirmation sur copie exige un pont de laboratoire et une époque antérieure.');
+        !chaineRenseignee(epoqueOrigine) || epoqueOrigine === epoque ||
+        (tourPreuve !== undefined && !chaineRenseignee(tourPreuve)))) {
+      throw new TypeError('La preuve sur copie exige un pont de laboratoire, une époque antérieure et un tour valide s’il est précisé.');
     }
     const cle = cleSession(projet, session);
     const ancienne = sessions.get(cle);
@@ -168,7 +169,7 @@ export async function demarrerPontLoopback({
     });
     ancienne?.journal.clore();
     epoques.add(epoque);
-    sessions.set(cle, { projet, session, titre, journal, epoques, epoque, lirePreuve, epoqueOrigine });
+    sessions.set(cle, { projet, session, titre, journal, epoques, epoque, lirePreuve, epoqueOrigine, tourPreuve });
     return journal;
   }
 
@@ -313,10 +314,11 @@ export async function demarrerPontLoopback({
     if (lecture) {
       const active = sessions.get(cle);
       if (!active || !filVisible(projet, session)) return refuser(reponse, 404, 'session_inconnue');
-      const { journal, epoque, lirePreuve, epoqueOrigine } = active;
+      const { journal, epoque, lirePreuve, epoqueOrigine, tourPreuve } = active;
       if (lirePreuve) {
-        const tour = journal.tourInterrompuRestaure;
-        if (!tour) return terminer(reponse, 200, journal.lire({ session }));
+        const ancrage = journal.ancrageConfirmationRestauree(tourPreuve);
+        if (!ancrage) return terminer(reponse, 200, journal.lire({ session }));
+        const { tour, position } = ancrage;
         const revision = lireLiaisonFilsLabo(projet)?.revision;
         let clePreuve;
         if (Number.isSafeInteger(revision) && revision > 0) {
@@ -333,12 +335,12 @@ export async function demarrerPontLoopback({
           return refuser(reponse, 404, 'session_inconnue');
         }
         const instantane = journal.lire({ session });
-        // Lignes de preuve et curseurs appartiennent à cette vue. Un instantané
-        // complet efface une projection devenue indisponible sur la copie.
-        if (clePreuve && revision === liaison.revision && journal.tourInterrompuRestaure === tour) {
-          const revisionVue = ++instantane.curseur;
-          instantane.elements.push({ cle: clePreuve, position: revisionVue, revision: revisionVue, tour, heure: null,
-            type: 'confirmation', etat: 'resolue', statutTour: 'interrupted', preuveConfirmation: 'trace_native' });
+        // Un instantané complet efface une projection devenue indisponible sur la copie.
+        if (clePreuve && revision === liaison.revision && journal.ancrageConfirmationRestauree(tourPreuve) === ancrage) {
+          const index = instantane.elements.findIndex((ligne) => ligne.position > position);
+          instantane.elements.splice(index < 0 ? instantane.elements.length : index, 0,
+            { ...ancrage, cle: clePreuve, heure: null, type: 'confirmation', etat: 'resolue',
+              statutTour: 'interrupted', preuveConfirmation: 'trace_native' });
         }
         return terminer(reponse, 200, instantane);
       }

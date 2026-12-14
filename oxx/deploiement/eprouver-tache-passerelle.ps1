@@ -1,6 +1,6 @@
 #Requires -Version 7.4
 [CmdletBinding()]
-param([switch]$Transfert)
+param([switch]$Transfert, [string]$TemoinJournal)
 
 $ErrorActionPreference = 'Stop'
 $chronometre = [Diagnostics.Stopwatch]::StartNew()
@@ -23,6 +23,24 @@ $enregistree = $false
 $proprietaire = $null
 $client = $null
 $console = $null
+$temoin = $null
+$lecturesJournal = 0
+
+if ($TemoinJournal) {
+    if (!$Transfert) { throw 'Le témoin de journal exige le mode transfert.' }
+    $copie = Get-Item -LiteralPath (Split-Path -Parent $PSScriptRoot)
+    if ($copie.Name -cnotmatch '^oxx-compatibilite-[A-Za-z0-9]+$' -or
+        $copie.Parent.FullName -ne $racineTemp.TrimEnd('\') -or
+        (Get-Item -LiteralPath $TemoinJournal).FullName -ne (Join-Path $PSScriptRoot 'journal.json')) {
+        throw 'Le témoin exige la copie temporaire du banc de compatibilité.'
+    }
+    $temoin = Get-Content -LiteralPath $TemoinJournal -Raw | ConvertFrom-Json
+    if ($temoin.jeton -cnotmatch '^[A-Za-z0-9_-]{43}$' -or
+        $temoin.session -cnotmatch '^[a-f0-9-]{36}$' -or $temoin.epoque -cnotmatch '^[a-f0-9-]{36}$' -or
+        $temoin.projet -ne 'catalogue' -or @($temoin.entrees).Count -ne 2) {
+        throw 'Témoin de journal de laboratoire invalide.'
+    }
+}
 
 function Attendre($Etape, [scriptblock]$Verifier) {
     $attente = [Diagnostics.Stopwatch]::StartNew()
@@ -66,6 +84,46 @@ function Verifier-Refus([string]$Hote, [string]$Verdict) {
             }
         } finally { $reponse.Dispose() }
     } finally { $requete.Dispose() }
+}
+
+function Lire-TestLocal([string]$Route, [string]$Jeton) {
+    $requete = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, "http://127.0.0.1:$port$Route")
+    $requete.Headers.ConnectionClose = $true
+    if ($Jeton) {
+        $requete.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Jeton)
+    }
+    try {
+        $reponse = $client.Send($requete)
+        try {
+            return [pscustomobject]@{
+                statut = [int]$reponse.StatusCode
+                corps = $reponse.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json -AsHashtable
+            }
+        } finally { $reponse.Dispose() }
+    } finally { $requete.Dispose() }
+}
+
+function Verifier-Journal {
+    if (!$temoin) { return }
+    $sante = Lire-TestLocal '/health'
+    $cible = "/journal?projet=catalogue&session=$($temoin.session)"
+    $journal = Lire-TestLocal $cible $temoin.jeton
+    $anonyme = Lire-TestLocal $cible
+    $interdit = Lire-TestLocal "/journal?projet=stock&session=$($temoin.session)" $temoin.jeton
+    if ($sante.statut -ne 200 -or $sante.corps.verdict -ne 'pret' -or $sante.corps.lecture -ne $true -or
+        $journal.statut -ne 200 -or $journal.corps.epoque -ne $temoin.epoque -or
+        @($journal.corps.elements).Count -ne 2 -or $anonyme.statut -ne 401 -or $interdit.statut -ne 403) {
+        throw "La santé, les droits ou l’époque du journal ont changé pendant le transfert."
+    }
+    for ($index = 0; $index -lt 2; $index++) {
+        $lu = $journal.corps.elements[$index]
+        $attendu = $temoin.entrees[$index]
+        if ($lu.type -cne $attendu.type -or $lu.texte -cne $attendu.texte -or $lu.tour -cne $attendu.tour -or
+            $lu.cle -cne $attendu.cle -or [bool]$lu.finaleAttestee -ne [bool]$attendu.finaleAttestee) {
+            throw 'Le journal relu ne correspond pas au témoin de laboratoire.'
+        }
+    }
+    $script:lecturesJournal++
 }
 
 function Verifier-IntervalleSansEcoute {
@@ -141,6 +199,7 @@ try {
         $proprietaire = Attendre 'écoute du lanceur direct' { Lire-Passerelle }
         Verifier-Console $console $proprietaire
         Verifier-Refus -Hote $hoteFictif -Verdict 'acces_interdit'
+        Verifier-Journal
         $premier = $proprietaire
         $avant = Get-ScheduledTaskInfo -TaskName $nomTache -TaskPath '\'
         Start-ScheduledTask -TaskName $nomTache -TaskPath '\'
@@ -172,6 +231,7 @@ try {
             throw 'La tâche doit servir avec un nouveau contrôleur.'
         }
         Verifier-Refus -Hote $hoteFictif -Verdict 'acces_interdit'
+        Verifier-Journal
         $chronoTransfert.Stop()
         $planifie = $proprietaire
 
@@ -189,6 +249,7 @@ try {
             throw 'La restauration doit conserver la configuration et ouvrir un nouveau processus.'
         }
         Verifier-Refus -Hote $hoteFictif -Verdict 'acces_interdit'
+        Verifier-Journal
         $retour.Stop()
         & $lanceur -Configuration $configuration -Composant Passerelle -Arreter
         Attendre-Arret -ConsoleSeule
@@ -201,6 +262,7 @@ try {
             refusHttp = 4
             connexionsIndisponibles = 2
             configurationIdentique = $true
+            lecturesJournal = $lecturesJournal
             transfertSecondes = [Math]::Round($chronoTransfert.Elapsed.TotalSeconds, 2)
             retourSecondes = [Math]::Round($retour.Elapsed.TotalSeconds, 2)
             dureeSecondes = [Math]::Round($chronometre.Elapsed.TotalSeconds, 2)
