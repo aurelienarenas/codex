@@ -21,13 +21,16 @@ const repriseFermee = option === '--reprise-fermee' || migrationFermee;
 const epuiserBudget = option === '--relance-supervisee-budget';
 const conserverIntention = option === '--relance-supervisee-fermee';
 const crashBackend = option === '--relance-supervisee-crash';
-const repriseSupervisee = option === '--relance-supervisee' || epuiserBudget || conserverIntention || crashBackend;
+const perteSuperviseur = option === '--relance-service-labo-perte';
+const controleurService = option === '--relance-service-labo' || perteSuperviseur;
+const repriseSupervisee = option === '--relance-supervisee' || epuiserBudget || conserverIntention || crashBackend || controleurService;
 const reprisePlanifiee = option === '--relance-planifiee' || repriseSupervisee;
 assert.ok(isAbsolute(binaire ?? '') && !extra.length &&
   (reprisePlanifiee || repriseFermee || [undefined, '--migration', '--transfert-passerelle'].includes(option)),
   'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX ' +
     '[--migration|--migration-fermee|--transfert-passerelle|--reprise-fermee|--relance-planifiee|' +
-    '--relance-supervisee|--relance-supervisee-budget|--relance-supervisee-fermee|--relance-supervisee-crash]');
+    '--relance-supervisee|--relance-supervisee-budget|--relance-supervisee-fermee|--relance-supervisee-crash|' +
+    '--relance-service-labo|--relance-service-labo-perte]');
 
 const hote = '127.0.0.1';
 const portService = 8507;
@@ -287,7 +290,7 @@ campagne: try {
 
   if (reprisePlanifiee) {
     planification = await ouvrirRelanceBackend({ dossier, demo, binaire, env,
-      signal: interruption.signal, superviser: repriseSupervisee, retenirAppServer: crashBackend });
+      signal: interruption.signal, superviser: repriseSupervisee, retenirAppServer: crashBackend, controleurService });
   }
 
   passerelle.listen(0, hote);
@@ -473,6 +476,18 @@ campagne: try {
     const journalRetour = await verifierContinuite(apres.acces, apres.epoque);
     if (migrationFermee) await verifierFermeture(journalRetour.acces, journalRetour.epoque, true);
     retourHistorique = { health: 503, disponibiliteBackend: 404, disponibiliteMs, compteEtJournalMs: mesurer(retour) };
+  }
+
+  if (perteSuperviseur) {
+    await planification.perdreSuperviseur();
+    portBackend = undefined;
+    const budgetDurable = await planification.verifierBudgetDurable();
+    assert.deepEqual(lirePreuves(), preuves);
+    assert.equal((await readdir(dossier)).filter((nom) => nom.startsWith('web-codex-cpu-')).length, 2);
+    await verifierEtat(503, 'inconnu', false);
+    bilan = { version, superviseur: planification.bilan(), budgetDurable,
+      compteReauthentifie: true, journalAtteste: true, empreinteFinaleConservee: true, dureeMs: mesurer(debut) };
+    break campagne;
   }
 
   await arreterBackend(epuiserBudget);

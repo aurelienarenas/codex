@@ -122,6 +122,15 @@ Le parcours `--migration-fermee` garde la même phase réservée du backend hist
 node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --migration-fermee
 ```
 
+Le parcours `--relance-service-labo` passe par le vrai contrôleur `service-windows.ps1` dans une copie à port éphémère. Une tâche temporaire lance le superviseur. Deux contrôleurs successifs publient leurs marqueurs et acceptent l’arrêt par la commande `-Arreter` liée à leur PID et à leur nonce. Le second backend retrouve le journal authentifié et son empreinte, avec une seule requête simulée et zéro rejeu. Le parcours aboutit en 20,80 s, dont 6,20 s pour la reprise attestée.
+
+Le parcours `--relance-service-labo-perte` force la sortie du superviseur après consommation de la relance et démarrage du second backend. Deux seules écoutes sont observées, le port est libéré et les descendants sortent. Une seconde instance de la même campagne reçoit le code 44 et le budget durable reste consommé. Le journal conserve la preuve du tour initial. Le passage aboutit en 23,17 s et la relecture indépendante en 23,54 s. Le transfert de la passerelle en copie réussit encore en 15,98 s. Le mode opt-in utilise uniquement des configurations et origines de laboratoire. L’intégration du superviseur au démarrage réel et la validation HTTPS sur l’instance active se qualifient séparément.
+
+```powershell
+node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-service-labo
+node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-service-labo-perte
+```
+
 Le contrôle local ci-dessous ouvre les deux bases SQLite en lecture seule. Il vérifie que les traces désignées par le manifeste résident dans le profil canonique et rapporte les intentions, travaux, exclusivités et associations encore ouverts. Il indique aussi la présence du verrou de profil. Les chemins des traces, les identifiants, les textes et les clés ne figurent pas dans sa sortie. Le verdict `coherent` décrit cet instantané. Le contrôle de sortie des processus, la fermeture effective des départs et la lecture du même journal sous le compte authentifié se vérifient séparément.
 
 ```powershell
@@ -212,6 +221,8 @@ Le relais de mémoire du banc reçoit sept POST natifs de Codex 0.174.0. Il bloq
 Le parcours suivant garde le même fil actif pour contrôler uniquement l’effet d’un retrait du droit du compte. Le vrai pont OXX fournit sa décision au relais de copie. Sur quatre POST natifs, deux décisions de compte retirées sont bloquées avant envoi, y compris si un nouveau jeton a déjà été émis pour le compte réattribué. Le fournisseur reçoit les deux corps autorisés, qui contiennent uniquement le contexte commun. [Contrôle du droit de compte à l’envoi](https://github.com/aurelienarenas/veille-ia-locale/commit/c348005f6c4e84da218293d1868def2dad211c80)
 
 Quand l’exception intervient après l’enfilement, le fournisseur simulé peut recevoir tout le corps alors que le relais répond `envoi_incertain`. La même référence demeure incertaine après réouverture de SQLite et refuse le rejeu. Une preuve aval exacte doit être rapprochée pour attester la remise. [Épreuve de l’accusé perdu](https://github.com/aurelienarenas/veille-ia-locale/commit/0dc7fbdf7e758cb2ed953f9a39a98c67f0c9a10c)
+
+Le retrait pendant une transmission segmentée laisse au fournisseur les octets déjà reçus et retient la suite avant écriture. Si le banc envoie volontairement cette suite après retrait et réattribution, une finale attestée reste sans publication pour l’ancienne décision. Les trois parcours incluent un témoin autorisé et deux retraits, avec trois rejeux refusés. [Épreuve du retrait pendant la transmission](https://github.com/aurelienarenas/veille-ia-locale/commit/f2ed3c9af5d14f457a33b50b5a3cf467f616c331)
 
 ## Moteur et permissions
 

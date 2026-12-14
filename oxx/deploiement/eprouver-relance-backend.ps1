@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Demarrer', 'Observer', 'ImmobiliserAppServer', 'Nettoyer')][string]$Operation,
+    [Parameter(Mandatory)][ValidateSet('Demarrer', 'Observer', 'ImmobiliserAppServer', 'InterrompreSuperviseur', 'Nettoyer')][string]$Operation,
     [Parameter(Mandatory)][string]$Dossier,
     [Parameter(Mandatory)][guid]$Identifiant,
     [string]$Node,
@@ -106,6 +106,23 @@ public static class OxxSuspensionLabo {
             if ([OxxSuspensionLabo]::NtSuspendProcess($processus.Handle) -ne 0) {
                 throw 'Suspension du descendant de laboratoire impossible.'
             }
+        } finally { $processus.Dispose() }
+    }
+    InterrompreSuperviseur {
+        $tache = Get-ScheduledTask -TaskName $nom -TaskPath '\'
+        $ancetre = Get-CimInstance Win32_Process -Filter "ProcessId = $Controleur"
+        if ($Controleur -le 0 -or $tache.State -ne 'Running' -or $tache.Actions.WorkingDirectory -ne $labo.FullName -or
+            $ancetre.Name -ine 'node.exe' -or $ancetre.CommandLine -notmatch [regex]::Escape($script) -or
+            $ancetre.CommandLine -notmatch [regex]::Escape($configuration)) {
+            throw 'Identité du superviseur de laboratoire non attestée.'
+        }
+        $processus = Get-Process -Id $Controleur
+        try {
+            if ([Math]::Abs(($processus.StartTime - $ancetre.CreationDate).TotalMilliseconds) -gt 1) {
+                throw 'Création du superviseur de laboratoire incohérente.'
+            }
+            Stop-Process -InputObject $processus -ErrorAction Stop
+            if (!$processus.WaitForExit(5000)) { throw 'Le superviseur de laboratoire reste actif.' }
         } finally { $processus.Dispose() }
     }
     Nettoyer {

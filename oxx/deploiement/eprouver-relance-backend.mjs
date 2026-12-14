@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { readFile, readdir, rename, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,6 +17,22 @@ const codeCampagneDejaPrise = 44;
 const commande = (dossier, action) => join(dossier, `ordre-${action}`);
 const arretCampagne = (dossier) => join(dossier, 'ordre-arret-campagne');
 const scriptPlanificateur = fileURLToPath(new URL('eprouver-relance-backend.ps1', import.meta.url));
+const etatService = (dossier) => join(dossier, 'backend-processus.json');
+const serviceLabo = (dossier) => ['-NoProfile', '-NonInteractive', '-File',
+  join(dossier, 'copie', 'oxx', 'deploiement', 'service-windows.ps1'),
+  '-Labo', '-Composant', 'Backend', '-Configuration', join(dossier, 'service-labo.json')];
+const arreterServiceLabo = (dossier) => promisify(execFile)('pwsh', [...serviceLabo(dossier), '-Arreter'],
+  { windowsHide: true, cwd: dossier, timeout: 8000 });
+
+async function preparerServiceLabo(dossier, binaire, env) {
+  const oxx = join(dossier, 'copie', 'oxx');
+  await mkdir(join(oxx, 'deploiement'), { recursive: true });
+  await cp(fileURLToPath(new URL('../server', import.meta.url)), join(oxx, 'server'), { recursive: true });
+  await copyFile(fileURLToPath(new URL('service-windows.ps1', import.meta.url)),
+    join(oxx, 'deploiement', 'service-windows.ps1'));
+  await writeFile(join(dossier, 'service-labo.json'), JSON.stringify({ codex: binaire, identifiant: env.OXX_IDENTIFIANT,
+    secret: env.OXX_SECRET, cleIntentions: env.OXX_CLE_INTENTIONS_LABO }), { flag: 'wx' });
+}
 
 async function appelerPlanificateur(dossier, identifiant, operation, options = []) {
   const { stdout } = await promisify(execFile)('pwsh', ['-NoProfile', '-NonInteractive', '-File', scriptPlanificateur,
@@ -46,7 +62,7 @@ async function publier(chemin, valeur) {
   await rename(chemin + '.tmp', chemin);
 }
 
-async function executerBackend({ dossier, demo, binaire, env, superviser, identifiant, retenirAppServer }) {
+async function executerBackend({ dossier, demo, binaire, env, superviser, identifiant, retenirAppServer, controleurService }) {
   const action = randomUUID();
   const preuve = (nom, valeur) => publier(join(dossier, `${nom}-${action}.json`), valeur);
   const detachement = retenirAppServer ? `
@@ -68,7 +84,8 @@ async function executerBackend({ dossier, demo, binaire, env, superviser, identi
         if (readFileSync(${JSON.stringify(commande(dossier, action))}, 'utf8') === 'panne') process.exitCode = ${codePanne};
       } catch (erreur) { if (erreur.code !== 'ENOENT') throw erreur; }
     });`;
-  const backend = spawn(process.execPath,
+  const backend = controleurService ? spawn('pwsh', [...serviceLabo(dossier), '-ActionLabo', action],
+    { windowsHide: true, cwd: dossier }) : spawn(process.execPath,
     ['--import', 'data:text/javascript,' + encodeURIComponent(injection), demo, binaire, dossier, '--labo-authentifie'],
     { windowsHide: true, cwd: dossier, env });
   const fin = once(backend, 'close');
@@ -77,13 +94,26 @@ async function executerBackend({ dossier, demo, binaire, env, superviser, identi
   backend.stdin.on('error', () => {});
   const lignes = createInterface({ input: backend.stdout });
   const attenteOrdre = new AbortController();
+  const demanderArretService = () => arreterServiceLabo(dossier);
   try {
     const [url] = await Promise.race([
       once(lignes, 'line', { signal: AbortSignal.timeout(10_000) }),
-      fin.then(() => assert.fail('Le backend planifié a quitté avant écoute. ' + diagnostic)),
+      fin.then(async () => {
+        const trace = controleurService ? await lireSiPresent(join(dossier, 'backend.err')) : '';
+        assert.fail('Le backend planifié a quitté avant écoute. ' + diagnostic + (trace ?? ''));
+      }),
     ]);
     assert.match(url, /^http:\/\/127\.0\.0\.1:[0-9]+$/u);
-    const options = ['-Backend', String(backend.pid), '-Controleur', String(process.pid), '-Port', new URL(url).port];
+    const port = new URL(url).port;
+    const service = controleurService ? JSON.parse(await readFile(etatService(dossier), 'utf8')) : undefined;
+    if (service) {
+      assert.equal(service.composant, 'Backend');
+      assert.equal(service.port, Number(port));
+      assert.match(service.nonce, /^[a-f0-9-]{36}$/u);
+    }
+    const pid = service?.pid ?? backend.pid;
+    const parentBackend = service ? backend.pid : process.pid;
+    const options = ['-Backend', String(pid), '-Controleur', String(parentBackend), '-Port', port];
     let appServer;
     if (superviser) {
       const observation = await appelerPlanificateur(dossier, identifiant, 'Observer', options);
@@ -91,7 +121,8 @@ async function executerBackend({ dossier, demo, binaire, env, superviser, identi
       assert.equal(observation.descendants.length, 1, 'Le superviseur doit identifier le descendant avant la panne.');
       [appServer] = observation.descendants;
     }
-    await preuve('ecoute', { action, url, pid: backend.pid, controleur: process.pid, ecouteMs: Date.now() });
+    await preuve('ecoute', { action, url, pid, controleur: process.pid, ecouteMs: Date.now(),
+      ...(service && { controleurService: parentBackend, nonceService: service.nonce }) });
     async function lireOrdre() {
       return await lireSiPresent(commande(dossier, action)) ?? await lireSiPresent(arretCampagne(dossier));
     }
@@ -103,8 +134,13 @@ async function executerBackend({ dossier, demo, binaire, env, superviser, identi
     if (ordre === 'crash') {
       await appelerPlanificateur(dossier, identifiant, 'ImmobiliserAppServer', [...options, '-AppServer', String(appServer)]);
       assert.equal(backend.kill('SIGKILL'), true);
+    } else if (service) {
+      await demanderArretService();
+      assert.deepEqual(JSON.parse(await readFile(join(dossier, 'backend-arreter.json'), 'utf8')),
+        { nonce: service.nonce, pid });
     } else backend.stdin.end('q\n');
     const [code, signal] = await fin;
+    if (service) assert.equal(await lireSiPresent(etatService(dossier)), undefined);
     const sortieMs = Date.now();
     let etatArrete;
     let reprise;
@@ -132,7 +168,10 @@ async function executerBackend({ dossier, demo, binaire, env, superviser, identi
     attenteOrdre.abort();
     lignes.close();
     backend.stdin.end();
-    if (backend.exitCode === null && backend.signalCode === null) backend.kill();
+    if (backend.exitCode === null && backend.signalCode === null) {
+      if (controleurService && await lireSiPresent(etatService(dossier))) await demanderArretService();
+      else backend.kill();
+    }
     await fin;
   }
 }
@@ -175,7 +214,8 @@ async function executerAction(configuration) {
   } finally { budget.close(); }
 }
 
-export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal, superviser = false, retenirAppServer = false }) {
+export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal, superviser = false,
+  retenirAppServer = false, controleurService = false }) {
   assert.equal(process.platform, 'win32');
   const identifiant = randomUUID();
   const connus = new Set();
@@ -188,6 +228,8 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
   const planificateur = (operation, options) => appelerPlanificateur(dossier, identifiant, operation, options);
 
   async function lireEcoute() {
+    const echec = await lireSiPresent(join(dossier, 'echec-action.json'));
+    if (echec) assert.fail(JSON.parse(echec).message);
     const entrees = (await readdir(dossier)).filter((nom) =>
       /^ecoute-[a-f0-9-]+\.json$/u.test(nom) && !connus.has(nom));
     if (!entrees.length) return undefined;
@@ -202,7 +244,7 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
 
   async function verifierEcoute(ecoute) {
     const etat = await planificateur('Observer', ['-Backend', String(ecoute.pid),
-      '-Controleur', String(ecoute.controleur), '-Port', new URL(ecoute.url).port]);
+      '-Controleur', String(ecoute.controleurService ?? ecoute.controleur), '-Port', new URL(ecoute.url).port]);
     assert.equal(etat.etat, 'Running');
     assert.equal(etat.ecouteVerifiee, true, 'Le port loopback doit appartenir au backend planifié.');
     assert.equal(etat.descendants.length, 1, 'Le descendant app-server est absent ou ambigu.');
@@ -225,7 +267,7 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
 
   async function arreter(panne = false, motifRefus) {
     if (!actif) return;
-    const { action, pid, controleur, url } = actif;
+    const { action, pid, controleur, url, controleurService } = actif;
     await writeFile(commande(dossier, action), panne ? 'panne' : 'arreter', { flag: 'wx' });
     const sortie = await attendrePreuve(() => lireSiPresent(join(dossier, `sortie-${action}.json`)),
       20_000, 'Aucune sortie du backend planifié.');
@@ -233,11 +275,12 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
     assert.equal(preuve.code, panne ? codePanne : 0);
     assert.equal(preuve.signal, null);
     actif = undefined;
-    const options = ['-Backend', String(pid), '-Controleur', String(controleur), '-Port', new URL(url).port];
+    const options = ['-Backend', String(pid), '-Controleur', String(controleurService ?? controleur), '-Port', new URL(url).port];
     const etat = await planificateur('Observer', options);
     assert.deepEqual(etat.descendants, [], 'L’ancien backend possède encore un descendant app-server.');
     assert.equal(etat.backendPresent, false);
     assert.equal(etat.portLibre, true);
+    if (controleurService) assert.equal(etat.controleurPresent, false);
     if (!superviser && panne) {
       assert.equal(etat.dernierCode, codePanne, 'Le Planificateur doit constater la sortie en échec.');
     }
@@ -253,8 +296,9 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
     return preuve.etatArrete;
   }
 
+  if (controleurService) await preparerServiceLabo(dossier, binaire, env);
   await writeFile(join(dossier, 'planificateur.json'),
-    JSON.stringify({ dossier, demo, binaire, env, superviser, identifiant, retenirAppServer }), { flag: 'wx' });
+    JSON.stringify({ dossier, demo, binaire, env, superviser, identifiant, retenirAppServer, controleurService }), { flag: 'wx' });
   return {
     async demarrer() {
       if (!premier) {
@@ -273,7 +317,7 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
       }
       if (!ecoute) {
         const etat = await planificateur('Observer', ['-Backend', String(premier.pid),
-          '-Controleur', String(premier.controleur), '-Port', new URL(premier.url).port,
+          '-Controleur', String(premier.controleurService ?? premier.controleur), '-Port', new URL(premier.url).port,
           '-AppServer', String(premier.appServer)]);
         assert.fail(`Aucune relance dans les ${attenteMs / 1000} s après un seul Start-ScheduledTask et une sortie 42 attestée. ` +
           JSON.stringify({ etat, backend: premier }));
@@ -284,6 +328,10 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
       assert.equal(relance.controleur === premier.controleur, superviser);
       assert.notEqual(relance.appServer, premier.appServer);
       assert.ok(Date.parse(relance.creation) > Date.parse(premier.creation));
+      if (controleurService) {
+        assert.notEqual(relance.controleurService, premier.controleurService);
+        assert.notEqual(relance.nonceService, premier.nonceService);
+      }
       return relance.url;
     },
     arreter,
@@ -306,10 +354,32 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
       assert.equal(arbreFinal.appServerFilsVivant, true);
       return premiereSortie;
     },
+    async perdreSuperviseur() {
+      assert.ok(controleurService && actif && relance);
+      const { pid, controleur, appServer, url } = relance;
+      assert.equal(await lireSiPresent(join(dossier, 'superviseur.json')), undefined);
+      await planificateur('InterrompreSuperviseur', ['-Controleur', String(controleur)]);
+      actif = undefined;
+      const options = ['-Backend', String(pid), '-Controleur', String(relance.controleurService),
+        '-Port', new URL(url).port, '-AppServer', String(appServer)];
+      const interruption = await planificateur('Observer', options);
+      if (interruption.controleurPresent && interruption.backendPresent) await arreterServiceLabo(dossier);
+      const fin = await attendrePreuve(async () => {
+        const etat = await planificateur('Observer', options);
+        if (etat.etat === 'Ready' && !etat.controleurPresent && !etat.backendPresent &&
+            etat.portLibre && etat.appServerAbsent) return etat;
+      }, 10_000, 'Les processus de copie n’ont pas tous quitté après perte du superviseur.');
+      assert.notEqual(fin.dernierCode, 0);
+      assert.equal(await lireSiPresent(join(dossier, `sortie-${relance.action}.json`)), undefined);
+      assert.equal(await lireSiPresent(join(dossier, 'superviseur.json')), undefined);
+      bilanSuperviseur = { controleur, relances: 1, codeFinal: fin.dernierCode,
+        motif: 'perte_superviseur', portLibere: true, appServerAbsent: true };
+    },
     async verifierBudgetDurable() {
-      assert.equal(bilanSuperviseur?.motif, 'budget_epuise');
+      assert.ok(['budget_epuise', 'perte_superviseur'].includes(bilanSuperviseur?.motif));
       const fichierBudget = join(dossier, 'budget-superviseur.sqlite');
       const avant = await readdir(dossier);
+      assert.equal(avant.filter((nom) => /^ecoute-[a-f0-9-]+\.json$/u.test(nom)).length, 2);
       await assert.rejects(promisify(execFile)(process.execPath, [fileURLToPath(import.meta.url),
         join(dossier, 'planificateur.json')], { cwd: dossier, windowsHide: true, timeout: 5000 }),
       { code: codeCampagneDejaPrise });
@@ -327,6 +397,8 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
           ...(relance && { repriseEnMs: relance.ecouteMs - premiereSortie.sortieMs }) } :
           { sortiesInjectees: 1, relancesNatives: 1 }),
         backendPids: processus.map(({ pid }) => pid), appServerPids: processus.map(({ appServer }) => appServer),
+        ...(controleurService && { servicePids: processus.map((episode) => episode.controleurService),
+          etatsEtArretsCorreles: bilanSuperviseur.motif === 'perte_superviseur' ? 1 : processus.length }),
         ports: processus.map(({ url }) => Number(new URL(url).port)) };
     },
     async nettoyer() {
@@ -341,5 +413,9 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  await executerAction(process.argv[2]);
+  try { await executerAction(process.argv[2]); }
+  catch (erreur) {
+    await publier(join(fileURLToPath(new URL('.', pathToFileURL(process.argv[2]))), 'echec-action.json'), { message: erreur.message });
+    throw erreur;
+  }
 }
