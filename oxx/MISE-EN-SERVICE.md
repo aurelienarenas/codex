@@ -211,6 +211,12 @@ Les essais de copie couvrent les 14 cas CLI, la déconnexion en HTTPS de test da
 
 En copie CPU, le banc MCP récupère l’écho de l’outil stdio sous le bon identifiant, puis transmet à l’app-server le texte du b13083 à l’identique. Trois essais autorisés et trois refus passent. Le moteur déclare `completed` au plafond de 24 jetons dans les trois essais autorisés. Le banc consigne le plafond et n’atteste aucune de ces finales. Le prochain essai compare un tour qui se termine avant le plafond et un tour plafonné dans le journal Codoxx. [Banc et limites](https://github.com/aurelienarenas/veille-ia-locale/blob/62469c8963e1037121b218cc9a3ee4c73a25cae8/recherches/corex-agent-qualite/codex-oxx/README.md#cycle-de-vie-mcp-stdio-sur-windows)
 
+La sonde du journal reproduit le défaut sur quatre voies. Les quatre témoins complets passent. Les quatre cas dont le moteur déclare à tort la fin au plafond sont attestés dans le journal, dont le cas reconstruit avec une preuve durable simulée. La sonde s’exécute séparément et retourne volontairement un code d’échec tant que le défaut est présent. La CLI native Codex 0.174 n’annonce aucun budget de sortie dans les quatre POST relevés sur le fournisseur de copie. Le correctif devra établir une limite vérifiable au relais et la corréler au tour avant d’attester la finale.
+
+```powershell
+node --test oxx/deploiement/eprouver-plafond-journal.mjs
+```
+
 ## Vérifications faites en laboratoire
 
 - **CLI et pont.** Les 74 tests automatisés du dépôt passent ensemble. Avec le vrai app-server Codex 0.174.0 et un moteur simulé, la CLI passe les deux parcours de confirmation et d’arrêt. Une seconde remise de la même confirmation est refusée.
