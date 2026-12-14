@@ -11,9 +11,11 @@ import { promisify } from 'node:util';
 
 const [binaire, sortie, ...options] = process.argv.slice(2);
 const laboAuthentifie = options.includes('--labo-authentifie');
-const [programme, ...optionsInconnues] = options.filter((option) => option !== '--labo-authentifie');
+const actionsNatives = options.includes('--actions-natives');
+const [programme, ...optionsInconnues] = options.filter((option) => !['--labo-authentifie', '--actions-natives'].includes(option));
 assert.equal(process.platform, 'win32');
-assert.ok(!optionsInconnues.length && options.length <= 1 + Number(laboAuthentifie));
+assert.ok(!(actionsNatives && laboAuthentifie) && !optionsInconnues.length &&
+  options.length <= 1 + Number(laboAuthentifie || actionsNatives));
 assert.ok(isAbsolute(binaire ?? '') && isAbsolute(sortie ?? ''),
   'Indiquer Codex et le dossier d’artefacts existant par leurs chemins absolus.');
 const urlExterne = laboAuthentifie ? process.env.OXX_URL : undefined;
@@ -184,7 +186,52 @@ try {
   }
   client = spawn(exe, [url], { windowsHide: false, stdio: 'ignore', env });
   sortieClient = once(client, 'close');
-  if (laboAuthentifie) {
+  if (actionsNatives) {
+    const demande = 'Demande de confirmation synthétique depuis la CLI.';
+    const finale = 'Remise fictive confirmée.';
+    const aInterrompre = 'Tour synthétique : attends une interruption.';
+    const flux = 'Le flux reste ouvert en attendant votre interruption.';
+    const journal = () => cli('journal', ...cible);
+    const demarrer = async (texte) => {
+      const { epoque } = await journal();
+      const lancement = await cli('demarrer', ...cible, '--epoque', epoque, '--texte', texte);
+      assert.equal(lancement.verdict, 'demarre');
+      return lancement.tour;
+    };
+    const attendreLigne = async (filtre) => {
+      const limite = performance.now() + 4000;
+      do {
+        const vue = await journal();
+        const ligne = vue.elements.find(filtre);
+        if (ligne) return { ligne, epoque: vue.epoque };
+        await attendre(100);
+      } while (performance.now() < limite);
+      assert.fail('Ligne attendue absente du journal CLI.');
+    };
+    const vueInitiale = await observerFenetre(client, sessions);
+    const tourConfirme = await demarrer(demande);
+    const vueAttente = await observerFenetre(client, ['Confirmation', 'Valider cette remise simulée ?', 'Envoyer la réponse'],
+      { interdits: [finale] });
+    const { ligne, epoque } = await attendreLigne((ligne) => ligne.tour === tourConfirme &&
+      ligne.type === 'confirmation' && ligne.etat === 'attente');
+    const decision = await cli('confirmer', ...cible, '--epoque', epoque, '--tour', tourConfirme,
+      '--id-json', JSON.stringify(ligne.id), '--choix-json', JSON.stringify({ remise: 'Confirmer' }));
+    assert.equal(decision.verdict, 'envoyee');
+    const vueFinale = await observerFenetre(client, [finale], { chronologie: [demande, 'Confirmation', 'Résolue', finale] });
+
+    const tourInterrompu = await demarrer(aInterrompre);
+    assert.notEqual(tourInterrompu, tourConfirme);
+    const vueFlux = await observerFenetre(client, [flux]);
+    const { epoque: epoqueArret } = await journal();
+    assert.equal((await cli('interrompre', ...cible, '--epoque', epoqueArret, '--tour', tourInterrompu)).verdict, 'interruption_demandee');
+    await attendreLigne(({ tour, statutTour }) => tour === tourInterrompu && statutTour === 'interrupted');
+    const vueArret = await observerFenetre(client, ['Interrompu'], { chronologie: [finale, aInterrompre, 'Interrompu'] });
+    assert.ok([vueAttente, vueFinale, vueFlux, vueArret].every(({ handle }) => handle === vueInitiale.handle));
+    const apres = await journal();
+    assert.equal(apres.elements.filter(({ type, texte }) => type === 'userMessage' && texte === aInterrompre).length, 1);
+    resultat = { version, observation: 'Windows UI Automation', memeFenetre: true, confirmationsAvantFinale: 1,
+      finalesConfirmees: 1, interruptionsVisibles: 1, toursCli: 2 };
+  } else if (laboAuthentifie) {
     const vueConnexion = await observerFenetre(client, ['Identifiant', 'Secret', 'Se connecter'],
       { connecter: true, interdits: sessions });
     const initiaux = [...sessions, texteExterne ?? texte, reponse];
@@ -238,8 +285,12 @@ if (serveur) {
   assert.equal(serveur.exitCode, 0, diagnostic);
   const [artefacts] = await readdir(passage);
   const mesures = JSON.parse(await readFile(join(passage, artefacts, 'bilan.json'), 'utf8'));
-  assert.equal(mesures.requetes, laboAuthentifie ? 2 : 1);
+  assert.equal(mesures.requetes, actionsNatives ? 3 : laboAuthentifie ? 2 : 1);
   assert.equal(mesures.proxy, 0);
+  if (actionsNatives) {
+    assert.deepEqual([mesures.confirmations, mesures.remisesJsonRpc, mesures.fluxInterrompus], [1, 1, 1]);
+    resultat = { ...resultat, appelsConfirmation: mesures.remisesJsonRpc, fluxInterrompus: mesures.fluxInterrompus };
+  }
   resultat = { ...resultat, appelsResponses: mesures.requetes, proxy: mesures.proxy };
 }
 const bilan = { ...resultat, secondes: (performance.now() - debut) / 1000, dossier: passage };

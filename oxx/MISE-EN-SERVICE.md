@@ -254,6 +254,12 @@ Sur mobile, le volet Fils réutilise la navigation et rend le focus à son bouto
 
 La copie Chromium vérifie 3/3 largeurs, 320, 360 et 412 px, avec une hauteur réduite à 410 px. Pendant l’attente d’une confirmation, la zone de saisie se termine à 404 px et les quatre boutons mesurés font au moins 44 px. La page conserve sa largeur. À 320 px avant correction, la zone de saisie se terminait à 979 px et le bouton de confirmation mesurait 33 px. Les trois contrôles prennent 9,99 s. Échap ferme le volet, rend le focus et garde le brouillon. Une remise confirmée conserve l’ordre utilisateur, confirmation, finale. L’arrêt du tour suivant s’affiche sans nouvelle finale et la lecture reste en haut du journal pendant les deux nouvelles entrées et l’arrêt. À 1 200 px, le panneau des fils reste accessible. La suite du fork passe 156/156 en 4,69 s. Cette preuve Chromium utilise une session de démonstration. La rotation et le clavier Android réels, la reconnexion HTTPS et la continuité avec les autres clients suivent dans la recette terrain.
 
+Le parcours Windows lance deux tours de copie par la CLI et inspecte cinq états de l’arbre d’accessibilité de la même fenêtre Codoxx avec Windows UI Automation. La fenêtre affiche la demande avant la finale, puis la confirmation résolue avant la finale. Le second tour affiche son texte partiel puis l’état interrompu. Le journal du même fil conserve une seule entrée pour l’interruption. Le banc compte trois requêtes Responses, une remise de confirmation, un flux interrompu et zéro requête au proxy. La relecture aboutit en 8,99 s. Le client et l’app-server sont réels, le fournisseur est simulé en boucle locale.
+
+```powershell
+node oxx/windows/eprouver-client-windows.mjs $codex0174 $dossierArtefacts --actions-natives $programmeOxx
+```
+
 ## Moteur et permissions
 
 L’accès HTTPS à froid redirige vers Cloudflare Access. La CLI et Windows peuvent désormais recevoir un jeton d’application pour l’origine HTTPS explicitement choisie. La CLI sélectionne le parcours adapté aux droits annoncés par le serveur. Elle vérifie le compte reconnu par Access ou utilise le compte Codoxx selon le mode du service. Le client Windows garde le jeton sur la même origine et l’oublie lors de la déconnexion Access. [Authentification interactive Cloudflare](https://developers.cloudflare.com/cloudflare-one/access-controls/authenticate-agents/) · [CLI](cli/#portail-cloudflare-access) · [Windows](windows/)
