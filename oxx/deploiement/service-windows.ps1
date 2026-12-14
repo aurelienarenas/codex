@@ -80,7 +80,8 @@ try {
         try { $demande = Get-Content -LiteralPath $arreterDemande -Raw | ConvertFrom-Json } catch { continue }
         if ($demande.nonce -ne $nonce -or $demande.pid -ne $processus.Id) { continue }
         $processus.StandardInput.WriteLine('q')
-        $processus.StandardInput.Flush()
+        # Le lecteur Node peut attendre la fin du tuyau sous le Planificateur.
+        $processus.StandardInput.Close()
         if (!$processus.WaitForExit(12000)) { throw 'Service encore actif pendant la fermeture.' }
         break
     }
