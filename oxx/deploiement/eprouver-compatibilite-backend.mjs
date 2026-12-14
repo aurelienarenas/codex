@@ -12,25 +12,28 @@ import { setTimeout as attendre } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { creerPasserelle } from './passerelle.mjs';
-import { ouvrirRelanceBackend } from './eprouver-relance-backend.mjs';
+import { ouvrirControleurCandidat, ouvrirRelanceBackend } from './eprouver-relance-backend.mjs';
 import { examinerEtatReprise } from './verifier-etat-reprise.mjs';
 
 const [binaire, option, ...extra] = process.argv.slice(2);
 const migrationFermee = option === '--migration-fermee';
 const repriseFermee = option === '--reprise-fermee' || migrationFermee;
 const epuiserBudget = option === '--relance-supervisee-budget';
-const conserverIntention = option === '--relance-supervisee-fermee';
+const candidatFerme = option === '--relance-service-candidat-fermee';
+const controleurCandidat = option === '--relance-service-candidat' || candidatFerme;
+const conserverIntention = option === '--relance-supervisee-fermee' || candidatFerme;
 const crashBackend = option === '--relance-supervisee-crash';
 const perteSuperviseur = option === '--relance-service-labo-perte';
 const controleurService = option === '--relance-service-labo' || perteSuperviseur;
-const repriseSupervisee = option === '--relance-supervisee' || epuiserBudget || conserverIntention || crashBackend || controleurService;
+const repriseSupervisee = option === '--relance-supervisee' || epuiserBudget || conserverIntention || crashBackend ||
+  controleurService || controleurCandidat;
 const reprisePlanifiee = option === '--relance-planifiee' || repriseSupervisee;
 assert.ok(isAbsolute(binaire ?? '') && !extra.length &&
   (reprisePlanifiee || repriseFermee || [undefined, '--migration', '--transfert-passerelle'].includes(option)),
   'Usage : node eprouver-compatibilite-backend.mjs CHEMIN_ABSOLU_CODEX ' +
     '[--migration|--migration-fermee|--transfert-passerelle|--reprise-fermee|--relance-planifiee|' +
     '--relance-supervisee|--relance-supervisee-budget|--relance-supervisee-fermee|--relance-supervisee-crash|' +
-    '--relance-service-labo|--relance-service-labo-perte]');
+    '--relance-service-labo|--relance-service-labo-perte|--relance-service-candidat|--relance-service-candidat-fermee]');
 
 const hote = '127.0.0.1';
 const portService = 8507;
@@ -289,8 +292,9 @@ campagne: try {
   } finally { db.close(); }
 
   if (reprisePlanifiee) {
-    planification = await ouvrirRelanceBackend({ dossier, demo, binaire, env,
-      signal: interruption.signal, superviser: repriseSupervisee, retenirAppServer: crashBackend, controleurService });
+    planification = controleurCandidat ? await ouvrirControleurCandidat({ dossier, binaire, env, signal: interruption.signal }) :
+      await ouvrirRelanceBackend({ dossier, demo, binaire, env, signal: interruption.signal,
+        superviser: repriseSupervisee, retenirAppServer: crashBackend, controleurService });
   }
 
   passerelle.listen(0, hote);
@@ -424,7 +428,9 @@ campagne: try {
     assert.deepEqual(preuvesApres.find(({ client }) => client === intention.clientId), preuves[0]);
     assert.equal(preuvesApres.find(({ client }) => client === demandeOuverte.clientId)?.statut_terminal, null);
     await verifierEtat(503, 'inconnu', false);
-    bilan = { version, superviseur: planification.bilan(), etatArrete, dureeMs: mesurer(debut) };
+    const budgetDurable = candidatFerme ? await planification.verifierBudgetDurable() : undefined;
+    bilan = { version, superviseur: planification.bilan(), etatArrete,
+      ...(budgetDurable && { budgetDurable }), dureeMs: mesurer(debut) };
     break campagne;
   }
 
@@ -491,7 +497,7 @@ campagne: try {
   }
 
   await arreterBackend(epuiserBudget);
-  const budgetDurable = epuiserBudget ? await planification.verifierBudgetDurable() : undefined;
+  const budgetDurable = epuiserBudget || controleurCandidat ? await planification.verifierBudgetDurable() : undefined;
   const artefacts = (await readdir(dossier)).filter((nom) => nom.startsWith('web-codex-cpu-'));
   assert.equal(artefacts.length, historiqueDemo ? 3 : 2);
   const mesures = await Promise.all(artefacts.map(async (nom) =>

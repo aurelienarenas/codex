@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][guid]$Identifiant,
     [string]$Node,
     [switch]$Superviser,
+    [switch]$Candidat,
     [int]$Backend,
     [int]$Controleur,
     [int]$Port,
@@ -32,8 +33,15 @@ switch ($Operation) {
         $principal = New-ScheduledTaskPrincipal -UserId $identite.Name -LogonType Interactive -RunLevel Limited
         $arguments = '"{0}" "{1}"' -f $script, $configuration
         $action = New-ScheduledTaskAction -Execute $Node -Argument $arguments -WorkingDirectory $labo.FullName
+        if ($Candidat) {
+            $controleurCandidat = Join-Path $labo.FullName 'copie/oxx/deploiement/service-windows.ps1'
+            $configurationCandidat = Join-Path $labo.FullName 'service-labo.json'
+            $arguments = '-NoProfile -NonInteractive -File "{0}" -Configuration "{1}" -Composant Backend -Labo -Superviser -CampagneSupervision {2}' -f
+                $controleurCandidat, $configurationCandidat, $Identifiant
+            $action = New-ScheduledTaskAction -Execute (Get-Command pwsh).Source -Argument $arguments -WorkingDirectory $labo.FullName
+        }
         $options = @{ Hidden = $true; MultipleInstances = 'IgnoreNew'; ExecutionTimeLimit = (New-TimeSpan -Minutes 3) }
-        if (!$Superviser) {
+        if (!$Superviser -and !$Candidat) {
             $options.RestartCount = 1
             $options.RestartInterval = New-TimeSpan -Minutes 1
         }

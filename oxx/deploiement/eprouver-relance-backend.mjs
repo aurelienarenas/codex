@@ -30,6 +30,9 @@ async function preparerServiceLabo(dossier, binaire, env) {
   await cp(fileURLToPath(new URL('../server', import.meta.url)), join(oxx, 'server'), { recursive: true });
   await copyFile(fileURLToPath(new URL('service-windows.ps1', import.meta.url)),
     join(oxx, 'deploiement', 'service-windows.ps1'));
+  for (const nom of ['budget-supervision-backend.mjs', 'verifier-etat-reprise.mjs']) {
+    await copyFile(fileURLToPath(new URL(nom, import.meta.url)), join(oxx, 'deploiement', nom));
+  }
   await writeFile(join(dossier, 'service-labo.json'), JSON.stringify({ codex: binaire, identifiant: env.OXX_IDENTIFIANT,
     secret: env.OXX_SECRET, cleIntentions: env.OXX_CLE_INTENTIONS_LABO }), { flag: 'wx' });
 }
@@ -408,6 +411,105 @@ export async function ouvrirRelanceBackend({ dossier, demo, binaire, env, signal
       } finally {
         await planificateur('Nettoyer', superviser ? ['-Superviser'] : []);
       }
+    },
+  };
+}
+
+export async function ouvrirControleurCandidat({ dossier, binaire, env, signal }) {
+  const campagne = randomUUID();
+  const planifier = (operation, options) => appelerPlanificateur(dossier, campagne, operation, options);
+  const episodes = [];
+  let actif;
+  let decision;
+
+  await preparerServiceLabo(dossier, binaire, env);
+
+  async function lireEtat(chemin) {
+    const contenu = await lireSiPresent(chemin);
+    try { return JSON.parse(contenu); }
+    catch (erreur) { if (contenu && !(erreur instanceof SyntaxError)) throw erreur; }
+  }
+
+  async function verifierSortie(episode, code) {
+    const fin = await attendrePreuve(async () => {
+      const observation = await observer(episode);
+      if (observation.etat === 'Ready' && observation.dernierCode === code && observation.portLibre &&
+          !observation.controleurPresent && !observation.backendPresent && observation.appServerAbsent) return true;
+    }, 12_000, 'Le contrôleur candidat ou un descendant est encore actif.');
+    assert.ok(fin);
+    assert.equal(await lireSiPresent(etatService(dossier)), undefined);
+  }
+
+  function observer({ pid, controleur, port, appServer }) {
+    return planifier('Observer', ['-Backend', String(pid), '-Controleur', String(controleur),
+      '-Port', String(port), '-AppServer', String(appServer)]);
+  }
+
+  return {
+    async demarrer() {
+      if (!episodes.length) await planifier('Demarrer', ['-Node', process.execPath, '-Candidat']);
+      const dernier = episodes.at(-1);
+      actif = await attendrePreuve(async () => {
+        const etat = await lireEtat(etatService(dossier));
+        if (etat && etat.nonce !== dernier?.nonce) return etat;
+      }, 20_000, 'Aucune nouvelle écoute du contrôleur candidat.', signal);
+      assert.equal(actif.supervision, campagne);
+      const observation = await observer(actif);
+      assert.equal(observation.ecouteVerifiee, true);
+      assert.deepEqual(observation.descendants, [actif.appServer]);
+      if (dernier) {
+        assert.equal(actif.controleur, dernier.controleur);
+        assert.notEqual(actif.pid, dernier.pid);
+        assert.notEqual(actif.appServer, dernier.appServer);
+      }
+      episodes.push(actif);
+      return `http://127.0.0.1:${actif.port}`;
+    },
+    async arreter(panne = false, motifRefus) {
+      if (!actif) return;
+      const episode = actif;
+      if (panne) {
+        await writeFile(commande(dossier, episode.nonce), 'panne', { flag: 'wx' });
+        decision = await attendrePreuve(() => lireEtat(join(dossier, 'backend-supervision.json')),
+          20_000, 'Le contrôleur candidat n’a publié aucune décision de reprise.');
+        actif = undefined;
+        assert.equal(decision.sortieNativeAttestee, true);
+        if (motifRefus) {
+          assert.equal(decision.autorisee, false);
+          assert.equal(decision.motif, motifRefus);
+          await verifierSortie(episode, codePanne);
+        } else assert.equal(decision.autorisee, true);
+        return decision.etat;
+      }
+      await arreterServiceLabo(dossier);
+      assert.deepEqual(await lireEtat(join(dossier, 'backend-arreter.json')),
+        { nonce: episode.nonce, pid: episode.pid, supervision: campagne });
+      await verifierSortie(episode, 0);
+      actif = undefined;
+    },
+    async verifierBudgetDurable() {
+      const fichierBudget = join(dossier, 'backend-supervision.sqlite');
+      const avant = (await readdir(dossier)).sort();
+      const relances = Number(decision.autorisee);
+      const campagneTentative = decision.autorisee ? campagne : randomUUID();
+      await assert.rejects(promisify(execFile)('pwsh', [...serviceLabo(dossier), '-Superviser', '-CampagneSupervision', campagneTentative],
+        { windowsHide: true, cwd: dossier, timeout: 8000 }), { code: codeCampagneDejaPrise });
+      const budget = new DatabaseSync(fichierBudget, { readOnly: true });
+      try {
+        assert.deepEqual({ ...budget.prepare('SELECT id, relances, terminee FROM campagnes').get() },
+          { id: campagne, relances, terminee: relances });
+      } finally { budget.close(); }
+      assert.deepEqual((await readdir(dossier)).sort(), avant);
+      return { instancesRefusees: 1, codeRefus: codeCampagneDejaPrise, relancesConsommees: relances };
+    },
+    bilan() {
+      return { demarragesManuels: 1, controleur: episodes[0].controleur,
+        relances: episodes.length - 1, decision, backendPids: episodes.map(({ pid }) => pid),
+        appServerPids: episodes.map(({ appServer }) => appServer), ports: episodes.map(({ port }) => port) };
+    },
+    async nettoyer() {
+      try { if (await lireSiPresent(etatService(dossier))) await arreterServiceLabo(dossier); }
+      finally { await planifier('Nettoyer', ['-Superviser']); }
     },
   };
 }

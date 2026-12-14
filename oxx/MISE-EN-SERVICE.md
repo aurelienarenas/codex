@@ -131,6 +131,17 @@ node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-ser
 node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-service-labo-perte
 ```
 
+Le contrôleur expose maintenant le démarrage candidat du Backend avec `-Superviser -CampagneSupervision <GUID>`. La voie directe reste disponible pour le retour vérifié. Le contrôleur conserve le verrou pendant une éventuelle reprise, réserve le budget de relance dans SQLite et publie les états et demandes d’arrêt par remplacement atomique de fichier. Un nouveau démarrage supervisé exige un nouvel identifiant après une fermeture volontaire. Une campagne non terminée bloque les nouveaux départs supervisés.
+
+Le banc candidat valide deux fois le parcours de relance et deux fois le blocage avec intention non terminale. Le dernier passage positif réussit en 17,71 s, avec une relance, le même journal, une génération simulée initiale et zéro rejeu. Le dernier refus aboutit en 13,51 s puis en 9,59 s à la relecture. Le budget reste intact après observation d’une intention ouverte, même si l’app-server a disparu. Le transfert de la passerelle repasse en 19,52 s et l’ancien banc de relance en 25,59 s.
+
+En mode réel `--service`, une sortie non qualifiée produit le code 43 et laisse la campagne ouverte. La preuve native nécessaire à une relance automatique est encore limitée au parcours CPU. Les tâches existantes conservent leur définition. Qualifier une nouvelle campagne après arrêt vérifié, l’intégration au Planificateur et le retour direct avant le transfert.
+
+```powershell
+node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-service-candidat
+node oxx/deploiement/eprouver-compatibilite-backend.mjs $codex0174 --relance-service-candidat-fermee
+```
+
 Le contrôle local ci-dessous ouvre les deux bases SQLite en lecture seule. Il vérifie que les traces désignées par le manifeste résident dans le profil canonique et rapporte les intentions, travaux, exclusivités et associations encore ouverts. Il indique aussi la présence du verrou de profil. Les chemins des traces, les identifiants, les textes et les clés ne figurent pas dans sa sortie. Le verdict `coherent` décrit cet instantané. Le contrôle de sortie des processus, la fermeture effective des départs et la lecture du même journal sous le compte authentifié se vérifient séparément.
 
 ```powershell
@@ -223,6 +234,8 @@ Le parcours suivant garde le même fil actif pour contrôler uniquement l’effe
 Quand l’exception intervient après l’enfilement, le fournisseur simulé peut recevoir tout le corps alors que le relais répond `envoi_incertain`. La même référence demeure incertaine après réouverture de SQLite et refuse le rejeu. Une preuve aval exacte doit être rapprochée pour attester la remise. [Épreuve de l’accusé perdu](https://github.com/aurelienarenas/veille-ia-locale/commit/0dc7fbdf7e758cb2ed953f9a39a98c67f0c9a10c)
 
 Le retrait pendant une transmission segmentée laisse au fournisseur les octets déjà reçus et retient la suite avant écriture. Si le banc envoie volontairement cette suite après retrait et réattribution, une finale attestée reste sans publication pour l’ancienne décision. Les trois parcours incluent un témoin autorisé et deux retraits, avec trois rejeux refusés. [Épreuve du retrait pendant la transmission](https://github.com/aurelienarenas/veille-ia-locale/commit/f2ed3c9af5d14f457a33b50b5a3cf467f616c331)
+
+Le banc de routage MCP vérifie sur Codex 0.174.0 un vrai appel stdio et son résultat associé au même identifiant dans le POST suivant. Avec l’outil désactivé, le même appel scripté reçoit un refus natif et ne part pas vers le processus MCP. [Routage et contrôle du refus](https://github.com/aurelienarenas/veille-ia-locale/blob/392c9c5e97c7ce826c3b1cbe22e84dd9b4bf2695/recherches/corex-agent-qualite/codex-oxx/README.md#cycle-de-vie-mcp-stdio-sur-windows)
 
 ## Moteur et permissions
 
