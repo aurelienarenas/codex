@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { request } from 'node:http';
+import { createServer } from 'node:https';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
+import { creerPasserelle } from './passerelle.mjs';
+import { creerVerificationAccess } from '../server/acces-cloudflare.mjs';
+import { creerAuthentification } from '../server/authentification.mjs';
+import { demarrerPontLoopback } from '../server/pont-loopback.mjs';
+
+const [artefacts, openssl, ...extra] = process.argv.slice(2);
+assert.ok(!extra.length && [artefacts, openssl].every((chemin) => isAbsolute(chemin ?? '')),
+  'Indiquer les chemins absolus du dossier d’artefacts existant et d’OpenSSL.');
+const depot = await realpath(fileURLToPath(new URL('../../', import.meta.url)));
+const parent = await realpath(artefacts);
+const versParent = relative(depot, parent);
+assert.ok(isAbsolute(versParent) || versParent === '..' || versParent.startsWith('..' + sep));
+const debut = performance.now();
+const dossier = await mkdtemp(join(parent, 'oxx-access-cli-'));
+const cleTls = join(dossier, 'boucle.key');
+const certificat = join(dossier, 'boucle.crt');
+const configTls = join(dossier, 'boucle.cnf');
+await writeFile(configTls, '[req]\nprompt=no\ndistinguished_name=nom\nx509_extensions=extensions\n' +
+  '[nom]\nCN=OXX CLI loopback fixture\n[extensions]\nbasicConstraints=critical,CA:TRUE\n' +
+  'keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\nsubjectAltName=IP:127.0.0.1\n');
+execFileSync(openssl, ['req', '-new', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+  '-config', configTls, '-keyout', cleTls, '-out', certificat],
+  { stdio: 'ignore', windowsHide: true, timeout: 5000 });
+const tls = { key: await readFile(cleTls), cert: await readFile(certificat) };
+await unlink(cleTls);
+
+const emetteur = 'https://exemple.cloudflareaccess.com';
+const audience = 'a'.repeat(64);
+const email = 'compte@example.invalid';
+const identifiant = 'compte-synthetique';
+const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'cle-labo', use: 'sig', alg: 'RS256' };
+const encoder = (valeur) => Buffer.from(JSON.stringify(valeur)).toString('base64url');
+function emettreJwt(modifications = {}) {
+  const charge = { iss: emetteur, aud: [audience], exp: Math.floor(Date.now() / 1000) + 60,
+    type: 'app', email, sub: 'sujet-labo', ...modifications };
+  const corps = encoder({ alg: 'RS256', kid: jwk.kid }) + '.' + encoder(charge);
+  return corps + '.' + sign('RSA-SHA256', Buffer.from(corps), privateKey).toString('base64url');
+}
+const valide = emettreJwt();
+const expire = emettreJwt({ exp: 1 });
+const autreAudience = emettreJwt({ aud: ['b'.repeat(64)] });
+const fil = { projet: 'projet-labo', session: 'fil-labo', epoque: 'epoque-labo' };
+const texte = 'Finale synthétique conservée.';
+let erreurRelais;
+let tours = 0;
+let portPasserelle;
+let origineHttps;
+let pont;
+let passerelle;
+let appelsCles = 0;
+let jetonEnCours;
+const versEdge = [];
+const versPont = [];
+const erreursTls = [];
+
+function aucunIdentifiantOxx(entetes) {
+  for (const nom of ['authorization', 'cookie', 'set-cookie', 'proxy-authorization']) {
+    assert.ok(!Object.hasOwn(entetes, nom), 'En-tête inattendu : ' + nom);
+  }
+}
+
+const edge = createServer(tls, async (entree, sortie) => {
+  try {
+    aucunIdentifiantOxx(entree.headers);
+    assert.ok(entree.headers.host === new URL(origineHttps).host);
+    const { 'cf-access-token': jwt, ...headers } = entree.headers;
+    assert.ok(jwt === jetonEnCours, 'Le bord TLS doit recevoir uniquement le JWT Access prévu.');
+    assert.ok(!Object.hasOwn(headers, 'cf-access-jwt-assertion'));
+    const releve = { route: entree.method + ' ' + entree.url };
+    versEdge.push(releve);
+    // Fixture de bord TLS : la passerelle et le pont restent seuls à vérifier le JWT.
+    const appel = request({ hostname: '127.0.0.1', port: portPasserelle, method: entree.method, path: entree.url,
+      headers: { ...headers, 'cf-access-jwt-assertion': jwt }, agent: false, signal: AbortSignal.timeout(3000) });
+    const amont = once(appel, 'response');
+    entree.pipe(appel);
+    const [reponse] = await amont;
+    aucunIdentifiantOxx(reponse.headers);
+    assert.ok(!Object.hasOwn(reponse.headers, 'cf-access-jwt-assertion') && !Object.hasOwn(reponse.headers, 'cf-access-token'));
+    releve.statut = reponse.statusCode;
+    sortie.writeHead(reponse.statusCode, reponse.headers);
+    await pipeline(reponse, sortie);
+  } catch (erreur) {
+    erreurRelais = erreur;
+    if (!sortie.headersSent) sortie.writeHead(502);
+    sortie.end();
+  }
+});
+edge.on('tlsClientError', (erreur) => erreursTls.push(erreur.code));
+
+async function ecouter(serveur) {
+  const pret = once(serveur, 'listening');
+  serveur.listen(0, '127.0.0.1');
+  await pret;
+  return serveur.address().port;
+}
+
+async function lancerCli(args, jeton, entree = '', ajouterCertificat = true) {
+  jetonEnCours = jeton;
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([nom]) => /^(path|systemroot|windir|comspec|pathext|temp|tmp)$/iu.test(nom)));
+  Object.assign(env, { OXX_ACCESS_TOKEN: jeton, ...(ajouterCertificat && { NODE_EXTRA_CA_CERTS: certificat }) });
+  const script = fileURLToPath(new URL('../cli/oxx.mjs', import.meta.url));
+  const enfant = spawn(process.execPath, [script, ...args, '--url', origineHttps, '--access-origine', origineHttps,
+    '--delai-ms', '3000'], { cwd: dossier, env, windowsHide: true });
+  const fin = once(enfant, 'close');
+  const alarme = setTimeout(() => enfant.kill(), 8000);
+  let stdout = '';
+  let stderr = '';
+  enfant.stdout.setEncoding('utf8').on('data', (data) => { stdout += data; });
+  enfant.stderr.setEncoding('utf8').on('data', (data) => { stderr += data; });
+  enfant.stdin.on('error', () => {});
+  enfant.stdin.end(entree);
+  try {
+    const [code, signal] = await fin;
+    assert.equal(signal, null);
+    assert.ok(!stdout.includes(jeton) && !stderr.includes(jeton), 'Un secret figure dans une sortie de la CLI.');
+    assert.ifError(erreurRelais);
+    return { code, stderr, lignes: stdout.trim().split('\n').filter(Boolean).map((ligne) => JSON.parse(ligne)) };
+  } finally { clearTimeout(alarme); }
+}
+
+try {
+  origineHttps = 'https://127.0.0.1:' + await ecouter(edge);
+  const chargerCles = async (url) => {
+    assert.equal(url.href, emetteur + '/cdn-cgi/access/certs');
+    appelsCles++;
+    return { keys: [jwk] };
+  };
+  const authentification = await creerAuthentification({ comptes: [
+    { identifiant, secret: 'secret-synthetique-inutilise', projets: [fil.projet] },
+  ] });
+  function tourInterdit() { tours++; assert.fail('Tour interdit dans cette épreuve de lecture.'); }
+  pont = await demarrerPontLoopback({ origineHttps, authentification, envoyer: tourInterdit,
+    tours: { demarrer: tourInterdit, interrompre: tourInterdit }, accesCloudflare: {
+      verifier: creerVerificationAccess({ emetteur, audience, chargerCles }),
+      comptes: [{ email, identifiant, projets: [fil.projet] }],
+    } });
+  pont.ouvrirSession(fil).recevoir({ method: 'item/completed', params: { threadId: fil.session, turnId: 'tour-historique',
+    item: { id: 'message-historique', type: 'agentMessage', text: texte } } }, fil.epoque);
+  const urlPont = new URL(pont.url);
+  assert.equal(urlPont.hostname, '127.0.0.1');
+  passerelle = creerPasserelle({ origineHttps, emetteur, audience, chargerCles, delaiMs: 3000,
+    appelerAmont(options, recevoir) {
+      assert.deepEqual([options.hostname, options.port, options.agent], ['127.0.0.1', 8507, false]);
+      aucunIdentifiantOxx(options.headers);
+      assert.ok(options.headers['cf-access-jwt-assertion'] === valide);
+      assert.ok(!Object.hasOwn(options.headers, 'cf-access-token'));
+      versPont.push({ route: options.method + ' ' + options.path });
+      return request({ ...options, port: Number(urlPont.port) }, (reponse) => {
+        try { aucunIdentifiantOxx(reponse.headers); }
+        catch (erreur) { erreurRelais = erreur; reponse.destroy(erreur); }
+        recevoir(reponse);
+      });
+    } });
+  portPasserelle = await ecouter(passerelle);
+
+  const cible = ['journal', '--projet', fil.projet, '--session', fil.session];
+  const commandes = [['connexion'], ['sessions'], cible, ['renouveler'], ['sessions'], cible, ['deconnexion']];
+  const session = await lancerCli(['session'], valide, commandes.map((commande) => JSON.stringify(commande)).join('\n'));
+  assert.equal(session.code, 0, JSON.stringify({ diagnosticCli: session.stderr, versEdge, versPont, erreursTls }));
+  assert.equal(session.stderr, '');
+  assert.equal(session.lignes.length, commandes.length);
+  const [connexion, catalogueAvant, avant, renouvellement, catalogueApres, apres, deconnexion] = session.lignes;
+  assert.deepEqual([connexion, renouvellement, deconnexion], [
+    { verdict: 'connexion' }, { verdict: 'renouveler' }, { verdict: 'deconnexion', portee: 'locale' },
+  ]);
+  assert.deepEqual(catalogueAvant.sessions.map(({ projet, session }) => ({ projet, session })),
+    [{ projet: fil.projet, session: fil.session }]);
+  assert.deepEqual(catalogueApres, catalogueAvant);
+  assert.equal(avant.epoque, fil.epoque);
+  assert.deepEqual(avant.elements.map((element) => element.texte), [texte]);
+  assert.deepEqual(apres, avant);
+
+  for (const jeton of [expire, autreAudience]) {
+    const resultat = await lancerCli(cible, jeton);
+    assert.equal(resultat.code, 1);
+    assert.deepEqual(resultat.lignes, []);
+    assert.match(resultat.stderr, /HTTP 403 \(acces_interdit\)/u);
+  }
+  const avantTLSInconnu = versEdge.length;
+  assert.equal((await lancerCli(cible, valide, '', false)).code, 1);
+  assert.equal(versEdge.length, avantTLSInconnu);
+
+  const journal = 'GET /journal?' + new URLSearchParams({ projet: fil.projet, session: fil.session });
+  const routes = ['GET /configuration', 'POST /auth/renouveler', 'GET /sessions', journal,
+    'POST /auth/renouveler', 'GET /sessions', journal];
+  assert.deepEqual(versPont.map(({ route }) => route), routes);
+  assert.deepEqual(versEdge.map(({ route, statut }) => [route, statut]),
+    [...routes.map((route) => [route, 200]), ['GET /configuration', 403], ['GET /configuration', 403]]);
+  assert.equal(appelsCles, 2);
+  assert.equal(tours, 0);
+  const bilan = { commandesCliSession: commandes.length, requetesTls: versEdge.length, requetesPont: versPont.length,
+    lecturesMemeFil: 2, refusJwt: 2, tlsNonApprouveSansRequeteHttp: true, bearerOuCookie: 0, tours,
+    lecturesLocalesJwk: appelsCles, secondes: (performance.now() - debut) / 1000 };
+  await writeFile(join(dossier, 'bilan-acces-cli.json'), JSON.stringify(bilan) + '\n', { flag: 'wx' });
+  console.log(JSON.stringify(bilan));
+} finally {
+  for (const serveur of [edge, passerelle].filter(Boolean)) { serveur.closeAllConnections(); serveur.close(); }
+  await pont?.fermer();
+}

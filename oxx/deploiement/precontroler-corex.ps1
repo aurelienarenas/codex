@@ -59,8 +59,36 @@ function Lire-ProprietaireMoteur {
     if ($moteur.Name -ne 'llama-server.exe' -or !$moteur.CommandLine) { return }
     return [pscustomobject]@{
         ProcessId = $moteur.ProcessId; Creation = $moteur.CreationDate; Adresse = $ecoute.LocalAddress
-        Ligne = $moteur.CommandLine
+        Ligne = $moteur.CommandLine; Executable = $moteur.ExecutablePath
     }
+}
+
+function Lire-ParefeuMoteur($Moteur) {
+    $resultat = [ordered]@{
+        lecture = $false; profilsActifs = $null; reglesLues = $null; autorisationsProgrammeSansRestriction = $null
+    }
+    if (!$Moteur -or !$Moteur.Executable) { return $resultat }
+    try {
+        $politique = New-Object -ComObject HNetCfg.FwPolicy2
+        $profils = [int]$politique.CurrentProfileTypes
+        $regles = @($politique.Rules)
+        $autorisations = 0
+        foreach ($regle in $regles) {
+            if (!$regle.Enabled -or $regle.Direction -ne 1 -or $regle.Action -ne 1 -or
+                $regle.Protocol -notin 6,256 -or !($regle.Profiles -band $profils)) { continue }
+            $application = [Environment]::ExpandEnvironmentVariables([string]$regle.ApplicationName).Trim('"')
+            if ($application -ine $Moteur.Executable -or $regle.ServiceName -or
+                $regle.LocalPorts -ne '*' -or $regle.RemotePorts -ne '*' -or
+                $regle.LocalAddresses -ne '*' -or $regle.RemoteAddresses -ne '*' -or
+                $regle.InterfaceTypes -ne 'All' -or $regle.Interfaces) { continue }
+            $autorisations++
+        }
+        $resultat.lecture = $true
+        $resultat.profilsActifs = @(1,2,4 | Where-Object { $_ -band $profils }).Count
+        $resultat.reglesLues = $regles.Count
+        $resultat.autorisationsProgrammeSansRestriction = $autorisations
+    } catch { }
+    return $resultat
 }
 
 function Lire-SlotsMoteur($Moteur) {
@@ -97,10 +125,12 @@ $identiteBackend = Comparer-ProprietaireOxx $avantBackend (Lire-ProprietaireOxx 
 $registre = & node (Join-Path $PSScriptRoot 'verifier-etat-reprise.mjs') $Etat | ConvertFrom-Json -AsHashtable
 $avant = Lire-ProprietaireMoteur
 $slots = Lire-SlotsMoteur $avant
+$parefeu = Lire-ParefeuMoteur $avant
 $tcp = @(Get-NetTCPConnection -State Established -LocalPort 8081 -ErrorAction SilentlyContinue).Count
 $apres = Lire-ProprietaireMoteur
 $stable = $avant -and $apres -and $avant.ProcessId -eq $apres.ProcessId -and
-    $avant.Creation -eq $apres.Creation -and $avant.Adresse -ceq $apres.Adresse -and $avant.Ligne -ceq $apres.Ligne
+    $avant.Creation -eq $apres.Creation -and $avant.Adresse -ceq $apres.Adresse -and $avant.Ligne -ceq $apres.Ligne -and
+    $avant.Executable -ieq $apres.Executable
 if (!$stable) { $slots = [ordered]@{ http = $null; total = $null; actifs = $null } }
 
 [ordered]@{
@@ -118,6 +148,7 @@ if (!$stable) { $slots = [ordered]@{ http = $null; total = $null; actifs = $null
         ecouteHorsBoucleLocale = if ($stable) { $apres.Adresse -notin @('127.0.0.1','::1') }
         connexionsEtablies = if ($stable) { $tcp }
         slots = $slots
+        parefeu = if ($stable) { $parefeu }
     }
     reservation = 'observation_uniquement'
 } | ConvertTo-Json -Compress -Depth 6
