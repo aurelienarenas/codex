@@ -160,10 +160,12 @@ export async function demarrerRelaisQwenLabo({
     throw new Error(`Délai du relais Qwen4 ${usage} invalide.`);
   }
   if (adaptateurPatchLabo !== undefined && (production === true ||
-      typeof adaptateurPatchLabo?.demande !== 'function' || typeof adaptateurPatchLabo?.flux !== 'function')) {
+      typeof adaptateurPatchLabo?.demande !== 'function' || typeof adaptateurPatchLabo?.flux !== 'function' ||
+      (adaptateurPatchLabo.texteAnticipe !== undefined && typeof adaptateurPatchLabo.texteAnticipe !== 'boolean'))) {
     throw new Error('L’adaptateur apply_patch est réservé au relais de laboratoire.');
   }
   const autorisationApp = Buffer.from('Bearer ' + cleApp);
+  const entetesSse = { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' };
   const serveur = createServer({ headersTimeout: 5000, requestTimeout: 10_000, connectionsCheckingInterval: 1000 },
     async (entree, sortie) => {
       if (entree.method !== 'POST' || entree.url !== '/v1/responses') {
@@ -232,14 +234,26 @@ export async function demarrerRelaisQwenLabo({
           return;
         }
         if (adapte) {
-          const converti = await adaptateurPatchLabo.flux(flux, selection.model, demande.max_output_tokens);
+          const optionsFlux = adaptateurPatchLabo.texteAnticipe === true ? {
+            async publierTexte(fragment) {
+              controleur.signal.throwIfAborted();
+              if (!sortie.headersSent) sortie.writeHead(200, entetesSse);
+              if (!sortie.write(fragment)) {
+                const signal = AbortSignal.any([controleur.signal, AbortSignal.timeout(delaiInactiviteMs)]);
+                await once(sortie, 'drain', { signal });
+              }
+            },
+          } : undefined;
+          const converti = await adaptateurPatchLabo.flux(flux, selection.model, demande.max_output_tokens, optionsFlux);
           if (controleur.signal.aborted) return;
-          sortie.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' }).end(converti);
+          if (!sortie.headersSent) sortie.writeHead(200, entetesSse);
+          sortie.end(converti);
           return;
         }
-        sortie.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+        sortie.writeHead(200, entetesSse);
         await pipeline(flux, sortie);
       } catch {
+        controleur.abort();
         if (sortie.destroyed) return;
         if (sortie.headersSent) sortie.destroy();
         else sortie.writeHead(502).end();

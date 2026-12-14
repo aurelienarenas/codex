@@ -274,12 +274,47 @@ test('le relais ferme un flux quand le moteur reste inactif', { timeout: 5000 },
   await assert.rejects(flux.text());
 });
 
+test('la faute après un aperçu autorisé coupe le flux sans le présenter comme terminé', async (t) => {
+  for (const texteAnticipe of [false, true]) {
+    const continuer = Promise.withResolvers();
+    const fragment = 'event: response.output_text.delta\ndata: {"delta":"aperçu"}\n\n';
+    const { publier } = await ouvrirRelais(t, (_, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end('data: amont\n\n');
+    }, { adaptateurPatchLabo: {
+      texteAnticipe,
+      demande: (demande) => ({ ...demande, max_output_tokens: 32 }),
+      async flux(amont, modele, maximum, options) {
+        assert.equal(modele, MODELE_QWEN_LABO);
+        assert.equal(maximum, 32);
+        for await (const _ of amont) { /* Lire l’amont simulé avant le contrôle terminal. */ }
+        assert.equal(typeof options?.publierTexte, texteAnticipe ? 'function' : 'undefined');
+        await options?.publierTexte(fragment);
+        await continuer.promise;
+        throw new Error('Résultat terminal de laboratoire incohérent.');
+      },
+    } });
+    if (!texteAnticipe) continuer.resolve();
+    const reponse = await publier();
+    if (!texteAnticipe) {
+      assert.equal(reponse.status, 502);
+      assert.equal(await reponse.text(), '');
+      continue;
+    }
+    assert.equal(reponse.status, 200);
+    const lecteur = reponse.body.getReader();
+    try {
+      assert.equal(new TextDecoder().decode((await lecteur.read()).value), fragment);
+    } finally { continuer.resolve(); }
+    await assert.rejects(lecteur.read());
+  }
+});
+
 test('le relais de production refuse l’adaptateur apply_patch de laboratoire', async () => {
   await assert.rejects(() => demarrerRelaisQwenLabo({
     production: true,
     env: { COREX_PROD_API_KEY: 'cle-production-factice' },
     cleApp: 'cle-app-factice',
-    adaptateurPatchLabo: { demande: () => assert.fail('Adaptation hors laboratoire.'),
+    adaptateurPatchLabo: { texteAnticipe: true, demande: () => assert.fail('Adaptation hors laboratoire.'),
       flux: () => assert.fail('Adaptation hors laboratoire.') },
     ouvrirRequete: () => assert.fail('Aucune connexion de production attendue.'),
   }), /réservé au relais de laboratoire/u);
